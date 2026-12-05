@@ -29,7 +29,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -711,11 +710,7 @@ private fun RemoteEntryRow(
                         Icon(Icons.Rounded.CloudDownload, contentDescription = "下载")
                     }
                 }
-                if (canDelete) {
-                    IconButton(onClick = onDelete) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除")
-                    }
-                }
+
             }
         }
     }

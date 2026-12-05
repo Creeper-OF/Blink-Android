@@ -48,6 +48,7 @@ fun BlinkDrawerContent(
     savedPeers: List<LanPeer>,
     clipboardSyncRunning: Boolean,
     clipboardPeerCount: Int,
+    clipboardPort: Int,
     phoneShareRunning: Boolean,
     onGoHome: () -> Unit,
     onOpenSystemRoot: () -> Unit,
@@ -202,7 +203,7 @@ fun BlinkDrawerContent(
                     Column {
                         Text("剪贴板双向同步")
                         Text(
-                            text = if (clipboardSyncRunning) "运行中 · $clipboardPeerCount 台在线" else "未开启 (端口 52442)",
+                            text = if (clipboardSyncRunning) "运行中 (端口 $clipboardPort) · $clipboardPeerCount 台在线" else "未开启 (端口 $clipboardPort)",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (clipboardSyncRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )

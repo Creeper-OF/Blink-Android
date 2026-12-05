@@ -40,6 +40,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.creeperof.blink.data.AppSettingsStore
+import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
@@ -313,12 +315,21 @@ fun ClipboardSyncDialog(
     onNotice: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val settings = remember(context) { AppSettingsStore(context) }
     val state by ClipboardSyncManager.state.collectAsState()
-    var roomKey by remember { mutableStateOf(state.roomKey) }
+    var portText by remember {
+        mutableStateOf(
+            (if (state.isRunning) state.port else settings.clipboardPort).toString()
+        )
+    }
+    var roomKey by remember {
+        mutableStateOf(if (state.isRunning) state.roomKey else settings.clipboardRoomKey)
+    }
+    val parsedPort = portText.toIntOrNull()?.takeIf { it in 1..65535 }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("局域网剪贴板同步 (52442)") },
+        title = { Text("局域网剪贴板同步 (端口 ${parsedPort ?: ClipboardSyncProtocol.DEFAULT_PORT})") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -337,11 +348,35 @@ fun ClipboardSyncDialog(
                     Switch(
                         checked = state.isRunning,
                         onCheckedChange = { enable ->
-                            if (enable) ClipboardSyncManager.start(context, roomKey = roomKey.trim())
-                            else ClipboardSyncManager.stop(context)
+                            if (enable) {
+                                val targetPort = parsedPort
+                                if (targetPort == null) {
+                                    onNotice("请输入有效的端口号 (1 - 65535)")
+                                } else {
+                                    settings.clipboardPort = targetPort
+                                    settings.clipboardRoomKey = roomKey.trim()
+                                    ClipboardSyncManager.start(
+                                        context = context,
+                                        roomKey = roomKey.trim(),
+                                        port = targetPort
+                                    )
+                                }
+                            } else {
+                                ClipboardSyncManager.stop(context)
+                            }
                         }
                     )
                 }
+
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                    label = { Text("UDP 同步端口（默认 52442，需与电脑端一致）") },
+                    singleLine = true,
+                    enabled = !state.isRunning,
+                    isError = parsedPort == null,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 OutlinedTextField(
                     value = roomKey,

@@ -33,10 +33,11 @@ class ClipboardSyncService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun buildNotification(): Notification {
+        val port = ClipboardSyncManager.state.value.port
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Blink 剪贴板同步运行中")
-            .setContentText("正在监听局域网 52442 端口，随时与电脑同步文本")
+            .setContentText("正在监听局域网 $port 端口，随时与电脑同步文本")
             .setOngoing(true)
             .build()
     }

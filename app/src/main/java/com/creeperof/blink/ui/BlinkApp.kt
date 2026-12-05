@@ -86,6 +86,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortOrder
@@ -212,6 +213,7 @@ fun BlinkApp(
                 savedPeers = state.savedPeers,
                 clipboardSyncRunning = clipboardState.isRunning,
                 clipboardPeerCount = clipboardState.onlinePeers.size,
+                clipboardPort = if (clipboardState.isRunning) clipboardState.port else AppSettingsStore(context).clipboardPort,
                 phoneShareRunning = phoneShareState.isRunning,
                 onGoHome = {
                     scope.launch { drawerState.close() }
