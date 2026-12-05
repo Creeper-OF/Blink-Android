@@ -1,0 +1,83 @@
+package com.creeperof.blink.data
+
+import java.io.File
+import java.util.Locale
+
+enum class FileCategory(val label: String) {
+    IMAGE("图片"),
+    VIDEO("视频"),
+    AUDIO("音频"),
+    DOCUMENT("文档"),
+    ARCHIVE("压缩包"),
+    APK("安装包"),
+    DOWNLOAD("下载")
+}
+
+data class LocalFileItem(
+    val file: File,
+    val name: String = file.name,
+    val path: String = file.absolutePath,
+    val isDirectory: Boolean = file.isDirectory,
+    val sizeBytes: Long = if (file.isDirectory) 0L else file.length(),
+    val lastModified: Long = file.lastModified(),
+    val childCount: Int = 0
+) {
+    val extension: String
+        get() = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+
+    val isImage: Boolean
+        get() = !isDirectory && extension in IMAGE_EXTS
+
+    val isVideo: Boolean
+        get() = !isDirectory && extension in VIDEO_EXTS
+
+    val isAudio: Boolean
+        get() = !isDirectory && extension in AUDIO_EXTS
+
+    val isArchive: Boolean
+        get() = !isDirectory && extension in ARCHIVE_EXTS
+
+    val isZip: Boolean
+        get() = !isDirectory && extension == "zip"
+
+    val isApk: Boolean
+        get() = !isDirectory && extension == "apk"
+
+    val isDocument: Boolean
+        get() = !isDirectory && extension in DOC_EXTS
+
+    companion object {
+        val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif")
+        val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "flv", "3gp")
+        val AUDIO_EXTS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus")
+        val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "xml", "log")
+        val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz")
+
+        fun fromFile(file: File): LocalFileItem {
+            val isDir = file.isDirectory
+            val count = if (isDir) file.list()?.size ?: 0 else 0
+            return LocalFileItem(
+                file = file,
+                name = file.name,
+                path = file.absolutePath,
+                isDirectory = isDir,
+                sizeBytes = if (isDir) 0L else file.length(),
+                lastModified = file.lastModified(),
+                childCount = count
+            )
+        }
+    }
+}
+
+fun formatFileSize(bytes: Long): String {
+    if (bytes < 0) return "0 B"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
+        bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
+        bytes >= kb -> String.format(Locale.US, "%.1f KB", bytes / kb)
+        else -> "$bytes B"
+    }
+}

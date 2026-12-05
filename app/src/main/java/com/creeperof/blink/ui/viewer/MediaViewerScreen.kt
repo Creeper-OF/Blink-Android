@@ -1,0 +1,184 @@
+package com.creeperof.blink.ui.viewer
+
+import android.net.Uri
+import android.view.ViewGroup
+import androidx.annotation.OptIn
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import okhttp3.OkHttpClient
+import java.io.File
+
+data class MediaViewerPayload(
+    val title: String,
+    val localFile: File? = null,
+    val remoteUrl: String? = null,
+    val authHeader: String? = null,
+    val isVideo: Boolean = false,
+    val isAudio: Boolean = false
+)
+
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MediaViewerScreen(
+    payload: MediaViewerPayload,
+    onBack: () -> Unit
+) {
+    Scaffold(
+        containerColor = Color.Black,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = payload.title,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            tint = Color.White
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.Black.copy(alpha = 0.72f)
+                )
+            )
+        }
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .padding(padding),
+            contentAlignment = Alignment.Center
+        ) {
+            if (payload.isVideo || payload.isAudio) {
+                MediaStreamPlayer(payload = payload)
+            } else {
+                ZoomableImageViewer(payload = payload)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomableImageViewer(payload: MediaViewerPayload) {
+    val context = LocalContext.current
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    val imageRequest = remember(payload) {
+        val builder = ImageRequest.Builder(context)
+            .data(payload.localFile ?: payload.remoteUrl)
+            .crossfade(true)
+        if (!payload.authHeader.isNullOrBlank()) {
+            builder.addHeader("Authorization", payload.authHeader)
+        }
+        builder.build()
+    }
+
+    AsyncImage(
+        model = imageRequest,
+        contentDescription = payload.title,
+        contentScale = ContentScale.Fit,
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                    scale = nextScale
+                    offset = if (nextScale > 1f) offset + pan else Offset.Zero
+                }
+            }
+            .graphicsLayer(
+                scaleX = scale,
+                scaleY = scale,
+                translationX = offset.x,
+                translationY = offset.y
+            )
+    )
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun MediaStreamPlayer(payload: MediaViewerPayload) {
+    val context = LocalContext.current
+    val exoPlayer = remember(payload) {
+        val builder = ExoPlayer.Builder(context)
+        if (payload.remoteUrl != null) {
+            val dataSourceFactory = OkHttpDataSource.Factory(OkHttpClient())
+            if (!payload.authHeader.isNullOrBlank()) {
+                dataSourceFactory.setDefaultRequestProperties(
+                    mapOf("Authorization" to payload.authHeader)
+                )
+            }
+            builder.setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+        }
+        builder.build().apply {
+            val uri = payload.localFile?.let { Uri.fromFile(it) } ?: Uri.parse(payload.remoteUrl)
+            setMediaItem(MediaItem.fromUri(uri))
+            prepare()
+            playWhenReady = true
+        }
+    }
+
+    DisposableEffect(exoPlayer) {
+        onDispose { exoPlayer.release() }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                player = exoPlayer
+                useController = true
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+        },
+        modifier = Modifier.fillMaxSize()
+    )
+}

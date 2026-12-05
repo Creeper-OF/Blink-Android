@@ -1,0 +1,220 @@
+package com.creeperof.blink.protocol
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okio.BufferedSink
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+sealed class BlinkRemoteException(message: String, cause: Throwable? = null) : IOException(message, cause) {
+    class AuthRequired : BlinkRemoteException("需要输入电脑端 Blink 共享账号与密码")
+    class ReadOnlyShare : BlinkRemoteException("该共享目录为只读模式，无法写入或删除")
+    class NotFound : BlinkRemoteException("远端文件或目录不存在")
+    class ServerError(val code: Int, detail: String) : BlinkRemoteException("服务器返回错误 ($code)：$detail")
+}
+
+data class PeerCredentials(
+    val username: String = "blink",
+    val password: String = ""
+)
+
+class BlinkWebDavClient(
+    private val httpClient: OkHttpClient = defaultHttpClient()
+) {
+    fun buildDavUrl(peer: LanPeer, remotePath: String, isDirectory: Boolean = false): String {
+        val normalized = WebDavXmlParser.normalizeDavPath(remotePath)
+        val encodedSegments = normalized
+            .split('/')
+            .filter { it.isNotEmpty() }
+            .joinToString("/") { segment ->
+                URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+            }
+        val base = peer.baseUrl.trimEnd('/')
+        return if (encodedSegments.isEmpty()) {
+            "$base/dav/"
+        } else {
+            "$base/dav/$encodedSegments" + if (isDirectory) "/" else ""
+        }
+    }
+
+    fun buildAuthHeader(credentials: PeerCredentials?): String? {
+        if (credentials == null) return null
+        if (credentials.username.isBlank() && credentials.password.isBlank()) return null
+        return Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
+    }
+
+    suspend fun listDirectory(
+        peer: LanPeer,
+        remotePath: String,
+        credentials: PeerCredentials? = null
+    ): List<WebDavEntry> = withContext(Dispatchers.IO) {
+        val url = buildDavUrl(peer, remotePath, isDirectory = true)
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .method("PROPFIND", null)
+            .header("Depth", "1")
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+            val xml = resp.body?.string().orEmpty()
+            WebDavXmlParser.parsePropfindResponse(xml, remotePath)
+        }
+    }
+
+    suspend fun createDirectory(
+        peer: LanPeer,
+        parentRemotePath: String,
+        folderName: String,
+        credentials: PeerCredentials? = null
+    ) = withContext(Dispatchers.IO) {
+        val cleanName = folderName.trim().replace('/', '_').replace('\\', '_')
+        require(cleanName.isNotEmpty()) { "文件夹名称不能为空" }
+        val targetPath = joinRemotePath(parentRemotePath, cleanName)
+        val reqBuilder = Request.Builder()
+            .url(buildDavUrl(peer, targetPath, isDirectory = true))
+            .method("MKCOL", null)
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+        }
+    }
+
+    suspend fun deleteEntry(
+        peer: LanPeer,
+        remotePath: String,
+        credentials: PeerCredentials? = null
+    ) = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder()
+            .url(buildDavUrl(peer, remotePath))
+            .delete()
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+        }
+    }
+
+    suspend fun downloadFile(
+        peer: LanPeer,
+        remotePath: String,
+        destFile: File,
+        credentials: PeerCredentials? = null,
+        onProgress: (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ) = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder()
+            .url(buildDavUrl(peer, remotePath))
+            .get()
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+            val body = resp.body ?: throw IOException("响应内容为空")
+            val total = body.contentLength()
+            destFile.parentFile?.mkdirs()
+            val tempFile = File(destFile.parentFile, ".${destFile.name}.blinktmp")
+            try {
+                body.byteStream().use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var copied = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            copied += read
+                            onProgress(copied, total)
+                        }
+                        output.flush()
+                    }
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!tempFile.renameTo(destFile)) {
+                    tempFile.copyTo(destFile, overwrite = true)
+                    tempFile.delete()
+                }
+            } catch (e: Exception) {
+                tempFile.delete()
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Uploads a local file via HTTP PUT with explicit Content-Length
+     * (Windows Blink ShareServer.cpp reads exact Content-Length bytes).
+     */
+    suspend fun uploadFile(
+        peer: LanPeer,
+        remoteDirPath: String,
+        localFile: File,
+        credentials: PeerCredentials? = null,
+        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ) = withContext(Dispatchers.IO) {
+        require(localFile.exists() && localFile.isFile) { "本地文件不存在" }
+        val targetPath = joinRemotePath(remoteDirPath, localFile.name)
+        val totalBytes = localFile.length()
+
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = totalBytes
+            override fun writeTo(sink: BufferedSink) {
+                val buffer = ByteArray(64 * 1024)
+                var sent = 0L
+                FileInputStream(localFile).use { fis ->
+                    while (true) {
+                        val read = fis.read(buffer)
+                        if (read <= 0) break
+                        sink.write(buffer, 0, read)
+                        sent += read
+                        onProgress(sent, totalBytes)
+                    }
+                }
+            }
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(buildDavUrl(peer, targetPath))
+            .put(body)
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+        }
+    }
+
+    private fun checkResponseCode(code: Int, message: String) {
+        when (code) {
+            in 200..299 -> return
+            401 -> throw BlinkRemoteException.AuthRequired()
+            403 -> throw BlinkRemoteException.ReadOnlyShare()
+            404 -> throw BlinkRemoteException.NotFound()
+            else -> throw BlinkRemoteException.ServerError(code, message)
+        }
+    }
+
+    companion object {
+        fun joinRemotePath(parent: String, child: String): String {
+            val base = WebDavXmlParser.normalizeDavPath(parent)
+            val cleanChild = child.trim('/')
+            return if (base == "/") "/$cleanChild" else "$base/$cleanChild"
+        }
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+}
