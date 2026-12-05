@@ -24,13 +24,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
@@ -46,6 +46,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +63,7 @@ import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.ui.components.LocalFileThumbnail
 import com.creeperof.blink.ui.components.RemoteFileIcon
@@ -80,7 +82,8 @@ fun PaneContentView(
     searchQuery: String,
     showSystemStorage: Boolean,
     storageSpace: StorageSpaceInfo,
-    allPeers: List<LanPeer>,
+    savedPeers: List<LanPeer>,
+    unsavedDiscoveredPeers: List<LanPeer>,
     isScanningPeers: Boolean,
     onFocusPane: () -> Unit,
     onStepUp: () -> Unit,
@@ -92,7 +95,8 @@ fun PaneContentView(
     onOpenRemoteHub: () -> Unit,
     onScanPeers: () -> Unit,
     onRequestAddManualPeer: () -> Unit,
-    onRemoveManualPeer: (String) -> Unit,
+    onSaveDiscoveredPeer: (LanPeer) -> Unit,
+    onLongPressSavedPeer: (LanPeer) -> Unit,
     onOpenRemotePeer: (LanPeer) -> Unit,
     onLocalItemClick: (LocalFileItem) -> Unit,
     onLocalItemLongClick: (LocalFileItem) -> Unit,
@@ -111,7 +115,6 @@ fun PaneContentView(
             .fillMaxSize()
             .clickable(enabled = isDualPane && !isActive, onClick = onFocusPane)
     ) {
-        // In dual-pane (MT Manager style), each pane shows its own compact highlighted path header
         if (isDualPane) {
             val headerBg = if (isActive) {
                 MaterialTheme.colorScheme.primaryContainer
@@ -163,7 +166,7 @@ fun PaneContentView(
                         compact = isDualPane,
                         showSystemStorage = showSystemStorage,
                         storageSpace = storageSpace,
-                        remotePeerCount = allPeers.size,
+                        remotePeerCount = savedPeers.size,
                         onOpenMainStorage = { onFocusPane(); onOpenMainStorage() },
                         onOpenSystemRoot = { onFocusPane(); onOpenSystemRoot() },
                         onOpenDownload = { onFocusPane(); onOpenDownload() },
@@ -201,12 +204,14 @@ fun PaneContentView(
                 PaneMode.RemoteHub -> {
                     RemoteHubPaneContent(
                         compact = isDualPane,
-                        peers = allPeers,
+                        savedPeers = savedPeers,
+                        unsavedDiscoveredPeers = unsavedDiscoveredPeers,
                         isScanning = isScanningPeers,
                         onScan = { onFocusPane(); onScanPeers() },
                         onAddManual = { onFocusPane(); onRequestAddManualPeer() },
                         onOpenPeer = { onFocusPane(); onOpenRemotePeer(it) },
-                        onRemovePeer = onRemoveManualPeer
+                        onLongPressSavedPeer = { onFocusPane(); onLongPressSavedPeer(it) },
+                        onSaveDiscoveredPeer = { onFocusPane(); onSaveDiscoveredPeer(it) }
                     )
                 }
 
@@ -283,7 +288,7 @@ fun PaneContentView(
                         pane.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                         pane.error != null -> PaneErrorState(pane.error, onRetry, Modifier.align(Alignment.Center))
                         entries.isEmpty() -> Text(
-                            text = if (pane.mode.remotePath == "/") "电脑端暂无已启用共享" else "目录为空",
+                            text = if (pane.mode.remotePath == "/") "暂无可浏览目录" else "目录为空",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.Center)
@@ -301,7 +306,8 @@ fun PaneContentView(
                                         entry = entry,
                                         compact = isDualPane,
                                         selected = entry.remotePath in pane.selectedKeys,
-                                        canDelete = pane.mode.remotePath != "/",
+                                        canDelete = pane.mode.peer.protocol == RemoteProtocol.SFTP || pane.mode.remotePath != "/",
+                                        canStream = pane.mode.peer.protocol == RemoteProtocol.WEBDAV,
                                         onClick = { onFocusPane(); onRemoteEntryClick(entry) },
                                         onLongClick = { onFocusPane(); onRemoteEntryLongClick(entry) },
                                         onDownload = { onFocusPane(); onRemoteDownload(entry) },
@@ -320,15 +326,18 @@ fun PaneContentView(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RemoteHubPaneContent(
     compact: Boolean,
-    peers: List<LanPeer>,
+    savedPeers: List<LanPeer>,
+    unsavedDiscoveredPeers: List<LanPeer>,
     isScanning: Boolean,
     onScan: () -> Unit,
     onAddManual: () -> Unit,
     onOpenPeer: (LanPeer) -> Unit,
-    onRemovePeer: (String) -> Unit
+    onLongPressSavedPeer: (LanPeer) -> Unit,
+    onSaveDiscoveredPeer: (LanPeer) -> Unit
 ) {
     LazyColumn(
         contentPadding = PaddingValues(if (compact) 8.dp else 16.dp),
@@ -340,30 +349,34 @@ private fun RemoteHubPaneContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Button(
-                    onClick = onScan,
-                    enabled = !isScanning,
-                    modifier = Modifier.weight(1f)
-                ) {
+                Button(onClick = onAddManual, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.size(4.dp))
+                    Text(if (compact) "添加" else "添加 SFTP / WebDAV", maxLines = 1)
+                }
+                Button(onClick = onScan, enabled = !isScanning) {
                     if (isScanning) {
                         CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                     } else {
                         Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.size(4.dp))
-                        Text(if (compact) "扫描" else "扫描局域网 Blink", maxLines = 1)
-                    }
-                }
-                Button(onClick = onAddManual) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    if (!compact) {
-                        Spacer(Modifier.size(4.dp))
-                        Text("手动添加")
+                        if (!compact) {
+                            Spacer(Modifier.size(4.dp))
+                            Text("扫描局域网")
+                        }
                     }
                 }
             }
         }
 
-        if (peers.isEmpty() && !isScanning) {
+        // Section 1: Saved Remote Storages (manual SFTP/WebDAV > LAN-added; long-press to reorder)
+        item {
+            Text(
+                text = if (savedPeers.isEmpty()) "已添加的远端存储" else "已添加的远端存储（长按可排序）",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (savedPeers.isEmpty()) {
             item {
                 Card(
                     shape = RoundedCornerShape(14.dp),
@@ -371,59 +384,120 @@ private fun RemoteHubPaneContent(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "未发现局域网内的电脑端 Blink。\n请确认电脑与手机在同一 Wi-Fi 下并已开启 Blink 共享服务，或点击右上角手动添加。",
+                        text = "暂无已添加的远端存储。手动添加的 SFTP / WebDAV 或从下方添加的局域网主机都会显示在这里与左侧菜单中。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp)
                     )
                 }
             }
+        } else {
+            items(savedPeers, key = { "saved_${it.id}" }) { peer ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 1.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .combinedClickable(
+                            onClick = { onOpenPeer(peer) },
+                            onLongClick = { onLongPressSavedPeer(peer) }
+                        )
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(if (compact) 10.dp else 14.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (peer.protocol == RemoteProtocol.SFTP) Icons.Rounded.Dns else Icons.Rounded.Computer,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(if (compact) 26.dp else 32.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = peer.deviceName,
+                                style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${peer.protocol.label} · ${peer.ip}:${peer.port}" +
+                                    if (peer.isManual) " · 手动" else " · 局域网",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
         }
 
-        items(peers, key = { it.id }) { peer ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                tonalElevation = 1.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable { onOpenPeer(peer) }
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(if (compact) 10.dp else 14.dp)
+        // Section 2: Discovered LAN Blink PCs (not shown in side drawer until added)
+        item {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "局域网扫描到的电脑端 Blink",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        if (unsavedDiscoveredPeers.isEmpty() && !isScanning) {
+            item {
+                Text(
+                    text = "暂未发现新的局域网 Blink 主机，点击上方「扫描」可重新探测。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            items(unsavedDiscoveredPeers, key = { "lan_${it.id}" }) { peer ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onOpenPeer(peer) }
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Computer,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(if (compact) 26.dp else 34.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = peer.deviceName,
-                            style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(if (compact) 10.dp else 12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Computer,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(if (compact) 24.dp else 30.dp)
                         )
-                        Text(
-                            text = "${peer.ip}:${peer.port}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                    }
-                    Icon(
-                        imageVector = if (peer.requireAuth) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    if (peer.isManual) {
-                        IconButton(onClick = { onRemovePeer(peer.id) }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "移除", modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = peer.deviceName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${peer.ip}:${peer.port} · ${peer.shareCount} 个共享",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                        if (compact) {
+                            IconButton(onClick = { onSaveDiscoveredPeer(peer) }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.BookmarkAdd, contentDescription = "添加到远端存储")
+                            }
+                        } else {
+                            TextButton(onClick = { onSaveDiscoveredPeer(peer) }) {
+                                Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.size(4.dp))
+                                Text("添加")
+                            }
                         }
                     }
                 }
@@ -563,6 +637,7 @@ private fun RemoteEntryRow(
     compact: Boolean,
     selected: Boolean,
     canDelete: Boolean,
+    canStream: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onDownload: () -> Unit,
@@ -627,7 +702,7 @@ private fun RemoteEntryRow(
             }
             if (!compact) {
                 if (!entry.isDirectory) {
-                    if (entry.isVideo || entry.isAudio || entry.isImage) {
+                    if (canStream && (entry.isVideo || entry.isAudio || entry.isImage)) {
                         IconButton(onClick = onClick) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = "在线播放", tint = MaterialTheme.colorScheme.primary)
                         }

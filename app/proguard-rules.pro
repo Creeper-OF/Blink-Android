@@ -5,3 +5,9 @@
 # OkHttp
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# JSch SFTP crypto & channel classes loaded dynamically via Class.forName
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.ietf.jgss.**

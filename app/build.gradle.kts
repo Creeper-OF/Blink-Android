@@ -12,8 +12,8 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -86,6 +86,9 @@ dependencies {
 
     // OkHttp for Blink WebDAV / HTTP (port 52440)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Modern JSch fork for native SFTP client (Windows Blink 2222 / NAS / VPS)
+    implementation("com.github.mwiede:jsch:0.2.21")
 
     // Coil for local & remote image/video thumbnails
     implementation("io.coil-kt:coil-compose:2.7.0")

@@ -1,5 +1,7 @@
 package com.creeperof.blink.ui.workspace
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,42 +11,52 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentPasteGo
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.RemoteProtocol
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BlinkDrawerContent(
     activePaneLabel: String,
     activeMode: PaneMode,
-    peers: List<LanPeer>,
-    isScanning: Boolean,
+    savedPeers: List<LanPeer>,
+    clipboardSyncRunning: Boolean,
+    clipboardPeerCount: Int,
+    phoneShareRunning: Boolean,
     onGoHome: () -> Unit,
     onOpenSystemRoot: () -> Unit,
     onOpenInternalStorage: () -> Unit,
     onOpenRemotePeer: (LanPeer) -> Unit,
+    onLongPressSavedPeer: (LanPeer) -> Unit,
     onOpenRemoteHub: () -> Unit,
-    onScanPeers: () -> Unit,
+    onOpenClipboardSync: () -> Unit,
+    onOpenPhoneShare: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     ModalDrawerSheet {
@@ -103,58 +115,68 @@ fun BlinkDrawerContent(
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
 
-            // 远端存储（分类）
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 24.dp, end = 12.dp, top = 2.dp, bottom = 4.dp)
-            ) {
-                Text(
-                    text = "远端存储",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                IconButton(
-                    onClick = onScanPeers,
-                    enabled = !isScanning,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.Refresh,
-                        contentDescription = "扫描局域网 Blink",
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+            // 远端存储（仅显示已添加的远端存储；支持长按排序）
+            Text(
+                text = "远端存储",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+            )
 
-            if (peers.isEmpty()) {
+            if (savedPeers.isEmpty()) {
                 Text(
-                    text = if (isScanning) "正在扫描局域网电脑..." else "暂无已发现或已添加的远端设备",
+                    text = "暂未添加远端存储（扫描到的局域网主机需先添加）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
                 )
             } else {
-                peers.forEach { peer ->
+                savedPeers.forEach { peer ->
                     val selected = (activeMode as? PaneMode.RemoteDir)?.peer?.id == peer.id
-                    NavigationDrawerItem(
-                        label = {
-                            Column {
-                                Text(peer.deviceName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val bg = if (selected) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    }
+                    Surface(
+                        color = bg,
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .combinedClickable(
+                                onClick = { onOpenRemotePeer(peer) },
+                                onLongClick = { onLongPressSavedPeer(peer) }
+                            )
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (peer.protocol == RemoteProtocol.SFTP) Icons.Rounded.Dns else Icons.Rounded.Computer,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${peer.ip}:${peer.port}",
+                                    text = peer.deviceName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${peer.protocol.label} · ${peer.ip}:${peer.port}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
-                        },
-                        selected = selected,
-                        onClick = { onOpenRemotePeer(peer) },
-                        icon = { Icon(Icons.Rounded.Computer, contentDescription = null) },
-                        modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
-                    )
+                        }
+                    }
                 }
             }
 
@@ -163,6 +185,48 @@ fun BlinkDrawerContent(
                 selected = activeMode == PaneMode.RemoteHub,
                 onClick = onOpenRemoteHub,
                 icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
+
+            // Blink 伴侣工具
+            Text(
+                text = "Blink 伴侣",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+            )
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text("剪贴板双向同步")
+                        Text(
+                            text = if (clipboardSyncRunning) "运行中 · $clipboardPeerCount 台在线" else "未开启 (端口 52442)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (clipboardSyncRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                selected = false,
+                onClick = onOpenClipboardSync,
+                icon = { Icon(Icons.Rounded.ContentPasteGo, contentDescription = null) },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text("手机共享给电脑")
+                        Text(
+                            text = if (phoneShareRunning) "已开启局域网 WebDAV" else "未开启",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (phoneShareRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                selected = false,
+                onClick = onOpenPhoneShare,
+                icon = { Icon(Icons.Rounded.WifiTethering, contentDescription = null) },
                 modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
             )
 

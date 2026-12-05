@@ -12,10 +12,12 @@ import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.SavedPeerStore
 import com.creeperof.blink.data.SortOrder
 import com.creeperof.blink.protocol.BlinkRemoteException
+import com.creeperof.blink.protocol.BlinkSftpClient
 import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanDiscoveryClient
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
+import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.service.TransferManager
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +33,7 @@ import java.io.FileOutputStream
 class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
     private val localRepo = LocalFileRepository()
     private val webDavClient = BlinkWebDavClient()
+    private val sftpClient = BlinkSftpClient()
     private val peerStore = SavedPeerStore(application)
     private val settingsStore = AppSettingsStore(application)
 
@@ -41,7 +44,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             showSystemStorage = settingsStore.showSystemStorage,
             showHiddenFiles = settingsStore.showHiddenFiles,
             storageSpace = AppSettingsStore.queryStorageSpace(Environment.getExternalStorageDirectory()),
-            manualPeers = peerStore.loadManualPeers()
+            savedPeers = peerStore.loadSavedPeers()
         )
     )
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
@@ -59,14 +62,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun toggleDualPane() {
         _uiState.update { state ->
             if (!state.isDualPane) {
-                // Entering dual-pane: keep left pane untouched, right pane ALWAYS starts at Home
                 state.copy(
                     isDualPane = true,
                     rightPane = PaneState(mode = PaneMode.Home),
                     searchQuery = ""
                 )
             } else {
-                // Returning to single-pane: focus stays on left pane
                 state.copy(
                     isDualPane = false,
                     activePane = PaneId.LEFT,
@@ -107,7 +108,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(storageSpace = info) }
     }
 
-    // ---- Navigation (operates on target pane or activePane) ----
+    // ---- Navigation ----
 
     fun navigateHome(paneId: PaneId = _uiState.value.activePane) {
         updatePane(paneId) { PaneState(mode = PaneMode.Home) }
@@ -142,26 +143,24 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openRemoteHub(paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
-        updatePane(paneId) {
-            PaneState(mode = PaneMode.RemoteHub)
-        }
+        updatePane(paneId) { PaneState(mode = PaneMode.RemoteHub) }
         scanLanPeers()
     }
 
     fun openCloudPlaceholder(paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
-        updatePane(paneId) {
-            PaneState(mode = PaneMode.CloudPlaceholder)
-        }
+        updatePane(paneId) { PaneState(mode = PaneMode.CloudPlaceholder) }
     }
 
     fun openRemotePeer(peer: LanPeer, remotePath: String = "/", paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
         val savedCreds = peerStore.getCredentials(peer.id)
         updatePane(paneId) {
+            val prevPeer = (it.mode as? PaneMode.RemoteDir)?.peer
+            val creds = if (prevPeer?.id == peer.id && it.credentials != null) it.credentials else savedCreds
             it.copy(
                 mode = PaneMode.RemoteDir(peer, remotePath),
-                credentials = it.credentials ?: savedCreds,
+                credentials = creds,
                 selectedKeys = emptySet(),
                 error = null,
                 needsAuth = false
@@ -170,11 +169,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         refreshPane(paneId)
     }
 
-    /**
-     * Up button / Back action for the active pane.
-     * In LocalDir, strictly steps up to real parent directory (/storage/emulated/0 -> /storage/emulated -> /storage -> /)
-     * and stops at "/" without returning to Home.
-     */
     fun stepUp(paneId: PaneId = _uiState.value.activePane): Boolean {
         val pane = _uiState.value.pane(paneId)
         if (pane.isSelectionMode) {
@@ -248,7 +242,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     updatePane(paneId) { it.copy(isLoading = true, error = null, needsAuth = false) }
                     val creds = _uiState.value.pane(paneId).credentials
                     val res = runCatching {
-                        webDavClient.listDirectory(mode.peer, mode.remotePath, creds)
+                        when (mode.peer.protocol) {
+                            RemoteProtocol.WEBDAV -> webDavClient.listDirectory(mode.peer, mode.remotePath, creds)
+                            RemoteProtocol.SFTP -> sftpClient.listDirectory(mode.peer, mode.remotePath, creds)
+                        }
                     }
                     res.fold(
                         onSuccess = { list ->
@@ -259,7 +256,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             if (err is BlinkRemoteException.AuthRequired) {
                                 updatePane(paneId) { it.copy(isLoading = false, needsAuth = true) }
                             } else {
-                                updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "无法连接电脑端 Blink") }
+                                updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "无法连接远端存储") }
                             }
                         }
                     )
@@ -268,7 +265,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // ---- Peers & Auth ----
+    // ---- Saved & Discovered Peers (with priority + long-press reorder) ----
 
     fun scanLanPeers() {
         viewModelScope.launch {
@@ -279,21 +276,44 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     discoveredPeers = found,
-                    manualPeers = peerStore.loadManualPeers(),
+                    savedPeers = peerStore.loadSavedPeers(),
                     isScanningPeers = false
                 )
             }
         }
     }
 
-    fun addManualPeer(peer: LanPeer) {
-        peerStore.saveManualPeer(peer)
-        _uiState.update { it.copy(manualPeers = peerStore.loadManualPeers(), message = "已添加 ${peer.deviceName}") }
+    fun addManualPeer(peer: LanPeer, initialCredentials: PeerCredentials? = null) {
+        val updated = peerStore.savePeer(peer.copy(isManual = true))
+        if (initialCredentials != null && initialCredentials.username.isNotBlank()) {
+            peerStore.saveCredentials(peer.id, initialCredentials)
+        }
+        _uiState.update { it.copy(savedPeers = updated, message = "已添加远端存储：${peer.deviceName}") }
     }
 
-    fun removeManualPeer(peerId: String) {
-        peerStore.removeManualPeer(peerId)
-        _uiState.update { it.copy(manualPeers = peerStore.loadManualPeers()) }
+    fun saveDiscoveredPeer(peer: LanPeer) {
+        val updated = peerStore.savePeer(peer.copy(isManual = false))
+        _uiState.update { it.copy(savedPeers = updated, message = "已将 ${peer.deviceName} 添加到远端存储列表") }
+    }
+
+    fun removeSavedPeer(peerId: String) {
+        val updated = peerStore.removePeer(peerId)
+        _uiState.update { it.copy(savedPeers = updated, message = "已移除该远端存储") }
+    }
+
+    fun moveSavedPeerUp(peerId: String) {
+        val updated = peerStore.movePeer(peerId, -1)
+        _uiState.update { it.copy(savedPeers = updated) }
+    }
+
+    fun moveSavedPeerDown(peerId: String) {
+        val updated = peerStore.movePeer(peerId, +1)
+        _uiState.update { it.copy(savedPeers = updated) }
+    }
+
+    fun pinSavedPeerToTop(peerId: String) {
+        val updated = peerStore.pinPeerToTop(peerId)
+        _uiState.update { it.copy(savedPeers = updated) }
     }
 
     fun submitCredentials(paneId: PaneId, credentials: PeerCredentials) {
@@ -305,7 +325,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         updatePane(paneId) { it.copy(needsAuth = false) }
     }
 
-    // ---- Selection & Single/Dual Pane Operations ----
+    // ---- Selection & File Operations ----
 
     fun toggleSelection(paneId: PaneId, key: String) {
         setActivePane(paneId)
@@ -336,14 +356,19 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             is PaneMode.RemoteDir -> {
-                if (mode.remotePath == "/") {
+                if (mode.peer.protocol == RemoteProtocol.WEBDAV && mode.peer.basePath.isBlank() && mode.remotePath == "/") {
                     showMessage("请先进入电脑端具体共享目录再新建文件夹")
                     return
                 }
                 viewModelScope.launch {
-                    runCatching { webDavClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials) }.fold(
+                    runCatching {
+                        when (mode.peer.protocol) {
+                            RemoteProtocol.WEBDAV -> webDavClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
+                            RemoteProtocol.SFTP -> sftpClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
+                        }
+                    }.fold(
                         onSuccess = {
-                            showMessage("已在电脑端创建文件夹：$name")
+                            showMessage("已在远端创建文件夹：$name")
                             refreshPane(paneId)
                         },
                         onFailure = { showMessage(it.message ?: "创建失败") }
@@ -390,8 +415,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 viewModelScope.launch {
                     var failed: String? = null
                     for (entry in targets) {
-                        runCatching { webDavClient.deleteEntry(mode.peer, entry.remotePath, pane.credentials) }
-                            .onFailure { failed = it.message }
+                        runCatching {
+                            when (mode.peer.protocol) {
+                                RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(mode.peer, entry.remotePath, pane.credentials)
+                                RemoteProtocol.SFTP -> sftpClient.deleteEntry(mode.peer, entry.remotePath, entry.isDirectory, pane.credentials)
+                            }
+                        }.onFailure { failed = it.message }
                     }
                     showMessage(failed ?: "已删除 ${targets.size} 项")
                     refreshPane(paneId)
@@ -504,17 +533,17 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        // 2. Local -> Remote Blink PC (auto upload!)
+        // 2. Local -> Remote (WebDAV or SFTP)
         if ((srcMode is PaneMode.LocalDir || srcMode is PaneMode.LocalCategory) && dstMode is PaneMode.RemoteDir) {
-            if (dstMode.remotePath == "/") {
-                showMessage("请先在另一侧进入电脑端具体共享目录再上传")
+            if (dstMode.peer.protocol == RemoteProtocol.WEBDAV && dstMode.peer.basePath.isBlank() && dstMode.remotePath == "/") {
+                showMessage("请先在另一侧进入具体共享目录再上传")
                 return
             }
             val files = srcPane.localItems
                 .filter { it.path in srcPane.selectedKeys && !it.isDirectory }
                 .map { it.file }
             if (files.isEmpty()) {
-                showMessage("请选择本地文件进行上传（暂不支持整文件夹直接上传）")
+                showMessage("请选择本地文件进行上传")
                 return
             }
             val app = getApplication<Application>()
@@ -539,7 +568,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        // 3. Remote Blink PC -> Local (auto download!)
+        // 3. Remote (WebDAV or SFTP) -> Local
         if (srcMode is PaneMode.RemoteDir && dstMode is PaneMode.LocalDir) {
             val entries = srcPane.remoteEntries.filter { it.remotePath in srcPane.selectedKeys && !it.isDirectory }
             if (entries.isEmpty()) {
@@ -570,7 +599,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        showMessage("请先将另一侧窗口打开为本地目录或电脑共享目录")
+        showMessage("请先将另一侧窗口打开为本地目录或远端存储目录")
     }
 
     fun downloadRemoteEntryToDefaultDir(paneId: PaneId, entry: WebDavEntry) {
@@ -600,7 +629,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val paneId = _uiState.value.activePane
         val pane = _uiState.value.pane(paneId)
         val mode = pane.mode as? PaneMode.RemoteDir ?: return
-        if (mode.remotePath == "/") {
+        if (mode.peer.protocol == RemoteProtocol.WEBDAV && mode.peer.basePath.isBlank() && mode.remotePath == "/") {
             showMessage("请先进入一个具体的共享目录再上传")
             return
         }

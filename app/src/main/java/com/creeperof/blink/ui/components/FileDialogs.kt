@@ -1,25 +1,50 @@
 package com.creeperof.blink.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
+import com.creeperof.blink.protocol.RemoteProtocol
+import com.creeperof.blink.service.ClipboardSyncManager
+import com.creeperof.blink.service.PhoneShareManager
 
 @Composable
 fun TextInputDialog(
@@ -44,10 +69,7 @@ fun TextInputDialog(
             )
         },
         confirmButton = {
-            TextButton(
-                onClick = { onConfirm(value.trim()) },
-                enabled = value.isNotBlank()
-            ) {
+            TextButton(onClick = { onConfirm(value.trim()) }, enabled = value.isNotBlank()) {
                 Text(confirmLabel)
             }
         },
@@ -68,12 +90,8 @@ fun ConfirmDeleteDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = { Text(message) },
-        confirmButton = {
-            TextButton(onClick = onConfirm) { Text("删除") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        }
+        confirmButton = { TextButton(onClick = onConfirm) { Text("删除") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
 
@@ -91,8 +109,8 @@ fun PeerAuthDialog(
         onDismissRequest = onDismiss,
         title = { Text("连接 $peerName") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("请输入 Windows 端 Blink 共享中心设置的独立账号密码：")
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("请输入远端存储的账号密码：")
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
@@ -118,52 +136,99 @@ fun PeerAuthDialog(
                 Text("连接")
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
 
 @Composable
 fun AddManualPeerDialog(
     onDismiss: () -> Unit,
-    onConfirm: (LanPeer) -> Unit
+    onConfirm: (LanPeer, PeerCredentials?) -> Unit
 ) {
-    var name by remember { mutableStateOf("我的电脑") }
+    var protocol by remember { mutableStateOf(RemoteProtocol.WEBDAV) }
+    var name by remember { mutableStateOf("") }
     var host by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("52440") }
+    var basePath by remember { mutableStateOf("") }
     var useHttps by remember { mutableStateOf(false) }
+    var username by remember { mutableStateOf("blink") }
+    var password by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("手动添加 Blink 电脑") },
+        title = { Text("添加远端存储") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = protocol == RemoteProtocol.WEBDAV,
+                        onClick = {
+                            protocol = RemoteProtocol.WEBDAV
+                            if (port == "22" || port == "2222") port = "52440"
+                        },
+                        label = { Text("WebDAV") }
+                    )
+                    FilterChip(
+                        selected = protocol == RemoteProtocol.SFTP,
+                        onClick = {
+                            protocol = RemoteProtocol.SFTP
+                            if (port == "52440" || port == "52443") port = "22"
+                        },
+                        label = { Text("SFTP (NAS/VPS)") }
+                    )
+                }
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("设备名称") },
+                    label = { Text("名称（可选）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = host,
                     onValueChange = { host = it },
-                    label = { Text("IP 或域名 (例如 192.168.1.10)") },
+                    label = { Text("主机 IP 或域名") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = port,
                     onValueChange = { port = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("WebDAV 端口 (默认 52440)") },
+                    label = { Text(if (protocol == RemoteProtocol.SFTP) "端口 (默认 22 / Blink 2222)" else "端口 (默认 52440)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = useHttps, onCheckedChange = { useHttps = it })
-                    Text("使用 HTTPS (如 52443 或公网域名)")
+                if (protocol == RemoteProtocol.WEBDAV) {
+                    OutlinedTextField(
+                        value = basePath,
+                        onValueChange = { basePath = it },
+                        label = { Text("自定义路径（Blink 留空，第三方如 /dav）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = useHttps, onCheckedChange = { useHttps = it })
+                        Text("使用 HTTPS")
+                    }
                 }
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("用户名") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
@@ -171,17 +236,21 @@ fun AddManualPeerDialog(
             TextButton(
                 onClick = {
                     if (host.isNotBlank() && portInt != null && portInt in 1..65535) {
-                        onConfirm(
-                            LanPeer(
-                                deviceName = name.ifBlank { host.trim() },
-                                ip = host.trim(),
-                                port = portInt,
-                                requireAuth = true,
-                                webDavEnabled = true,
-                                useHttps = useHttps,
-                                isManual = true
-                            )
+                        val peer = LanPeer(
+                            deviceName = name.trim().ifBlank { "${protocol.label} · ${host.trim()}" },
+                            ip = host.trim(),
+                            port = portInt,
+                            requireAuth = true,
+                            webDavEnabled = protocol == RemoteProtocol.WEBDAV,
+                            sftpEnabled = protocol == RemoteProtocol.SFTP,
+                            sftpPort = if (protocol == RemoteProtocol.SFTP) portInt else 2222,
+                            useHttps = useHttps && protocol == RemoteProtocol.WEBDAV,
+                            isManual = true,
+                            protocol = protocol,
+                            basePath = if (protocol == RemoteProtocol.WEBDAV) basePath.trim() else ""
                         )
+                        val creds = if (username.isNotBlank()) PeerCredentials(username.trim(), password) else null
+                        onConfirm(peer, creds)
                     }
                 },
                 enabled = host.isNotBlank() && portInt != null && portInt in 1..65535
@@ -189,8 +258,253 @@ fun AddManualPeerDialog(
                 Text("添加")
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+fun PeerReorderDialog(
+    peer: LanPeer,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onPinTop: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(peer.deviceName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${peer.protocol.label} · ${peer.ip}:${peer.port}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (canMoveUp) {
+                    OutlinedButton(onClick = { onPinTop(); onDismiss() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("置顶")
+                    }
+                    OutlinedButton(onClick = { onMoveUp(); onDismiss() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("上移一位")
+                    }
+                }
+                if (canMoveDown) {
+                    OutlinedButton(onClick = { onMoveDown(); onDismiss() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("下移一位")
+                    }
+                }
+                OutlinedButton(onClick = { onDelete(); onDismiss() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("从远端存储列表中移除", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
         }
+    )
+}
+
+@Composable
+fun ClipboardSyncDialog(
+    onDismiss: () -> Unit,
+    onNotice: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val state by ClipboardSyncManager.state.collectAsState()
+    var roomKey by remember { mutableStateOf(state.roomKey) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("局域网剪贴板同步 (52442)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("双向实时同步", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = if (state.isRunning) "已在线：${state.onlinePeers.size} 台设备" else "关闭状态",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = state.isRunning,
+                        onCheckedChange = { enable ->
+                            if (enable) ClipboardSyncManager.start(context, roomKey = roomKey.trim())
+                            else ClipboardSyncManager.stop(context)
+                        }
+                    )
+                }
+
+                OutlinedTextField(
+                    value = roomKey,
+                    onValueChange = { roomKey = it },
+                    label = { Text("房间口令（留空为公共房间，需与电脑端一致）") },
+                    singleLine = true,
+                    enabled = !state.isRunning,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                state.lastError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                }
+
+                if (state.isRunning) {
+                    Button(
+                        onClick = {
+                            val ok = ClipboardSyncManager.pushCurrentAndroidClipboard(context)
+                            onNotice(if (ok) "已将当前剪贴板推送到电脑" else "当前系统剪贴板为空")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("立即推送手机当前剪贴板到电脑")
+                    }
+                }
+
+                if (state.onlinePeers.isNotEmpty()) {
+                    Text(
+                        text = "在线设备：${state.onlinePeers.joinToString("、") { it.deviceName }}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                if (state.history.isNotEmpty()) {
+                    Text("最近同步记录（点击复制）：", style = MaterialTheme.typography.labelMedium)
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 160.dp)
+                    ) {
+                        items(state.history.take(8)) { item ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Blink", item.text))
+                                        onNotice("已复制到剪贴板")
+                                    }
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Text(
+                                        text = if (item.isOutgoing) "手机 → 电脑" else "来自 ${item.sender}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = item.text,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
+    )
+}
+
+@Composable
+fun PhoneShareDialog(
+    onDismiss: () -> Unit,
+    onNotice: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val state by PhoneShareManager.state.collectAsState()
+    var readOnly by remember { mutableStateOf(state.readOnly) }
+    var requireAuth by remember { mutableStateOf(state.requireAuth) }
+    var password by remember { mutableStateOf(state.password) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("手机反向共享给电脑") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "开启后将在局域网启动轻量 WebDAV 服务并响应 52441 发现包，电脑端 Blink 可直接扫描并挂载手机存储。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("开启共享服务", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = state.isRunning,
+                        onCheckedChange = { enable ->
+                            if (enable) {
+                                PhoneShareManager.start(
+                                    context = context,
+                                    readOnly = readOnly,
+                                    requireAuth = requireAuth,
+                                    password = password
+                                )
+                            } else {
+                                PhoneShareManager.stop(context)
+                            }
+                        }
+                    )
+                }
+                if (!state.isRunning) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = readOnly, onCheckedChange = { readOnly = it })
+                        Text("只读共享（禁止电脑端写入删除）")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = requireAuth, onCheckedChange = { requireAuth = it })
+                        Text("启用密码保护（用户名 blink）")
+                    }
+                    if (requireAuth) {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("访问密码") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Blink Share URL", state.davUrl))
+                                onNotice("已复制手机 WebDAV 地址")
+                            }
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("手机 WebDAV 地址（点击复制）", style = MaterialTheme.typography.labelSmall)
+                            Spacer(Modifier.height(2.dp))
+                            Text(state.davUrl, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+                state.error?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
     )
 }

@@ -17,7 +17,7 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 sealed class BlinkRemoteException(message: String, cause: Throwable? = null) : IOException(message, cause) {
-    class AuthRequired : BlinkRemoteException("需要输入电脑端 Blink 共享账号与密码")
+    class AuthRequired : BlinkRemoteException("需要输入远端存储的账号与密码")
     class ReadOnlyShare : BlinkRemoteException("该共享目录为只读模式，无法写入或删除")
     class NotFound : BlinkRemoteException("远端文件或目录不存在")
     class ServerError(val code: Int, detail: String) : BlinkRemoteException("服务器返回错误 ($code)：$detail")
@@ -40,10 +40,11 @@ class BlinkWebDavClient(
                 URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
             }
         val base = peer.baseUrl.trimEnd('/')
+        val davPrefix = if (peer.basePath.isNotBlank()) "" else "/dav"
         return if (encodedSegments.isEmpty()) {
-            "$base/dav/"
+            "$base$davPrefix/"
         } else {
-            "$base/dav/$encodedSegments" + if (isDirectory) "/" else ""
+            "$base$davPrefix/$encodedSegments" + if (isDirectory) "/" else ""
         }
     }
 
@@ -151,10 +152,6 @@ class BlinkWebDavClient(
         }
     }
 
-    /**
-     * Uploads a local file via HTTP PUT with explicit Content-Length
-     * (Windows Blink ShareServer.cpp reads exact Content-Length bytes).
-     */
     suspend fun uploadFile(
         peer: LanPeer,
         remoteDirPath: String,

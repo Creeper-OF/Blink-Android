@@ -6,9 +6,11 @@ import android.os.Build
 import com.creeperof.blink.data.TransferDirection
 import com.creeperof.blink.data.TransferStatus
 import com.creeperof.blink.data.TransferTask
+import com.creeperof.blink.protocol.BlinkSftpClient
 import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
+import com.creeperof.blink.protocol.RemoteProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,7 +24,8 @@ import java.util.UUID
 
 object TransferManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = BlinkWebDavClient()
+    private val webDavClient = BlinkWebDavClient()
+    private val sftpClient = BlinkSftpClient()
 
     private val _tasks = MutableStateFlow<List<TransferTask>>(emptyList())
     val tasks: StateFlow<List<TransferTask>> = _tasks.asStateFlow()
@@ -42,13 +45,23 @@ object TransferManager {
 
         scope.launch {
             val result = runCatching {
-                client.downloadFile(
-                    peer = peer,
-                    remotePath = remotePath,
-                    destFile = destFile,
-                    credentials = credentials
-                ) { copied, total ->
-                    updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
+                when (peer.protocol) {
+                    RemoteProtocol.WEBDAV -> webDavClient.downloadFile(
+                        peer = peer,
+                        remotePath = remotePath,
+                        destFile = destFile,
+                        credentials = credentials
+                    ) { copied, total ->
+                        updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
+                    }
+                    RemoteProtocol.SFTP -> sftpClient.downloadFile(
+                        peer = peer,
+                        remotePath = remotePath,
+                        destFile = destFile,
+                        credentials = credentials
+                    ) { copied, total ->
+                        updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
+                    }
                 }
                 destFile
             }
@@ -96,13 +109,23 @@ object TransferManager {
 
         scope.launch {
             val result = runCatching {
-                client.uploadFile(
-                    peer = peer,
-                    remoteDirPath = remoteDirPath,
-                    localFile = localFile,
-                    credentials = credentials
-                ) { sent, total ->
-                    updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
+                when (peer.protocol) {
+                    RemoteProtocol.WEBDAV -> webDavClient.uploadFile(
+                        peer = peer,
+                        remoteDirPath = remoteDirPath,
+                        localFile = localFile,
+                        credentials = credentials
+                    ) { sent, total ->
+                        updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
+                    }
+                    RemoteProtocol.SFTP -> sftpClient.uploadFile(
+                        peer = peer,
+                        remoteDirPath = remoteDirPath,
+                        localFile = localFile,
+                        credentials = credentials
+                    ) { sent, total ->
+                        updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
+                    }
                 }
             }
             result.fold(

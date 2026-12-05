@@ -77,8 +77,8 @@ data class WorkspaceUiState(
     val isGridView: Boolean = false,
     val searchQuery: String = "",
     val storageSpace: StorageSpaceInfo = StorageSpaceInfo(0L, 0L),
+    val savedPeers: List<LanPeer> = emptyList(),
     val discoveredPeers: List<LanPeer> = emptyList(),
-    val manualPeers: List<LanPeer> = emptyList(),
     val isScanningPeers: Boolean = false,
     val clipboard: PendingClipboard? = null,
     val message: String? = null
@@ -91,12 +91,11 @@ data class WorkspaceUiState(
 
     fun pane(id: PaneId): PaneState = if (id == PaneId.LEFT) leftPane else rightPane
 
-    val allPeers: List<LanPeer>
+    /** Discovered LAN hosts that have not yet been added to savedPeers. */
+    val unsavedDiscoveredPeers: List<LanPeer>
         get() {
-            val map = LinkedHashMap<String, LanPeer>()
-            discoveredPeers.forEach { map[it.id] = it }
-            manualPeers.forEach { map.putIfAbsent(it.id, it) }
-            return map.values.toList()
+            val savedIds = savedPeers.map { it.id }.toSet()
+            return discoveredPeers.filterNot { it.id in savedIds }
         }
 }
 

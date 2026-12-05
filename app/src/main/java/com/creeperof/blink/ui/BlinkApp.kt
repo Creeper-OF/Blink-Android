@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -43,7 +44,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.ViewSidebar
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
@@ -89,11 +89,18 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortOrder
+import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
+import com.creeperof.blink.service.ClipboardSyncManager
+import com.creeperof.blink.service.PhoneShareManager
 import com.creeperof.blink.service.TransferManager
 import com.creeperof.blink.ui.components.AddManualPeerDialog
+import com.creeperof.blink.ui.components.ClipboardSyncDialog
 import com.creeperof.blink.ui.components.ConfirmDeleteDialog
 import com.creeperof.blink.ui.components.PeerAuthDialog
+import com.creeperof.blink.ui.components.PeerReorderDialog
+import com.creeperof.blink.ui.components.PhoneShareDialog
 import com.creeperof.blink.ui.components.TextInputDialog
 import com.creeperof.blink.ui.components.TransferBanner
 import com.creeperof.blink.ui.viewer.MediaViewerPayload
@@ -121,6 +128,8 @@ fun BlinkApp(
 
     val state by viewModel.uiState.collectAsState()
     val transferTasks by TransferManager.tasks.collectAsState()
+    val clipboardState by ClipboardSyncManager.state.collectAsState()
+    val phoneShareState by PhoneShareManager.state.collectAsState()
 
     var hasStoragePermission by remember { mutableStateOf(checkStoragePermission(context)) }
     var mediaPayload by remember { mutableStateOf<MediaViewerPayload?>(null) }
@@ -129,10 +138,13 @@ fun BlinkApp(
     var showSortMenu by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showClipboardDialog by remember { mutableStateOf(false) }
+    var showPhoneShareDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showZipDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showAddPeerDialog by remember { mutableStateOf(false) }
+    var reorderTargetPeer by remember { mutableStateOf<LanPeer?>(null) }
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var singleDeleteLocal by remember { mutableStateOf<File?>(null) }
     var singleDeleteRemote by remember { mutableStateOf<WebDavEntry?>(null) }
@@ -168,7 +180,6 @@ fun BlinkApp(
         }
     }
 
-    // Full-screen media viewer overlay
     val activeMedia = mediaPayload
     if (activeMedia != null) {
         MediaViewerScreen(
@@ -198,8 +209,10 @@ fun BlinkApp(
                     "当前窗口"
                 },
                 activeMode = activePaneState.mode,
-                peers = state.allPeers,
-                isScanning = state.isScanningPeers,
+                savedPeers = state.savedPeers,
+                clipboardSyncRunning = clipboardState.isRunning,
+                clipboardPeerCount = clipboardState.onlinePeers.size,
+                phoneShareRunning = phoneShareState.isRunning,
                 onGoHome = {
                     scope.launch { drawerState.close() }
                     viewModel.navigateHome(state.activePane)
@@ -216,11 +229,22 @@ fun BlinkApp(
                     scope.launch { drawerState.close() }
                     viewModel.openRemotePeer(peer, "/", state.activePane)
                 },
+                onLongPressSavedPeer = { peer ->
+                    scope.launch { drawerState.close() }
+                    reorderTargetPeer = peer
+                },
                 onOpenRemoteHub = {
                     scope.launch { drawerState.close() }
                     viewModel.openRemoteHub(state.activePane)
                 },
-                onScanPeers = { viewModel.scanLanPeers() },
+                onOpenClipboardSync = {
+                    scope.launch { drawerState.close() }
+                    showClipboardDialog = true
+                },
+                onOpenPhoneShare = {
+                    scope.launch { drawerState.close() }
+                    showPhoneShareDialog = true
+                },
                 onOpenSettings = {
                     scope.launch { drawerState.close() }
                     showSettingsDialog = true
@@ -241,7 +265,6 @@ fun BlinkApp(
                         },
                         actions = {
                             if (state.isDualPane) {
-                                // Direct cross-pane Copy / Move (including Local <-> Blink PC!)
                                 IconButton(onClick = { viewModel.transferToOtherPane(move = false) }) {
                                     Icon(Icons.Rounded.ContentCopy, contentDescription = "复制到另一侧")
                                 }
@@ -285,14 +308,12 @@ fun BlinkApp(
                             }
                         },
                         title = {
-                            Column {
-                                Text(
-                                    text = if (state.isDualPane) "Blink · 双窗口" else activePaneState.headerTitle,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
+                            Text(
+                                text = if (state.isDualPane) "Blink · 双窗口" else activePaneState.headerTitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleMedium
+                            )
                         },
                         actions = {
                             if (activePaneState.canStepUp) {
@@ -321,7 +342,7 @@ fun BlinkApp(
                                 ) {
                                     DropdownMenuItem(
                                         text = { Text(if (state.isDualPane) "关闭双窗口（单窗口）" else "双窗口") },
-                                        leadingIcon = { Icon(Icons.Rounded.ViewSidebar, contentDescription = null) },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ViewSidebar, contentDescription = null) },
                                         onClick = {
                                             showOverflowMenu = false
                                             viewModel.toggleDualPane()
@@ -396,7 +417,6 @@ fun BlinkApp(
             },
             bottomBar = {
                 if (state.isDualPane) {
-                    // MT Manager style compact bottom toolbar
                     Surface(tonalElevation = 3.dp) {
                         Row(
                             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -429,7 +449,11 @@ fun BlinkApp(
             },
             floatingActionButton = {
                 val remoteMode = activePaneState.mode as? PaneMode.RemoteDir
-                if (!state.isDualPane && remoteMode != null && remoteMode.remotePath != "/") {
+                val canUploadHere = remoteMode != null &&
+                    (remoteMode.peer.protocol == RemoteProtocol.SFTP ||
+                        remoteMode.peer.basePath.isNotBlank() ||
+                        remoteMode.remotePath != "/")
+                if (!state.isDualPane && canUploadHere) {
                     FloatingActionButton(onClick = { uploadPicker.launch(arrayOf("*/*")) }) {
                         Icon(Icons.Rounded.CloudUpload, contentDescription = "上传本地文件")
                     }
@@ -485,7 +509,6 @@ fun BlinkApp(
                     )
                 }
 
-                // Single-pane paste banner when clipboard is active
                 if (!state.isDualPane && state.clipboard != null && activePaneState.mode is PaneMode.LocalDir) {
                     val clip = state.clipboard!!
                     Surface(
@@ -513,7 +536,6 @@ fun BlinkApp(
                     }
                 }
 
-                // Workspace body: Single Pane OR MT-style Split Dual Pane
                 if (state.isDualPane) {
                     Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         PaneSlot(
@@ -522,6 +544,7 @@ fun BlinkApp(
                             context = context,
                             onOpenMedia = { mediaPayload = it },
                             onRequestAddManualPeer = { showAddPeerDialog = true },
+                            onLongPressSavedPeer = { reorderTargetPeer = it },
                             onLocalRename = { renameTarget = it },
                             onLocalDelete = { singleDeleteLocal = it },
                             onRemoteDelete = { singleDeleteRemote = it },
@@ -534,6 +557,7 @@ fun BlinkApp(
                             context = context,
                             onOpenMedia = { mediaPayload = it },
                             onRequestAddManualPeer = { showAddPeerDialog = true },
+                            onLongPressSavedPeer = { reorderTargetPeer = it },
                             onLocalRename = { renameTarget = it },
                             onLocalDelete = { singleDeleteLocal = it },
                             onRemoteDelete = { singleDeleteRemote = it },
@@ -547,6 +571,7 @@ fun BlinkApp(
                         context = context,
                         onOpenMedia = { mediaPayload = it },
                         onRequestAddManualPeer = { showAddPeerDialog = true },
+                        onLongPressSavedPeer = { reorderTargetPeer = it },
                         onLocalRename = { renameTarget = it },
                         onLocalDelete = { singleDeleteLocal = it },
                         onRemoteDelete = { singleDeleteRemote = it },
@@ -557,7 +582,6 @@ fun BlinkApp(
         }
     }
 
-    // Auth dialog for whichever pane currently requests credentials
     val authPaneId = when {
         state.leftPane.needsAuth -> PaneId.LEFT
         state.isDualPane && state.rightPane.needsAuth -> PaneId.RIGHT
@@ -565,7 +589,7 @@ fun BlinkApp(
     }
     if (authPaneId != null) {
         val authPane = state.pane(authPaneId)
-        val peerName = (authPane.mode as? PaneMode.RemoteDir)?.peer?.deviceName ?: "Blink 电脑"
+        val peerName = (authPane.mode as? PaneMode.RemoteDir)?.peer?.deviceName ?: "远端存储"
         PeerAuthDialog(
             peerName = peerName,
             initialCredentials = authPane.credentials,
@@ -581,6 +605,34 @@ fun BlinkApp(
             onToggleSystemStorage = { viewModel.setShowSystemStorage(it) },
             onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
             onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    if (showClipboardDialog) {
+        ClipboardSyncDialog(
+            onDismiss = { showClipboardDialog = false },
+            onNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+        )
+    }
+
+    if (showPhoneShareDialog) {
+        PhoneShareDialog(
+            onDismiss = { showPhoneShareDialog = false },
+            onNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+        )
+    }
+
+    reorderTargetPeer?.let { target ->
+        val idx = state.savedPeers.indexOfFirst { it.id == target.id }
+        PeerReorderDialog(
+            peer = target,
+            canMoveUp = idx > 0,
+            canMoveDown = idx >= 0 && idx < state.savedPeers.lastIndex,
+            onPinTop = { viewModel.pinSavedPeerToTop(target.id) },
+            onMoveUp = { viewModel.moveSavedPeerUp(target.id) },
+            onMoveDown = { viewModel.moveSavedPeerDown(target.id) },
+            onDelete = { viewModel.removeSavedPeer(target.id) },
+            onDismiss = { reorderTargetPeer = null }
         )
     }
 
@@ -649,8 +701,8 @@ fun BlinkApp(
 
     singleDeleteRemote?.let { entry ->
         ConfirmDeleteDialog(
-            title = "删除电脑端文件",
-            message = "确定要删除电脑端的「${entry.name}」吗？（只读共享将自动拒绝）",
+            title = "删除远端文件",
+            message = "确定要删除远端的「${entry.name}」吗？（只读共享将自动拒绝）",
             onDismiss = { singleDeleteRemote = null },
             onConfirm = {
                 singleDeleteRemote = null
@@ -662,9 +714,9 @@ fun BlinkApp(
     if (showAddPeerDialog) {
         AddManualPeerDialog(
             onDismiss = { showAddPeerDialog = false },
-            onConfirm = { peer ->
+            onConfirm = { peer, creds ->
                 showAddPeerDialog = false
-                viewModel.addManualPeer(peer)
+                viewModel.addManualPeer(peer, creds)
             }
         )
     }
@@ -677,6 +729,7 @@ private fun PaneSlot(
     context: Context,
     onOpenMedia: (MediaViewerPayload) -> Unit,
     onRequestAddManualPeer: () -> Unit,
+    onLongPressSavedPeer: (LanPeer) -> Unit,
     onLocalRename: (File) -> Unit,
     onLocalDelete: (File) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
@@ -695,7 +748,8 @@ private fun PaneSlot(
         searchQuery = state.searchQuery,
         showSystemStorage = state.showSystemStorage,
         storageSpace = state.storageSpace,
-        allPeers = state.allPeers,
+        savedPeers = state.savedPeers,
+        unsavedDiscoveredPeers = state.unsavedDiscoveredPeers,
         isScanningPeers = state.isScanningPeers,
         onFocusPane = { viewModel.setActivePane(paneId) },
         onStepUp = { viewModel.stepUp(paneId) },
@@ -707,7 +761,8 @@ private fun PaneSlot(
         onOpenRemoteHub = { viewModel.openRemoteHub(paneId) },
         onScanPeers = { viewModel.scanLanPeers() },
         onRequestAddManualPeer = onRequestAddManualPeer,
-        onRemoveManualPeer = { viewModel.removeManualPeer(it) },
+        onSaveDiscoveredPeer = { viewModel.saveDiscoveredPeer(it) },
+        onLongPressSavedPeer = onLongPressSavedPeer,
         onOpenRemotePeer = { viewModel.openRemotePeer(it, "/", paneId) },
         onLocalItemClick = { item ->
             if (pane.isSelectionMode) {
@@ -727,7 +782,8 @@ private fun PaneSlot(
                 val remoteMode = pane.mode as? PaneMode.RemoteDir ?: return@PaneContentView
                 when {
                     entry.isDirectory -> viewModel.openRemotePeer(remoteMode.peer, entry.remotePath, paneId)
-                    entry.isImage || entry.isVideo || entry.isAudio -> {
+                    remoteMode.peer.protocol == RemoteProtocol.WEBDAV &&
+                        (entry.isImage || entry.isVideo || entry.isAudio) -> {
                         onOpenMedia(
                             MediaViewerPayload(
                                 title = entry.name,
@@ -795,9 +851,7 @@ private fun SettingsDialog(
                 }
             }
         },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("完成") }
-        }
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
     )
 }
 
