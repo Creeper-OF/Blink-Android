@@ -6,13 +6,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.PlayCircleFilled
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.Icon
@@ -47,17 +47,17 @@ fun iconForFile(isDirectory: Boolean, extension: String): Pair<ImageVector, Colo
         in LocalFileItem.DOC_EXTS -> Icons.Rounded.Description to DocBlue
         in LocalFileItem.ARCHIVE_EXTS -> Icons.Rounded.FolderZip to ArchiveOrange
         "apk" -> Icons.Rounded.Android to ApkTeal
-        else -> Icons.Rounded.InsertDriveFile to Color(0xFF64748B)
+        else -> Icons.AutoMirrored.Rounded.InsertDriveFile to Color(0xFF64748B)
     }
 }
 
 @Composable
 fun LocalFileThumbnail(
     item: LocalFileItem,
-    size: Dp = 44.dp,
+    size: Dp = 40.dp,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(10.dp)
     if (item.isImage || item.isVideo) {
         Box(
             modifier = modifier
@@ -108,14 +108,14 @@ fun LocalFileThumbnail(
 fun RemoteFileIcon(
     isDirectory: Boolean,
     extension: String,
-    size: Dp = 44.dp,
+    size: Dp = 40.dp,
     modifier: Modifier = Modifier
 ) {
     val (icon, tint) = iconForFile(isDirectory, extension)
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(tint.copy(alpha = 0.14f)),
         contentAlignment = Alignment.Center
     ) {

@@ -1,0 +1,275 @@
+package com.creeperof.blink.ui.workspace
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.creeperof.blink.data.FileCategory
+import com.creeperof.blink.data.StorageSpaceInfo
+import com.creeperof.blink.data.formatFileSize
+import com.creeperof.blink.ui.theme.ApkTeal
+import com.creeperof.blink.ui.theme.AudioViolet
+import com.creeperof.blink.ui.theme.BlinkIndigo400
+import com.creeperof.blink.ui.theme.BlinkSky500
+import com.creeperof.blink.ui.theme.DocBlue
+import com.creeperof.blink.ui.theme.FolderAmber
+import com.creeperof.blink.ui.theme.ImageEmerald
+import com.creeperof.blink.ui.theme.VideoRose
+
+private data class HomeTileItem(
+    val id: String,
+    val title: String,
+    val subtitle: String? = null,
+    val icon: ImageVector,
+    val tint: Color,
+    val progress: Float? = null,
+    val onClick: () -> Unit
+)
+
+@Composable
+fun HomeGridView(
+    compact: Boolean,
+    showSystemStorage: Boolean,
+    storageSpace: StorageSpaceInfo,
+    remotePeerCount: Int,
+    onOpenMainStorage: () -> Unit,
+    onOpenSystemRoot: () -> Unit,
+    onOpenDownload: () -> Unit,
+    onOpenCategory: (FileCategory) -> Unit,
+    onOpenCloud: () -> Unit,
+    onOpenRemote: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val spaceLabel = if (storageSpace.totalBytes > 0L) {
+        "${formatFileSize(storageSpace.usedBytes)} / ${formatFileSize(storageSpace.totalBytes)}"
+    } else {
+        "内部存储"
+    }
+
+    val tiles = buildList {
+        add(
+            HomeTileItem(
+                id = "main_storage",
+                title = "主存",
+                subtitle = spaceLabel,
+                icon = Icons.Rounded.PhoneAndroid,
+                tint = BlinkSky500,
+                progress = if (storageSpace.totalBytes > 0L) storageSpace.usedRatio else null,
+                onClick = onOpenMainStorage
+            )
+        )
+        if (showSystemStorage) {
+            add(
+                HomeTileItem(
+                    id = "system_root",
+                    title = "系统",
+                    subtitle = "根目录 /",
+                    icon = Icons.Rounded.Memory,
+                    tint = Color(0xFF64748B),
+                    onClick = onOpenSystemRoot
+                )
+            )
+        }
+        add(
+            HomeTileItem(
+                id = "download",
+                title = "下载",
+                icon = Icons.Rounded.Download,
+                tint = Color(0xFF0EA5E9),
+                onClick = onOpenDownload
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "image",
+                title = "图像",
+                icon = Icons.Rounded.Image,
+                tint = ImageEmerald,
+                onClick = { onOpenCategory(FileCategory.IMAGE) }
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "audio",
+                title = "音频",
+                icon = Icons.Rounded.AudioFile,
+                tint = AudioViolet,
+                onClick = { onOpenCategory(FileCategory.AUDIO) }
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "video",
+                title = "视频",
+                icon = Icons.Rounded.VideoFile,
+                tint = VideoRose,
+                onClick = { onOpenCategory(FileCategory.VIDEO) }
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "document",
+                title = "文档",
+                icon = Icons.Rounded.Description,
+                tint = DocBlue,
+                onClick = { onOpenCategory(FileCategory.DOCUMENT) }
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "apk",
+                title = "应用",
+                icon = Icons.Rounded.Android,
+                tint = ApkTeal,
+                onClick = { onOpenCategory(FileCategory.APK) }
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "recent",
+                title = "最近文件",
+                icon = Icons.Rounded.History,
+                tint = FolderAmber,
+                onClick = { onOpenCategory(FileCategory.RECENT) }
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "cloud",
+                title = "云服务",
+                subtitle = "即将支持",
+                icon = Icons.Rounded.CloudQueue,
+                tint = BlinkIndigo400,
+                onClick = onOpenCloud
+            )
+        )
+        add(
+            HomeTileItem(
+                id = "remote",
+                title = "远端存储",
+                subtitle = if (remotePeerCount > 0) "$remotePeerCount 台设备" else "Blink / WebDAV",
+                icon = Icons.Rounded.Lan,
+                tint = Color(0xFF0284C7),
+                onClick = onOpenRemote
+            )
+        )
+    }
+
+    val columns = if (compact) 2 else 3
+    val spacing = if (compact) 8.dp else 12.dp
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        contentPadding = PaddingValues(if (compact) 8.dp else 16.dp),
+        verticalArrangement = Arrangement.spacedBy(spacing),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        modifier = modifier.fillMaxSize()
+    ) {
+        items(tiles, key = { it.id }) { tile ->
+            HomeTileCard(tile = tile, compact = compact)
+        }
+    }
+}
+
+@Composable
+private fun HomeTileCard(tile: HomeTileItem, compact: Boolean) {
+    Surface(
+        shape = RoundedCornerShape(if (compact) 14.dp else 18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(if (compact) 14.dp else 18.dp))
+            .clickable(onClick = tile.onClick)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(
+                horizontal = if (compact) 6.dp else 10.dp,
+                vertical = if (compact) 12.dp else 18.dp
+            )
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(if (compact) 40.dp else 50.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(tile.tint.copy(alpha = 0.14f))
+            ) {
+                Icon(
+                    imageVector = tile.icon,
+                    contentDescription = tile.title,
+                    tint = tile.tint,
+                    modifier = Modifier.size(if (compact) 22.dp else 28.dp)
+                )
+            }
+            Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
+            Text(
+                text = tile.title,
+                style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+            if (tile.subtitle != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = tile.subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+            if (tile.progress != null) {
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { tile.progress },
+                    modifier = Modifier
+                        .fillMaxWidth(0.8f)
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                )
+            }
+        }
+    }
+}

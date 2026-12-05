@@ -1,126 +1,876 @@
 package com.creeperof.blink.ui
 
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import android.webkit.MimeTypeMap
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
+import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.ViewSidebar
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.data.FileCategory
+import com.creeperof.blink.data.LocalFileItem
+import com.creeperof.blink.data.SortOrder
+import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.service.TransferManager
+import com.creeperof.blink.ui.components.AddManualPeerDialog
+import com.creeperof.blink.ui.components.ConfirmDeleteDialog
+import com.creeperof.blink.ui.components.PeerAuthDialog
+import com.creeperof.blink.ui.components.TextInputDialog
 import com.creeperof.blink.ui.components.TransferBanner
-import com.creeperof.blink.ui.local.LocalBrowserScreen
-import com.creeperof.blink.ui.local.LocalBrowserViewModel
-import com.creeperof.blink.ui.remote.RemoteBrowserScreen
-import com.creeperof.blink.ui.remote.RemoteBrowserViewModel
-import com.creeperof.blink.ui.remote.RemotePeersScreen
-import com.creeperof.blink.ui.remote.RemotePeersViewModel
 import com.creeperof.blink.ui.viewer.MediaViewerPayload
 import com.creeperof.blink.ui.viewer.MediaViewerScreen
+import com.creeperof.blink.ui.workspace.BlinkDrawerContent
+import com.creeperof.blink.ui.workspace.ClipboardOp
+import com.creeperof.blink.ui.workspace.PaneContentView
+import com.creeperof.blink.ui.workspace.PaneId
+import com.creeperof.blink.ui.workspace.PaneMode
+import com.creeperof.blink.ui.workspace.WorkspaceViewModel
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BlinkApp() {
-    val localViewModel: LocalBrowserViewModel = viewModel()
-    val peersViewModel: RemotePeersViewModel = viewModel()
-    val remoteBrowserViewModel: RemoteBrowserViewModel = viewModel()
+fun BlinkApp(
+    viewModel: WorkspaceViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val snackbarHostState = remember { SnackbarHostState() }
 
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var activePeer by remember { mutableStateOf<LanPeer?>(null) }
-    var mediaPayload by remember { mutableStateOf<MediaViewerPayload?>(null) }
-
+    val state by viewModel.uiState.collectAsState()
     val transferTasks by TransferManager.tasks.collectAsState()
 
-    val currentMedia = mediaPayload
-    if (currentMedia != null) {
+    var hasStoragePermission by remember { mutableStateOf(checkStoragePermission(context)) }
+    var mediaPayload by remember { mutableStateOf<MediaViewerPayload?>(null) }
+
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var showZipDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showAddPeerDialog by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<File?>(null) }
+    var singleDeleteLocal by remember { mutableStateOf<File?>(null) }
+    var singleDeleteRemote by remember { mutableStateOf<WebDavEntry?>(null) }
+
+    val legacyPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasStoragePermission = checkStoragePermission(context)
+        if (hasStoragePermission) viewModel.refreshStorageSpace()
+    }
+
+    val uploadPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.uploadUriToActiveRemotePane(uri)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasStoragePermission = checkStoragePermission(context)
+                if (hasStoragePermission) viewModel.refreshStorageSpace()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(state.message) {
+        state.message?.let {
+            snackbarHostState.showSnackbar(it)
+            viewModel.clearMessage()
+        }
+    }
+
+    // Full-screen media viewer overlay
+    val activeMedia = mediaPayload
+    if (activeMedia != null) {
         MediaViewerScreen(
-            payload = currentMedia,
+            payload = activeMedia,
             onBack = { mediaPayload = null }
         )
         return
     }
 
-    Scaffold(
-        bottomBar = {
-            if (activePeer == null) {
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.Rounded.Folder, contentDescription = null) },
-                        label = { Text("本地文件") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Rounded.Devices, contentDescription = null) },
-                        label = { Text("电脑互联") }
-                    )
-                }
-            }
+    val activePaneState = state.activePaneState
+
+    BackHandler(enabled = drawerState.isOpen || activePaneState.isSelectionMode || activePaneState.canStepUp) {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else {
+            viewModel.stepUp(state.activePane)
         }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            TransferBanner(
-                tasks = transferTasks,
-                onDismissCompleted = { TransferManager.dismissCompleted() }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            BlinkDrawerContent(
+                activePaneLabel = if (state.isDualPane) {
+                    if (state.activePane == PaneId.LEFT) "左侧窗口" else "右侧窗口"
+                } else {
+                    "当前窗口"
+                },
+                activeMode = activePaneState.mode,
+                peers = state.allPeers,
+                isScanning = state.isScanningPeers,
+                onGoHome = {
+                    scope.launch { drawerState.close() }
+                    viewModel.navigateHome(state.activePane)
+                },
+                onOpenSystemRoot = {
+                    scope.launch { drawerState.close() }
+                    viewModel.openLocalDir("/", state.activePane)
+                },
+                onOpenInternalStorage = {
+                    scope.launch { drawerState.close() }
+                    viewModel.openLocalDir(viewModel.internalStoragePath, state.activePane)
+                },
+                onOpenRemotePeer = { peer ->
+                    scope.launch { drawerState.close() }
+                    viewModel.openRemotePeer(peer, "/", state.activePane)
+                },
+                onOpenRemoteHub = {
+                    scope.launch { drawerState.close() }
+                    viewModel.openRemoteHub(state.activePane)
+                },
+                onScanPeers = { viewModel.scanLanPeers() },
+                onOpenSettings = {
+                    scope.launch { drawerState.close() }
+                    showSettingsDialog = true
+                }
             )
-            Box(modifier = Modifier.weight(1f)) {
-                if (activePeer != null) {
-                    RemoteBrowserScreen(
-                        viewModel = remoteBrowserViewModel,
-                        onExitPeer = { activePeer = null },
-                        onOpenRemoteMedia = { title, url, auth, isVideo, isAudio ->
-                            mediaPayload = MediaViewerPayload(
-                                title = title,
-                                remoteUrl = url,
-                                authHeader = auth,
-                                isVideo = isVideo,
-                                isAudio = isAudio
-                            )
-                        }
-                    )
-                } else if (selectedTab == 0) {
-                    LocalBrowserScreen(
-                        viewModel = localViewModel,
-                        onOpenLocalMedia = { file, isVideo, isAudio ->
-                            mediaPayload = MediaViewerPayload(
-                                title = file.name,
-                                localFile = file,
-                                isVideo = isVideo,
-                                isAudio = isAudio
-                            )
+        }
+    ) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                if (activePaneState.isSelectionMode) {
+                    TopAppBar(
+                        title = { Text("已选 ${activePaneState.selectedKeys.size} 项") },
+                        navigationIcon = {
+                            IconButton(onClick = { viewModel.clearSelection(state.activePane) }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "取消选择")
+                            }
+                        },
+                        actions = {
+                            if (state.isDualPane) {
+                                // Direct cross-pane Copy / Move (including Local <-> Blink PC!)
+                                IconButton(onClick = { viewModel.transferToOtherPane(move = false) }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制到另一侧")
+                                }
+                                if (activePaneState.mode is PaneMode.LocalDir && state.otherPaneState.mode is PaneMode.LocalDir) {
+                                    IconButton(onClick = { viewModel.transferToOtherPane(move = true) }) {
+                                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "移动到另一侧")
+                                    }
+                                }
+                            } else if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.LocalCategory) {
+                                IconButton(onClick = { viewModel.startClipboard(ClipboardOp.COPY) }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制")
+                                }
+                                IconButton(onClick = { viewModel.startClipboard(ClipboardOp.MOVE) }) {
+                                    Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "移动")
+                                }
+                            }
+
+                            if (activePaneState.mode is PaneMode.LocalDir) {
+                                if (activePaneState.selectedKeys.size == 1) {
+                                    IconButton(onClick = {
+                                        renameTarget = activePaneState.localItems
+                                            .firstOrNull { it.path in activePaneState.selectedKeys }?.file
+                                    }) {
+                                        Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
+                                    }
+                                }
+                                IconButton(onClick = { showZipDialog = true }) {
+                                    Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
+                                }
+                            }
+                            IconButton(onClick = { showDeleteConfirm = true }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "删除")
+                            }
                         }
                     )
                 } else {
-                    RemotePeersScreen(
-                        viewModel = peersViewModel,
-                        onOpenPeer = { peer ->
-                            activePeer = peer
-                            remoteBrowserViewModel.attachPeer(peer)
+                    TopAppBar(
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Rounded.Menu, contentDescription = "菜单")
+                            }
+                        },
+                        title = {
+                            Column {
+                                Text(
+                                    text = if (state.isDualPane) "Blink · 双窗口" else activePaneState.headerTitle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                        },
+                        actions = {
+                            if (activePaneState.canStepUp) {
+                                IconButton(onClick = { viewModel.stepUp(state.activePane) }) {
+                                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "返回上级")
+                                }
+                            }
+                            if (!state.isDualPane && (activePaneState.mode is PaneMode.LocalDir ||
+                                    activePaneState.mode is PaneMode.LocalCategory ||
+                                    activePaneState.mode is PaneMode.RemoteDir)
+                            ) {
+                                IconButton(onClick = {
+                                    showSearch = !showSearch
+                                    if (!showSearch) viewModel.setSearchQuery("")
+                                }) {
+                                    Icon(Icons.Rounded.Search, contentDescription = "搜索")
+                                }
+                            }
+                            Box {
+                                IconButton(onClick = { showOverflowMenu = true }) {
+                                    Icon(Icons.Rounded.MoreVert, contentDescription = "更多选项")
+                                }
+                                DropdownMenu(
+                                    expanded = showOverflowMenu,
+                                    onDismissRequest = { showOverflowMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (state.isDualPane) "关闭双窗口（单窗口）" else "双窗口") },
+                                        leadingIcon = { Icon(Icons.Rounded.ViewSidebar, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.toggleDualPane()
+                                        }
+                                    )
+                                    if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir) {
+                                        DropdownMenuItem(
+                                            text = { Text("新建文件夹") },
+                                            leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                showNewFolderDialog = true
+                                            }
+                                        )
+                                    }
+                                    if (!state.isDualPane && activePaneState.mode is PaneMode.LocalDir) {
+                                        DropdownMenuItem(
+                                            text = { Text(if (state.isGridView) "切换为列表视图" else "切换为网格视图") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (state.isGridView) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
+                                                    contentDescription = null
+                                                )
+                                            },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.toggleGridView()
+                                            }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("排序方式：${state.sortOrder.label}") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showSortMenu = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("刷新") },
+                                        leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.refreshPane(state.activePane)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("设置") },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showSettingsDialog = true
+                                        }
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showSortMenu,
+                                    onDismissRequest = { showSortMenu = false }
+                                ) {
+                                    SortOrder.entries.forEach { order ->
+                                        DropdownMenuItem(
+                                            text = { Text(order.label) },
+                                            onClick = {
+                                                showSortMenu = false
+                                                viewModel.setSortOrder(order)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
+                    )
+                }
+            },
+            bottomBar = {
+                if (state.isDualPane) {
+                    // MT Manager style compact bottom toolbar
+                    Surface(tonalElevation = 3.dp) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                        ) {
+                            IconButton(
+                                onClick = { viewModel.stepUp(state.activePane) },
+                                enabled = activePaneState.canStepUp
+                            ) {
+                                Icon(Icons.Rounded.ArrowUpward, contentDescription = "返回上级")
+                            }
+                            IconButton(onClick = { viewModel.setActivePane(state.activePane.opposite()) }) {
+                                Icon(Icons.Rounded.SwapHoriz, contentDescription = "切换焦点窗口")
+                            }
+                            IconButton(
+                                onClick = { showNewFolderDialog = true },
+                                enabled = activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir
+                            ) {
+                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = "新建文件夹")
+                            }
+                            IconButton(onClick = { viewModel.refreshPane(state.activePane) }) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新")
+                            }
+                        }
+                    }
+                }
+            },
+            floatingActionButton = {
+                val remoteMode = activePaneState.mode as? PaneMode.RemoteDir
+                if (!state.isDualPane && remoteMode != null && remoteMode.remotePath != "/") {
+                    FloatingActionButton(onClick = { uploadPicker.launch(arrayOf("*/*")) }) {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = "上传本地文件")
+                    }
+                }
+            }
+        ) { padding ->
+            if (!hasStoragePermission) {
+                StoragePermissionView(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding),
+                    onRequest = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            runCatching { context.startActivity(intent) }.onFailure {
+                                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                            }
+                        } else {
+                            legacyPermLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                )
+                            )
+                        }
+                    }
+                )
+                return@Scaffold
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            ) {
+                TransferBanner(
+                    tasks = transferTasks,
+                    onDismissCompleted = { TransferManager.dismissCompleted() }
+                )
+
+                if (showSearch && !state.isDualPane) {
+                    OutlinedTextField(
+                        value = state.searchQuery,
+                        onValueChange = viewModel::setSearchQuery,
+                        placeholder = { Text("搜索当前目录...") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                }
+
+                // Single-pane paste banner when clipboard is active
+                if (!state.isDualPane && state.clipboard != null && activePaneState.mode is PaneMode.LocalDir) {
+                    val clip = state.clipboard!!
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("${if (clip.op == ClipboardOp.COPY) "复制" else "移动"} ${clip.files.size} 项")
+                            Row {
+                                TextButton(onClick = { viewModel.cancelClipboard() }) { Text("取消") }
+                                Button(onClick = { viewModel.pasteClipboardToActivePane() }) {
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.size(4.dp))
+                                    Text("粘贴")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Workspace body: Single Pane OR MT-style Split Dual Pane
+                if (state.isDualPane) {
+                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        PaneSlot(
+                            paneId = PaneId.LEFT,
+                            viewModel = viewModel,
+                            context = context,
+                            onOpenMedia = { mediaPayload = it },
+                            onRequestAddManualPeer = { showAddPeerDialog = true },
+                            onLocalRename = { renameTarget = it },
+                            onLocalDelete = { singleDeleteLocal = it },
+                            onRemoteDelete = { singleDeleteRemote = it },
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                        VerticalDivider(thickness = 1.dp)
+                        PaneSlot(
+                            paneId = PaneId.RIGHT,
+                            viewModel = viewModel,
+                            context = context,
+                            onOpenMedia = { mediaPayload = it },
+                            onRequestAddManualPeer = { showAddPeerDialog = true },
+                            onLocalRename = { renameTarget = it },
+                            onLocalDelete = { singleDeleteLocal = it },
+                            onRemoteDelete = { singleDeleteRemote = it },
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                    }
+                } else {
+                    PaneSlot(
+                        paneId = PaneId.LEFT,
+                        viewModel = viewModel,
+                        context = context,
+                        onOpenMedia = { mediaPayload = it },
+                        onRequestAddManualPeer = { showAddPeerDialog = true },
+                        onLocalRename = { renameTarget = it },
+                        onLocalDelete = { singleDeleteLocal = it },
+                        onRemoteDelete = { singleDeleteRemote = it },
+                        modifier = Modifier.weight(1f).fillMaxWidth()
                     )
                 }
             }
         }
+    }
+
+    // Auth dialog for whichever pane currently requests credentials
+    val authPaneId = when {
+        state.leftPane.needsAuth -> PaneId.LEFT
+        state.isDualPane && state.rightPane.needsAuth -> PaneId.RIGHT
+        else -> null
+    }
+    if (authPaneId != null) {
+        val authPane = state.pane(authPaneId)
+        val peerName = (authPane.mode as? PaneMode.RemoteDir)?.peer?.deviceName ?: "Blink 电脑"
+        PeerAuthDialog(
+            peerName = peerName,
+            initialCredentials = authPane.credentials,
+            onDismiss = { viewModel.dismissAuth(authPaneId) },
+            onConfirm = { creds -> viewModel.submitCredentials(authPaneId, creds) }
+        )
+    }
+
+    if (showSettingsDialog) {
+        SettingsDialog(
+            showSystemStorage = state.showSystemStorage,
+            showHiddenFiles = state.showHiddenFiles,
+            onToggleSystemStorage = { viewModel.setShowSystemStorage(it) },
+            onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    if (showNewFolderDialog) {
+        TextInputDialog(
+            title = "新建文件夹",
+            label = "文件夹名称",
+            onDismiss = { showNewFolderDialog = false },
+            onConfirm = { name ->
+                showNewFolderDialog = false
+                viewModel.createFolderInActivePane(name)
+            }
+        )
+    }
+
+    renameTarget?.let { target ->
+        TextInputDialog(
+            title = "重命名",
+            label = "新名称",
+            initialValue = target.name,
+            onDismiss = { renameTarget = null },
+            onConfirm = { newName ->
+                renameTarget = null
+                viewModel.renameLocalFile(target, newName, state.activePane)
+            }
+        )
+    }
+
+    if (showZipDialog) {
+        TextInputDialog(
+            title = "压缩为 ZIP",
+            label = "压缩包名称",
+            initialValue = "BlinkArchive",
+            confirmLabel = "压缩",
+            onDismiss = { showZipDialog = false },
+            onConfirm = { name ->
+                showZipDialog = false
+                viewModel.zipSelectedInActivePane(name)
+            }
+        )
+    }
+
+    if (showDeleteConfirm) {
+        ConfirmDeleteDialog(
+            title = "确认删除",
+            message = "确定要删除选中的 ${activePaneState.selectedKeys.size} 个项目吗？",
+            onDismiss = { showDeleteConfirm = false },
+            onConfirm = {
+                showDeleteConfirm = false
+                viewModel.deleteSelectedInActivePane()
+            }
+        )
+    }
+
+    singleDeleteLocal?.let { file ->
+        ConfirmDeleteDialog(
+            title = "确认删除",
+            message = "确定要永久删除「${file.name}」吗？",
+            onDismiss = { singleDeleteLocal = null },
+            onConfirm = {
+                singleDeleteLocal = null
+                viewModel.deleteSelectedInActivePane(explicitLocal = listOf(file))
+            }
+        )
+    }
+
+    singleDeleteRemote?.let { entry ->
+        ConfirmDeleteDialog(
+            title = "删除电脑端文件",
+            message = "确定要删除电脑端的「${entry.name}」吗？（只读共享将自动拒绝）",
+            onDismiss = { singleDeleteRemote = null },
+            onConfirm = {
+                singleDeleteRemote = null
+                viewModel.deleteSelectedInActivePane(explicitRemote = entry)
+            }
+        )
+    }
+
+    if (showAddPeerDialog) {
+        AddManualPeerDialog(
+            onDismiss = { showAddPeerDialog = false },
+            onConfirm = { peer ->
+                showAddPeerDialog = false
+                viewModel.addManualPeer(peer)
+            }
+        )
+    }
+}
+
+@Composable
+private fun PaneSlot(
+    paneId: PaneId,
+    viewModel: WorkspaceViewModel,
+    context: Context,
+    onOpenMedia: (MediaViewerPayload) -> Unit,
+    onRequestAddManualPeer: () -> Unit,
+    onLocalRename: (File) -> Unit,
+    onLocalDelete: (File) -> Unit,
+    onRemoteDelete: (WebDavEntry) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val state by viewModel.uiState.collectAsState()
+    val pane = state.pane(paneId)
+    val isActive = state.activePane == paneId
+
+    PaneContentView(
+        paneId = paneId,
+        pane = pane,
+        isDualPane = state.isDualPane,
+        isActive = isActive,
+        isGridView = state.isGridView,
+        searchQuery = state.searchQuery,
+        showSystemStorage = state.showSystemStorage,
+        storageSpace = state.storageSpace,
+        allPeers = state.allPeers,
+        isScanningPeers = state.isScanningPeers,
+        onFocusPane = { viewModel.setActivePane(paneId) },
+        onStepUp = { viewModel.stepUp(paneId) },
+        onOpenMainStorage = { viewModel.openLocalDir(viewModel.internalStoragePath, paneId) },
+        onOpenSystemRoot = { viewModel.openLocalDir("/", paneId) },
+        onOpenDownload = { viewModel.openCategory(FileCategory.DOWNLOAD, paneId) },
+        onOpenCategory = { viewModel.openCategory(it, paneId) },
+        onOpenCloud = { viewModel.openCloudPlaceholder(paneId) },
+        onOpenRemoteHub = { viewModel.openRemoteHub(paneId) },
+        onScanPeers = { viewModel.scanLanPeers() },
+        onRequestAddManualPeer = onRequestAddManualPeer,
+        onRemoveManualPeer = { viewModel.removeManualPeer(it) },
+        onOpenRemotePeer = { viewModel.openRemotePeer(it, "/", paneId) },
+        onLocalItemClick = { item ->
+            if (pane.isSelectionMode) {
+                viewModel.toggleSelection(paneId, item.path)
+            } else {
+                handleLocalOpen(context, item, paneId, viewModel, onOpenMedia)
+            }
+        },
+        onLocalItemLongClick = { item -> viewModel.toggleSelection(paneId, item.path) },
+        onLocalRename = onLocalRename,
+        onLocalDelete = onLocalDelete,
+        onLocalUnzip = { viewModel.unzipLocalFile(it, paneId) },
+        onRemoteEntryClick = { entry ->
+            if (pane.isSelectionMode) {
+                viewModel.toggleSelection(paneId, entry.remotePath)
+            } else {
+                val remoteMode = pane.mode as? PaneMode.RemoteDir ?: return@PaneContentView
+                when {
+                    entry.isDirectory -> viewModel.openRemotePeer(remoteMode.peer, entry.remotePath, paneId)
+                    entry.isImage || entry.isVideo || entry.isAudio -> {
+                        onOpenMedia(
+                            MediaViewerPayload(
+                                title = entry.name,
+                                remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, entry),
+                                authHeader = viewModel.buildAuthHeader(pane.credentials),
+                                isVideo = entry.isVideo,
+                                isAudio = entry.isAudio
+                            )
+                        )
+                    }
+                    else -> viewModel.downloadRemoteEntryToDefaultDir(paneId, entry)
+                }
+            }
+        },
+        onRemoteEntryLongClick = { entry -> viewModel.toggleSelection(paneId, entry.remotePath) },
+        onRemoteDownload = { viewModel.downloadRemoteEntryToDefaultDir(paneId, it) },
+        onRemoteDelete = onRemoteDelete,
+        onRetry = { viewModel.refreshPane(paneId) },
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun SettingsDialog(
+    showSystemStorage: Boolean,
+    showHiddenFiles: Boolean,
+    onToggleSystemStorage: (Boolean) -> Unit,
+    onToggleHiddenFiles: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("设置") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("显示系统存储", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "在主页显示「系统」根目录入口",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = showSystemStorage, onCheckedChange = onToggleSystemStorage)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("显示隐藏文件", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "显示以“.”开头的系统与配置文件",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = showHiddenFiles, onCheckedChange = onToggleHiddenFiles)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("完成") }
+        }
+    )
+}
+
+@Composable
+private fun StoragePermissionView(
+    modifier: Modifier = Modifier,
+    onRequest: () -> Unit
+) {
+    Column(
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.padding(32.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Storage,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(64.dp)
+        )
+        Spacer(Modifier.height(16.dp))
+        Text("需要完整本地文件管理权限", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "Blink 需要“所有文件访问权限”才能浏览本地存储并与电脑端 Blink 双向互传文件。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onRequest) { Text("前往授权") }
+    }
+}
+
+private fun handleLocalOpen(
+    context: Context,
+    item: LocalFileItem,
+    paneId: PaneId,
+    viewModel: WorkspaceViewModel,
+    onOpenMedia: (MediaViewerPayload) -> Unit
+) {
+    when {
+        item.isDirectory -> viewModel.openLocalDir(item.path, paneId)
+        item.isImage || item.isVideo || item.isAudio -> {
+            onOpenMedia(
+                MediaViewerPayload(
+                    title = item.name,
+                    localFile = item.file,
+                    isVideo = item.isVideo,
+                    isAudio = item.isAudio
+                )
+            )
+        }
+        else -> {
+            runCatching {
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", item.file)
+                val ext = item.file.extension.lowercase(Locale.ROOT)
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "打开方式"))
+            }
+        }
+    }
+}
+
+private fun checkStoragePermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
     }
 }

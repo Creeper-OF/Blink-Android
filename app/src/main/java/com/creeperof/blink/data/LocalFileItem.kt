@@ -4,12 +4,13 @@ import java.io.File
 import java.util.Locale
 
 enum class FileCategory(val label: String) {
-    IMAGE("图片"),
-    VIDEO("视频"),
+    IMAGE("图像"),
     AUDIO("音频"),
+    VIDEO("视频"),
     DOCUMENT("文档"),
+    APK("应用"),
+    RECENT("最近文件"),
     ARCHIVE("压缩包"),
-    APK("安装包"),
     DOWNLOAD("下载")
 }
 

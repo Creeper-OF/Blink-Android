@@ -42,6 +42,9 @@ class LocalFileRepository {
             val dlDir = File(rootDir, "Download")
             return@withContext listDirectory(dlDir, showHidden = false, sortOrder = SortOrder.TIME_DESC)
         }
+        if (category == FileCategory.RECENT) {
+            return@withContext scanRecentFiles(rootDir, maxResults = 150)
+        }
 
         val matches = mutableListOf<LocalFileItem>()
         val stack = ArrayDeque<File>()
@@ -65,7 +68,7 @@ class LocalFileRepository {
                         FileCategory.DOCUMENT -> item.isDocument
                         FileCategory.ARCHIVE -> item.isArchive
                         FileCategory.APK -> item.isApk
-                        FileCategory.DOWNLOAD -> false
+                        FileCategory.DOWNLOAD, FileCategory.RECENT -> false
                     }
                     if (hit) {
                         matches += item
@@ -75,6 +78,31 @@ class LocalFileRepository {
             }
         }
         matches.sortedByDescending { it.lastModified }
+    }
+
+    suspend fun scanRecentFiles(
+        rootDir: File,
+        maxResults: Int = 150
+    ): List<LocalFileItem> = withContext(Dispatchers.IO) {
+        val collected = mutableListOf<LocalFileItem>()
+        val stack = ArrayDeque<File>()
+        if (rootDir.exists() && rootDir.isDirectory) stack.add(rootDir)
+
+        while (stack.isNotEmpty() && collected.size < 2000) {
+            val current = stack.removeLast()
+            val children = current.listFiles() ?: continue
+            for (child in children) {
+                if (child.name.startsWith(".")) continue
+                if (child.isDirectory) {
+                    val lower = child.name.lowercase()
+                    if (lower == "android" && current == rootDir) continue
+                    stack.add(child)
+                } else {
+                    collected += LocalFileItem.fromFile(child)
+                }
+            }
+        }
+        collected.sortedByDescending { it.lastModified }.take(maxResults)
     }
 
     suspend fun createFolder(parent: File, name: String): File = withContext(Dispatchers.IO) {
@@ -158,7 +186,6 @@ class LocalFileRepository {
             var entry = zis.nextEntry
             while (entry != null) {
                 val outFile = File(destDir, entry.name)
-                // Guard against Zip Slip path traversal
                 if (!outFile.canonicalPath.startsWith(destCanonical) && outFile.canonicalPath != destDir.canonicalPath) {
                     throw IOException("压缩包包含不安全路径：${entry.name}")
                 }
