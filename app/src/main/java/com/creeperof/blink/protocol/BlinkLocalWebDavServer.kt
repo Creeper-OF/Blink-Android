@@ -68,12 +68,20 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
     }
 
     private fun beaconLoop() {
-        val ds = runCatching {
-            DatagramSocket(LanDiscoveryClient.DISCOVERY_PORT).apply {
-                reuseAddress = true
-                soTimeout = 500
+        var ds: DatagramSocket? = null
+        for (candidatePort in LanDiscoveryClient.DISCOVERY_PORTS) {
+            val bound = runCatching {
+                DatagramSocket(candidatePort).apply {
+                    reuseAddress = true
+                    soTimeout = 500
+                }
+            }.getOrNull()
+            if (bound != null) {
+                ds = bound
+                break
             }
-        }.getOrNull() ?: return
+        }
+        if (ds == null) return
         beaconSocket = ds
         val buf = ByteArray(512)
         while (running.get()) {

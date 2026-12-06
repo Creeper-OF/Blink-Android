@@ -19,6 +19,7 @@ import java.net.SocketTimeoutException
  */
 object LanDiscoveryClient {
     const val DISCOVERY_PORT = 52441
+    val DISCOVERY_PORTS = intArrayOf(52441, 52451, 52461)
     const val PROBE_MSG = "BLINK_DISCOVER_V1"
     const val REPLY_PREFIX = "BLINK_PEER_V1|"
 
@@ -82,9 +83,11 @@ object LanDiscoveryClient {
             val probeBytes = PROBE_MSG.toByteArray(Charsets.UTF_8)
             val targets = collectBroadcastTargets()
             for (target in targets) {
-                runCatching {
-                    val packet = DatagramPacket(probeBytes, probeBytes.size, target, DISCOVERY_PORT)
-                    socket.send(packet)
+                for (port in DISCOVERY_PORTS) {
+                    runCatching {
+                        val packet = DatagramPacket(probeBytes, probeBytes.size, target, port)
+                        socket.send(packet)
+                    }
                 }
             }
 

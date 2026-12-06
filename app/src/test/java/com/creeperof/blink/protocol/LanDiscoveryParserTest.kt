@@ -45,4 +45,10 @@ class LanDiscoveryParserTest {
         assertNull(LanDiscoveryClient.parseAnnouncePayload("BLINK_PEER_V1|99999|1|1|1|PC|192.168.1.5", "192.168.1.5"))
         assertNull(LanDiscoveryClient.parseAnnouncePayload("BLINK_PEER_V1|52440|1|1|1|PC|127.0.0.1", "127.0.0.1"))
     }
+
+    @Test
+    fun definesThreeFallbackDiscoveryPortsWithPrimaryFirst() {
+        assertEquals(listOf(52441, 52451, 52461), LanDiscoveryClient.DISCOVERY_PORTS.toList())
+        assertEquals(52441, LanDiscoveryClient.DISCOVERY_PORT)
+    }
 }
