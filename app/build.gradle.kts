@@ -12,8 +12,8 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.5.0"
+        versionCode = 9
+        versionName = "0.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -105,7 +105,7 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // OkHttp for Blink WebDAV / HTTP (port 52440)
+    // OkHttp for Blink WebDAV / HTTP (port 52440) & in-app update check
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // Modern JSch fork for native SFTP client (Windows Blink 2222 / NAS / VPS)

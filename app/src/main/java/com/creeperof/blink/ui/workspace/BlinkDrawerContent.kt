@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.Dns
@@ -37,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.creeperof.blink.data.FolderBookmark
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
 
@@ -45,6 +47,7 @@ import com.creeperof.blink.protocol.RemoteProtocol
 fun BlinkDrawerContent(
     activePaneLabel: String,
     activeMode: PaneMode,
+    bookmarks: List<FolderBookmark>,
     savedPeers: List<LanPeer>,
     clipboardSyncRunning: Boolean,
     clipboardPeerCount: Int,
@@ -53,6 +56,8 @@ fun BlinkDrawerContent(
     onGoHome: () -> Unit,
     onOpenSystemRoot: () -> Unit,
     onOpenInternalStorage: () -> Unit,
+    onOpenBookmark: (String) -> Unit,
+    onRemoveBookmark: (String) -> Unit,
     onOpenRemotePeer: (LanPeer) -> Unit,
     onLongPressSavedPeer: (LanPeer) -> Unit,
     onOpenRemoteHub: () -> Unit,
@@ -108,11 +113,43 @@ fun BlinkDrawerContent(
             )
             NavigationDrawerItem(
                 label = { Text("内部存储") },
-                selected = (activeMode as? PaneMode.LocalDir)?.path?.startsWith("/storage/emulated/0") == true,
+                selected = (activeMode as? PaneMode.LocalDir)?.path == "/storage/emulated/0",
                 onClick = onOpenInternalStorage,
                 icon = { Icon(Icons.Rounded.PhoneAndroid, contentDescription = null) },
                 modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
             )
+            bookmarks.forEach { bm ->
+                val selected = (activeMode as? PaneMode.LocalDir)?.path == bm.path
+                Surface(
+                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .combinedClickable(
+                            onClick = { onOpenBookmark(bm.path) },
+                            onLongClick = { onRemoveBookmark(bm.path) }
+                        )
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bookmark,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(bm.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(bm.path, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp, horizontal = 16.dp))
 

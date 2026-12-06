@@ -130,6 +130,35 @@ class LocalFileRepository {
         collected.sortedByDescending { it.lastModified }.take(maxResults)
     }
 
+
+    suspend fun searchRecursive(
+        rootDir: File,
+        query: String,
+        showHidden: Boolean = false,
+        maxResults: Int = 200
+    ): List<LocalFileItem> = withContext(Dispatchers.IO) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty() || !rootDir.exists() || !rootDir.isDirectory) return@withContext emptyList()
+        val matches = mutableListOf<LocalFileItem>()
+        val stack = ArrayDeque<File>()
+        stack.add(rootDir)
+        var visited = 0
+        while (stack.isNotEmpty() && matches.size < maxResults && visited < 30_000) {
+            val cur = stack.removeLast()
+            val children = cur.listFiles() ?: continue
+            for (child in children) {
+                visited++
+                if (!showHidden && child.name.startsWith(".")) continue
+                if (child.name.lowercase().contains(q)) {
+                    matches += LocalFileItem.fromFile(child)
+                    if (matches.size >= maxResults) break
+                }
+                if (child.isDirectory) stack.add(child)
+            }
+        }
+        matches.sortedWith(compareByDescending<LocalFileItem> { it.isDirectory }.thenBy { it.name.lowercase() })
+    }
+
     suspend fun createFolder(parent: File, name: String): File = withContext(Dispatchers.IO) {
         val clean = sanitizeName(name)
         val target = File(parent, clean)

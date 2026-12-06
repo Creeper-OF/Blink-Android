@@ -95,6 +95,7 @@ fun PaneContentView(
     viewLayoutMode: ViewLayoutMode,
     categoryGrouped: Boolean,
     searchQuery: String,
+    recursiveSearchResults: List<LocalFileItem>?,
     showSystemStorage: Boolean,
     storageSpace: StorageSpaceInfo,
     savedPeers: List<LanPeer>,
@@ -294,11 +295,13 @@ fun PaneContentView(
                             }
                         }
                         else -> {
-                            val items = if (searchQuery.isBlank() || !isActive) {
-                                pane.localItems
-                            } else {
-                                val q = searchQuery.trim().lowercase()
-                                pane.localItems.filter { it.name.lowercase().contains(q) }
+                            val items = when {
+                                isActive && recursiveSearchResults != null -> recursiveSearchResults
+                                searchQuery.isBlank() || !isActive -> pane.localItems
+                                else -> {
+                                    val q = searchQuery.trim().lowercase()
+                                    pane.localItems.filter { it.name.lowercase().contains(q) }
+                                }
                             }
                             when {
                                 items.isEmpty() -> Text(

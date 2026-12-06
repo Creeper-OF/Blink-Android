@@ -48,7 +48,9 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
@@ -64,6 +66,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -96,11 +101,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.creeperof.blink.BuildConfig
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.ReleaseUpdateInfo
+import com.creeperof.blink.protocol.UpdateChecker
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.service.ClipboardSyncManager
@@ -161,6 +169,7 @@ fun BlinkApp(
     var showZipDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showAddPeerDialog by remember { mutableStateOf(false) }
+    var editingPeer by remember { mutableStateOf<LanPeer?>(null) }
     var reorderTargetPeer by remember { mutableStateOf<LanPeer?>(null) }
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var singleDeleteLocal by remember { mutableStateOf<File?>(null) }
@@ -251,6 +260,7 @@ fun BlinkApp(
                     "当前窗口"
                 },
                 activeMode = activePaneState.mode,
+                bookmarks = state.bookmarks,
                 savedPeers = state.savedPeers,
                 clipboardSyncRunning = clipboardState.isRunning,
                 clipboardPeerCount = clipboardState.onlinePeers.size,
@@ -268,6 +278,11 @@ fun BlinkApp(
                     scope.launch { drawerState.close() }
                     viewModel.openLocalDir(viewModel.internalStoragePath, state.activePane)
                 },
+                onOpenBookmark = { path ->
+                    scope.launch { drawerState.close() }
+                    viewModel.openLocalDir(path, state.activePane)
+                },
+                onRemoveBookmark = { path -> viewModel.removeBookmark(path) },
                 onOpenRemotePeer = { peer ->
                     scope.launch { drawerState.close() }
                     viewModel.openRemotePeer(peer, "/", state.activePane)
@@ -336,6 +351,14 @@ fun BlinkApp(
                                         Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
                                     }
                                 }
+                                IconButton(onClick = {
+                                    val files = activePaneState.localItems
+                                        .filter { it.path in activePaneState.selectedKeys && !it.isDirectory }
+                                        .map { it.file }
+                                    if (files.isNotEmpty()) shareLocalFiles(context, files)
+                                }) {
+                                    Icon(Icons.Rounded.Share, contentDescription = "分享")
+                                }
                                 if (activePaneState.mode is PaneMode.LocalDir) {
                                     IconButton(onClick = { showZipDialog = true }) {
                                         Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
@@ -403,6 +426,16 @@ fun BlinkApp(
                                             viewModel.toggleDualPane()
                                         }
                                     )
+                                    if (activePaneState.mode is PaneMode.LocalDir) {
+                                        DropdownMenuItem(
+                                            text = { Text("收藏当前目录") },
+                                            leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.bookmarkActiveDir()
+                                            }
+                                        )
+                                    }
                                     if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir) {
                                         DropdownMenuItem(
                                             text = { Text("新建文件夹") },
@@ -517,15 +550,28 @@ fun BlinkApp(
                 )
 
                 if (showSearch && !state.isDualPane) {
-                    OutlinedTextField(
-                        value = state.searchQuery,
-                        onValueChange = viewModel::setSearchQuery,
-                        placeholder = { Text("搜索当前目录...") },
-                        singleLine = true,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp)
-                    )
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = state.searchQuery,
+                            onValueChange = viewModel::setSearchQuery,
+                            placeholder = { Text(if (state.searchRecursive) "搜索当前及所有子目录..." else "搜索当前目录...") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (activePaneState.mode is PaneMode.LocalDir) {
+                            FilterChip(
+                                selected = state.searchRecursive,
+                                onClick = { viewModel.setSearchRecursive(!state.searchRecursive) },
+                                label = { Text("子目录") }
+                            )
+                        }
+                    }
                 }
 
                 if (!state.isDualPane && state.clipboard != null && activePaneState.mode is PaneMode.LocalDir) {
@@ -688,6 +734,10 @@ fun BlinkApp(
             peer = target,
             canMoveUp = idx > 0,
             canMoveDown = idx >= 0 && idx < state.savedPeers.lastIndex,
+            onEdit = {
+                editingPeer = target
+                showAddPeerDialog = true
+            },
             onPinTop = { viewModel.pinSavedPeerToTop(target.id) },
             onMoveUp = { viewModel.moveSavedPeerUp(target.id) },
             onMoveDown = { viewModel.moveSavedPeerDown(target.id) },
@@ -772,11 +822,21 @@ fun BlinkApp(
     }
 
     if (showAddPeerDialog) {
+        val editing = editingPeer
         AddManualPeerDialog(
-            onDismiss = { showAddPeerDialog = false },
+            editingPeer = editing,
+            onDismiss = {
+                showAddPeerDialog = false
+                editingPeer = null
+            },
             onConfirm = { peer, creds ->
                 showAddPeerDialog = false
-                viewModel.addManualPeer(peer, creds)
+                if (editing != null) {
+                    viewModel.updateSavedPeer(editing.id, peer.copy(isManual = editing.isManual), creds)
+                } else {
+                    viewModel.addManualPeer(peer, creds)
+                }
+                editingPeer = null
             }
         )
     }
@@ -809,6 +869,7 @@ private fun PaneSlot(
         viewLayoutMode = state.viewLayoutMode,
         categoryGrouped = state.categoryGrouped,
         searchQuery = state.searchQuery,
+        recursiveSearchResults = state.recursiveSearchResults,
         showSystemStorage = state.showSystemStorage,
         storageSpace = state.storageSpace,
         savedPeers = state.savedPeers,
@@ -928,10 +989,120 @@ private fun SettingsDialog(
                         }
                     }
                 }
+                HorizontalDivider()
+                InAppUpdateSection()
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
     )
+}
+
+@Composable
+private fun InAppUpdateSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var statusText by remember { mutableStateOf("当前版本：v${BuildConfig.VERSION_NAME}") }
+    var checking by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf(0f) }
+    var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(statusText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (downloading) {
+            LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
+        }
+        val upd = availableUpdate
+        if (upd != null && upd.apkDownloadUrl != null && !downloading) {
+            Button(
+                onClick = {
+                    downloading = true
+                    statusText = "正在下载 ${upd.tagName}..."
+                    scope.launch {
+                        val dest = File(context.cacheDir, "blink_update_${upd.tagName}.apk")
+                        runCatching {
+                            UpdateChecker.downloadApk(upd.apkDownloadUrl, dest) { copied, total ->
+                                if (total > 0) downloadProgress = (copied.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                            }
+                        }.fold(
+                            onSuccess = { apkFile ->
+                                downloading = false
+                                statusText = "下载完成，正在调起安装..."
+                                installApk(context, apkFile)
+                            },
+                            onFailure = { err ->
+                                downloading = false
+                                statusText = "下载失败：${err.message}"
+                            }
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("下载并更新到 ${upd.tagName}")
+            }
+        } else {
+            OutlinedButton(
+                enabled = !checking && !downloading,
+                onClick = {
+                    checking = true
+                    statusText = "正在检查 GitHub 最新版本..."
+                    scope.launch {
+                        runCatching { UpdateChecker.fetchLatestRelease() }.fold(
+                            onSuccess = { info ->
+                                checking = false
+                                if (UpdateChecker.isNewerVersion(info.tagName, BuildConfig.VERSION_NAME)) {
+                                    availableUpdate = info
+                                    statusText = "发现新版本：${info.tagName}"
+                                } else {
+                                    statusText = "当前已是最新版 (v${BuildConfig.VERSION_NAME})"
+                                }
+                            },
+                            onFailure = { err ->
+                                checking = false
+                                statusText = "检查失败：${err.message}"
+                            }
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (checking) "检查中..." else "检查更新")
+            }
+        }
+    }
+}
+
+private fun installApk(context: Context, apkFile: File) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }
+}
+
+private fun shareLocalFiles(context: Context, files: List<File>) {
+    runCatching {
+        val uris = ArrayList<Uri>(files.map {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it)
+        })
+        val intent = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "*/*"
+                putExtra(Intent.EXTRA_STREAM, uris[0])
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            }
+        }
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        context.startActivity(Intent.createChooser(intent, "分享文件"))
+    }
 }
 
 @Composable

@@ -147,21 +147,22 @@ fun PeerAuthDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddManualPeerDialog(
+    editingPeer: LanPeer? = null,
     onDismiss: () -> Unit,
     onConfirm: (LanPeer, PeerCredentials?) -> Unit
 ) {
-    var protocol by remember { mutableStateOf(RemoteProtocol.WEBDAV) }
-    var name by remember { mutableStateOf("") }
-    var host by remember { mutableStateOf("") }
-    var port by remember { mutableStateOf("52440") }
-    var basePath by remember { mutableStateOf("") }
-    var useHttps by remember { mutableStateOf(false) }
-    var username by remember { mutableStateOf("blink") }
-    var password by remember { mutableStateOf("") }
+    var protocol by remember(editingPeer) { mutableStateOf(editingPeer?.protocol ?: RemoteProtocol.WEBDAV) }
+    var name by remember(editingPeer) { mutableStateOf(editingPeer?.deviceName ?: "") }
+    var host by remember(editingPeer) { mutableStateOf(editingPeer?.ip ?: "") }
+    var port by remember(editingPeer) { mutableStateOf((editingPeer?.port ?: 52440).toString()) }
+    var basePath by remember(editingPeer) { mutableStateOf(editingPeer?.basePath ?: "") }
+    var useHttps by remember(editingPeer) { mutableStateOf(editingPeer?.useHttps ?: false) }
+    var username by remember(editingPeer) { mutableStateOf(if (editingPeer == null) "blink" else "") }
+    var password by remember(editingPeer) { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("添加远端存储") },
+        title = { Text(if (editingPeer == null) "添加远端存储" else "编辑远端存储") },
         text = {
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -312,6 +313,7 @@ fun PeerReorderDialog(
     peer: LanPeer,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
+    onEdit: () -> Unit,
     onPinTop: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
@@ -328,6 +330,9 @@ fun PeerReorderDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                OutlinedButton(onClick = { onEdit(); onDismiss() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("编辑主机 / 端口 / 路径")
+                }
                 if (canMoveUp) {
                     OutlinedButton(onClick = { onPinTop(); onDismiss() }, modifier = Modifier.fillMaxWidth()) {
                         Text("置顶")

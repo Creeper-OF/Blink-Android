@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
+import com.creeperof.blink.data.BookmarkStore
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.SavedPeerStore
@@ -43,6 +44,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val nfsClient = BlinkNfsClient()
     private val peerStore = SavedPeerStore(application)
     private val settingsStore = AppSettingsStore(application)
+    private val bookmarkStore = BookmarkStore(application)
 
     val internalStoragePath: String = Environment.getExternalStorageDirectory().absolutePath
 
@@ -55,7 +57,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             categoryGrouped = settingsStore.categoryGrouped,
             sortSpec = settingsStore.sortSpec,
             storageSpace = AppSettingsStore.queryStorageSpace(Environment.getExternalStorageDirectory()),
-            savedPeers = peerStore.loadSavedPeers()
+            savedPeers = peerStore.loadSavedPeers(),
+            bookmarks = bookmarkStore.loadBookmarks()
         )
     )
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
@@ -132,6 +135,49 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setSearchQuery(q: String) {
         _uiState.update { it.copy(searchQuery = q) }
+        triggerRecursiveSearchIfNeeded()
+    }
+
+    fun setSearchRecursive(enabled: Boolean) {
+        _uiState.update { it.copy(searchRecursive = enabled, recursiveSearchResults = if (!enabled) null else it.recursiveSearchResults) }
+        triggerRecursiveSearchIfNeeded()
+    }
+
+    private fun triggerRecursiveSearchIfNeeded() {
+        val st = _uiState.value
+        if (!st.searchRecursive || st.searchQuery.isBlank()) {
+            _uiState.update { it.copy(recursiveSearchResults = null) }
+            return
+        }
+        val dirPath = (st.activePaneState.mode as? PaneMode.LocalDir)?.path ?: return
+        val q = st.searchQuery
+        val hidden = st.showHiddenFiles
+        viewModelScope.launch {
+            val results = localRepo.searchRecursive(File(dirPath), q, showHidden = hidden)
+            if (_uiState.value.searchQuery == q && _uiState.value.searchRecursive) {
+                _uiState.update { it.copy(recursiveSearchResults = results) }
+            }
+        }
+    }
+
+    fun bookmarkActiveDir() {
+        val dirPath = (_uiState.value.activePaneState.mode as? PaneMode.LocalDir)?.path ?: return
+        val updated = bookmarkStore.addBookmark(dirPath)
+        _uiState.update { it.copy(bookmarks = updated, message = "已收藏目录：${File(dirPath).name.ifEmpty { dirPath }}") }
+    }
+
+    fun removeBookmark(path: String) {
+        val updated = bookmarkStore.removeBookmark(path)
+        _uiState.update { it.copy(bookmarks = updated, message = "已移除书签") }
+    }
+
+    fun updateSavedPeer(oldPeerId: String, updatedPeer: LanPeer, creds: PeerCredentials?) {
+        peerStore.removePeer(oldPeerId)
+        val list = peerStore.savePeer(updatedPeer)
+        if (creds != null && creds.username.isNotBlank()) {
+            peerStore.saveCredentials(updatedPeer.id, creds)
+        }
+        _uiState.update { it.copy(savedPeers = list, message = "已更新远端存储：${updatedPeer.deviceName}") }
     }
 
     fun refreshStorageSpace() {
@@ -381,6 +427,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     discoveredPeers = found,
                     savedPeers = peerStore.loadSavedPeers(),
+            bookmarks = bookmarkStore.loadBookmarks(),
                     isScanningPeers = false
                 )
             }

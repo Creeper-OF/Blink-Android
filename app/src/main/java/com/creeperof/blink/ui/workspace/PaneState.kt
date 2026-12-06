@@ -3,6 +3,7 @@ package com.creeperof.blink.ui.workspace
 import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
+import com.creeperof.blink.data.FolderBookmark
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.StorageSpaceInfo
@@ -90,6 +91,9 @@ data class WorkspaceUiState(
     val categoryGrouped: Boolean = true,
     val sortSpec: SortSpec = SortSpec(),
     val searchQuery: String = "",
+    val searchRecursive: Boolean = false,
+    val recursiveSearchResults: List<LocalFileItem>? = null,
+    val bookmarks: List<FolderBookmark> = emptyList(),
     val storageSpace: StorageSpaceInfo = StorageSpaceInfo(0L, 0L),
     val savedPeers: List<LanPeer> = emptyList(),
     val discoveredPeers: List<LanPeer> = emptyList(),
