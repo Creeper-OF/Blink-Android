@@ -1,5 +1,6 @@
 package com.creeperof.blink.ui.workspace
 
+import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortOrder
@@ -73,6 +74,7 @@ data class WorkspaceUiState(
     val rightPane: PaneState = PaneState(),
     val showSystemStorage: Boolean = false,
     val showHiddenFiles: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val sortOrder: SortOrder = SortOrder.NAME_ASC,
     val isGridView: Boolean = false,
     val searchQuery: String = "",

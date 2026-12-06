@@ -6,6 +6,7 @@ import android.os.Build
 import com.creeperof.blink.data.TransferDirection
 import com.creeperof.blink.data.TransferStatus
 import com.creeperof.blink.data.TransferTask
+import com.creeperof.blink.protocol.BlinkFtpClient
 import com.creeperof.blink.protocol.BlinkSftpClient
 import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanPeer
@@ -26,6 +27,7 @@ object TransferManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val webDavClient = BlinkWebDavClient()
     private val sftpClient = BlinkSftpClient()
+    private val ftpClient = BlinkFtpClient()
 
     private val _tasks = MutableStateFlow<List<TransferTask>>(emptyList())
     val tasks: StateFlow<List<TransferTask>> = _tasks.asStateFlow()
@@ -45,23 +47,13 @@ object TransferManager {
 
         scope.launch {
             val result = runCatching {
+                val onProgress: (Long, Long) -> Unit = { copied, total ->
+                    updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
+                }
                 when (peer.protocol) {
-                    RemoteProtocol.WEBDAV -> webDavClient.downloadFile(
-                        peer = peer,
-                        remotePath = remotePath,
-                        destFile = destFile,
-                        credentials = credentials
-                    ) { copied, total ->
-                        updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
-                    }
-                    RemoteProtocol.SFTP -> sftpClient.downloadFile(
-                        peer = peer,
-                        remotePath = remotePath,
-                        destFile = destFile,
-                        credentials = credentials
-                    ) { copied, total ->
-                        updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
-                    }
+                    RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
+                    RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
+                    RemoteProtocol.FTP -> ftpClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
                 }
                 destFile
             }
@@ -76,10 +68,7 @@ object TransferManager {
                 },
                 onFailure = { err ->
                     updateTask(taskId) {
-                        it.copy(
-                            status = TransferStatus.FAILED,
-                            errorMessage = err.message ?: "下载失败"
-                        )
+                        it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: "下载失败")
                     }
                 }
             )
@@ -109,23 +98,13 @@ object TransferManager {
 
         scope.launch {
             val result = runCatching {
+                val onProgress: (Long, Long) -> Unit = { sent, total ->
+                    updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
+                }
                 when (peer.protocol) {
-                    RemoteProtocol.WEBDAV -> webDavClient.uploadFile(
-                        peer = peer,
-                        remoteDirPath = remoteDirPath,
-                        localFile = localFile,
-                        credentials = credentials
-                    ) { sent, total ->
-                        updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
-                    }
-                    RemoteProtocol.SFTP -> sftpClient.uploadFile(
-                        peer = peer,
-                        remoteDirPath = remoteDirPath,
-                        localFile = localFile,
-                        credentials = credentials
-                    ) { sent, total ->
-                        updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
-                    }
+                    RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
+                    RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
+                    RemoteProtocol.FTP -> ftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
                 }
             }
             result.fold(
@@ -136,10 +115,7 @@ object TransferManager {
                 },
                 onFailure = { err ->
                     updateTask(taskId) {
-                        it.copy(
-                            status = TransferStatus.FAILED,
-                            errorMessage = err.message ?: "上传失败"
-                        )
+                        it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: "上传失败")
                     }
                 }
             )

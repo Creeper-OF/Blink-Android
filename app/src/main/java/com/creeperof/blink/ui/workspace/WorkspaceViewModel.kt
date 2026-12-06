@@ -7,11 +7,13 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.creeperof.blink.data.AppSettingsStore
+import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.SavedPeerStore
 import com.creeperof.blink.data.SortOrder
 import com.creeperof.blink.protocol.BlinkRemoteException
+import com.creeperof.blink.protocol.BlinkFtpClient
 import com.creeperof.blink.protocol.BlinkSftpClient
 import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanDiscoveryClient
@@ -34,6 +36,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val localRepo = LocalFileRepository()
     private val webDavClient = BlinkWebDavClient()
     private val sftpClient = BlinkSftpClient()
+    private val ftpClient = BlinkFtpClient()
     private val peerStore = SavedPeerStore(application)
     private val settingsStore = AppSettingsStore(application)
 
@@ -43,6 +46,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         WorkspaceUiState(
             showSystemStorage = settingsStore.showSystemStorage,
             showHiddenFiles = settingsStore.showHiddenFiles,
+            themeMode = settingsStore.themeMode,
             storageSpace = AppSettingsStore.queryStorageSpace(Environment.getExternalStorageDirectory()),
             savedPeers = peerStore.loadSavedPeers()
         )
@@ -80,6 +84,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun setShowSystemStorage(enabled: Boolean) {
         settingsStore.showSystemStorage = enabled
         _uiState.update { it.copy(showSystemStorage = enabled) }
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        settingsStore.themeMode = mode
+        _uiState.update { it.copy(themeMode = mode) }
     }
 
     fun setShowHiddenFiles(enabled: Boolean) {
@@ -245,6 +254,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         when (mode.peer.protocol) {
                             RemoteProtocol.WEBDAV -> webDavClient.listDirectory(mode.peer, mode.remotePath, creds)
                             RemoteProtocol.SFTP -> sftpClient.listDirectory(mode.peer, mode.remotePath, creds)
+                            RemoteProtocol.FTP -> ftpClient.listDirectory(mode.peer, mode.remotePath, creds)
                         }
                     }
                     res.fold(
@@ -365,6 +375,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         when (mode.peer.protocol) {
                             RemoteProtocol.WEBDAV -> webDavClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
                             RemoteProtocol.SFTP -> sftpClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
+                            RemoteProtocol.FTP -> ftpClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
                         }
                     }.fold(
                         onSuccess = {
@@ -419,6 +430,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             when (mode.peer.protocol) {
                                 RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(mode.peer, entry.remotePath, pane.credentials)
                                 RemoteProtocol.SFTP -> sftpClient.deleteEntry(mode.peer, entry.remotePath, entry.isDirectory, pane.credentials)
+                                RemoteProtocol.FTP -> ftpClient.deleteEntry(mode.peer, entry.remotePath, entry.isDirectory, pane.credentials)
                             }
                         }.onFailure { failed = it.message }
                     }

@@ -53,6 +53,7 @@ import com.creeperof.blink.ui.theme.DocBlue
 import com.creeperof.blink.ui.theme.FolderAmber
 import com.creeperof.blink.ui.theme.ImageEmerald
 import com.creeperof.blink.ui.theme.VideoRose
+import com.creeperof.blink.ui.theme.blinkGlassBorder
 
 private data class HomeTileItem(
     val id: String,
@@ -213,7 +214,8 @@ fun HomeGridView(
 private fun HomeTileCard(tile: HomeTileItem, compact: Boolean) {
     Surface(
         shape = RoundedCornerShape(if (compact) 14.dp else 18.dp),
-        color = MaterialTheme.colorScheme.surface,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = blinkGlassBorder(),
         tonalElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()

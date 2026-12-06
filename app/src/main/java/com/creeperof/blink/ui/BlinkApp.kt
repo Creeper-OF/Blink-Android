@@ -12,6 +12,12 @@ import android.webkit.MimeTypeMap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +44,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
@@ -50,6 +57,7 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -87,6 +95,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.creeperof.blink.data.AppSettingsStore
+import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortOrder
@@ -99,6 +108,7 @@ import com.creeperof.blink.service.TransferManager
 import com.creeperof.blink.ui.components.AddManualPeerDialog
 import com.creeperof.blink.ui.components.ClipboardSyncDialog
 import com.creeperof.blink.ui.components.ConfirmDeleteDialog
+import com.creeperof.blink.ui.components.FilePropertiesDialog
 import com.creeperof.blink.ui.components.PeerAuthDialog
 import com.creeperof.blink.ui.components.PeerReorderDialog
 import com.creeperof.blink.ui.components.PhoneShareDialog
@@ -106,6 +116,8 @@ import com.creeperof.blink.ui.components.TextInputDialog
 import com.creeperof.blink.ui.components.TransferBanner
 import com.creeperof.blink.ui.viewer.MediaViewerPayload
 import com.creeperof.blink.ui.viewer.MediaViewerScreen
+import com.creeperof.blink.ui.viewer.TextEditorScreen
+import com.creeperof.blink.ui.viewer.isEditableTextFile
 import com.creeperof.blink.ui.workspace.BlinkDrawerContent
 import com.creeperof.blink.ui.workspace.ClipboardOp
 import com.creeperof.blink.ui.workspace.PaneContentView
@@ -134,6 +146,8 @@ fun BlinkApp(
 
     var hasStoragePermission by remember { mutableStateOf(checkStoragePermission(context)) }
     var mediaPayload by remember { mutableStateOf<MediaViewerPayload?>(null) }
+    var textEditorFile by remember { mutableStateOf<File?>(null) }
+    var propertiesTarget by remember { mutableStateOf<File?>(null) }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
@@ -186,6 +200,18 @@ fun BlinkApp(
         MediaViewerScreen(
             payload = activeMedia,
             onBack = { mediaPayload = null }
+        )
+        return
+    }
+
+    val editingFile = textEditorFile
+    if (editingFile != null) {
+        TextEditorScreen(
+            file = editingFile,
+            onBack = {
+                textEditorFile = null
+                viewModel.refreshPane(state.activePane)
+            }
         )
         return
     }
@@ -286,10 +312,12 @@ fun BlinkApp(
 
                             if (activePaneState.mode is PaneMode.LocalDir) {
                                 if (activePaneState.selectedKeys.size == 1) {
-                                    IconButton(onClick = {
-                                        renameTarget = activePaneState.localItems
-                                            .firstOrNull { it.path in activePaneState.selectedKeys }?.file
-                                    }) {
+                                    val singleFile = activePaneState.localItems
+                                        .firstOrNull { it.path in activePaneState.selectedKeys }?.file
+                                    IconButton(onClick = { propertiesTarget = singleFile }) {
+                                        Icon(Icons.Rounded.Info, contentDescription = "属性")
+                                    }
+                                    IconButton(onClick = { renameTarget = singleFile }) {
                                         Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
                                     }
                                 }
@@ -538,47 +566,63 @@ fun BlinkApp(
                     }
                 }
 
-                if (state.isDualPane) {
-                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                AnimatedContent(
+                    targetState = state.isDualPane,
+                    transitionSpec = {
+                        fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) togetherWith
+                            fadeOut(spring(stiffness = Spring.StiffnessMedium))
+                    },
+                    label = "pane_mode_transition",
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                ) { dual ->
+                    if (dual) {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            PaneSlot(
+                                paneId = PaneId.LEFT,
+                                viewModel = viewModel,
+                                context = context,
+                                onOpenMedia = { mediaPayload = it },
+                                onOpenTextEditor = { textEditorFile = it },
+                                onRequestAddManualPeer = { showAddPeerDialog = true },
+                                onLongPressSavedPeer = { reorderTargetPeer = it },
+                                onLocalRename = { renameTarget = it },
+                                onLocalDelete = { singleDeleteLocal = it },
+                                onLocalProperties = { propertiesTarget = it },
+                                onRemoteDelete = { singleDeleteRemote = it },
+                                modifier = Modifier.weight(1f).fillMaxHeight()
+                            )
+                            VerticalDivider(thickness = 1.dp)
+                            PaneSlot(
+                                paneId = PaneId.RIGHT,
+                                viewModel = viewModel,
+                                context = context,
+                                onOpenMedia = { mediaPayload = it },
+                                onOpenTextEditor = { textEditorFile = it },
+                                onRequestAddManualPeer = { showAddPeerDialog = true },
+                                onLongPressSavedPeer = { reorderTargetPeer = it },
+                                onLocalRename = { renameTarget = it },
+                                onLocalDelete = { singleDeleteLocal = it },
+                                onLocalProperties = { propertiesTarget = it },
+                                onRemoteDelete = { singleDeleteRemote = it },
+                                modifier = Modifier.weight(1f).fillMaxHeight()
+                            )
+                        }
+                    } else {
                         PaneSlot(
                             paneId = PaneId.LEFT,
                             viewModel = viewModel,
                             context = context,
                             onOpenMedia = { mediaPayload = it },
+                            onOpenTextEditor = { textEditorFile = it },
                             onRequestAddManualPeer = { showAddPeerDialog = true },
                             onLongPressSavedPeer = { reorderTargetPeer = it },
                             onLocalRename = { renameTarget = it },
                             onLocalDelete = { singleDeleteLocal = it },
+                            onLocalProperties = { propertiesTarget = it },
                             onRemoteDelete = { singleDeleteRemote = it },
-                            modifier = Modifier.weight(1f).fillMaxHeight()
-                        )
-                        VerticalDivider(thickness = 1.dp)
-                        PaneSlot(
-                            paneId = PaneId.RIGHT,
-                            viewModel = viewModel,
-                            context = context,
-                            onOpenMedia = { mediaPayload = it },
-                            onRequestAddManualPeer = { showAddPeerDialog = true },
-                            onLongPressSavedPeer = { reorderTargetPeer = it },
-                            onLocalRename = { renameTarget = it },
-                            onLocalDelete = { singleDeleteLocal = it },
-                            onRemoteDelete = { singleDeleteRemote = it },
-                            modifier = Modifier.weight(1f).fillMaxHeight()
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
-                } else {
-                    PaneSlot(
-                        paneId = PaneId.LEFT,
-                        viewModel = viewModel,
-                        context = context,
-                        onOpenMedia = { mediaPayload = it },
-                        onRequestAddManualPeer = { showAddPeerDialog = true },
-                        onLongPressSavedPeer = { reorderTargetPeer = it },
-                        onLocalRename = { renameTarget = it },
-                        onLocalDelete = { singleDeleteLocal = it },
-                        onRemoteDelete = { singleDeleteRemote = it },
-                        modifier = Modifier.weight(1f).fillMaxWidth()
-                    )
                 }
             }
         }
@@ -604,9 +648,19 @@ fun BlinkApp(
         SettingsDialog(
             showSystemStorage = state.showSystemStorage,
             showHiddenFiles = state.showHiddenFiles,
+            themeMode = state.themeMode,
             onToggleSystemStorage = { viewModel.setShowSystemStorage(it) },
             onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
+            onSelectThemeMode = { viewModel.setThemeMode(it) },
             onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    propertiesTarget?.let { target ->
+        FilePropertiesDialog(
+            file = target,
+            onDismiss = { propertiesTarget = null },
+            onCopiedPath = { scope.launch { snackbarHostState.showSnackbar("已复制路径") } }
         )
     }
 
@@ -730,10 +784,12 @@ private fun PaneSlot(
     viewModel: WorkspaceViewModel,
     context: Context,
     onOpenMedia: (MediaViewerPayload) -> Unit,
+    onOpenTextEditor: (File) -> Unit,
     onRequestAddManualPeer: () -> Unit,
     onLongPressSavedPeer: (LanPeer) -> Unit,
     onLocalRename: (File) -> Unit,
     onLocalDelete: (File) -> Unit,
+    onLocalProperties: (File) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -770,13 +826,14 @@ private fun PaneSlot(
             if (pane.isSelectionMode) {
                 viewModel.toggleSelection(paneId, item.path)
             } else {
-                handleLocalOpen(context, item, paneId, viewModel, onOpenMedia)
+                handleLocalOpen(context, item, paneId, viewModel, onOpenMedia, onOpenTextEditor)
             }
         },
         onLocalItemLongClick = { item -> viewModel.toggleSelection(paneId, item.path) },
         onLocalRename = onLocalRename,
         onLocalDelete = onLocalDelete,
         onLocalUnzip = { viewModel.unzipLocalFile(it, paneId) },
+        onLocalProperties = onLocalProperties,
         onRemoteEntryClick = { entry ->
             if (pane.isSelectionMode) {
                 viewModel.toggleSelection(paneId, entry.remotePath)
@@ -812,8 +869,10 @@ private fun PaneSlot(
 private fun SettingsDialog(
     showSystemStorage: Boolean,
     showHiddenFiles: Boolean,
+    themeMode: AppThemeMode,
     onToggleSystemStorage: (Boolean) -> Unit,
     onToggleHiddenFiles: (Boolean) -> Unit,
+    onSelectThemeMode: (AppThemeMode) -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -850,6 +909,18 @@ private fun SettingsDialog(
                         )
                     }
                     Switch(checked = showHiddenFiles, onCheckedChange = onToggleHiddenFiles)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("外观主题", style = MaterialTheme.typography.bodyMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AppThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = themeMode == mode,
+                                onClick = { onSelectThemeMode(mode) },
+                                label = { Text(mode.label) }
+                            )
+                        }
+                    }
                 }
             }
         },
@@ -891,10 +962,12 @@ private fun handleLocalOpen(
     item: LocalFileItem,
     paneId: PaneId,
     viewModel: WorkspaceViewModel,
-    onOpenMedia: (MediaViewerPayload) -> Unit
+    onOpenMedia: (MediaViewerPayload) -> Unit,
+    onOpenTextEditor: (File) -> Unit
 ) {
     when {
         item.isDirectory -> viewModel.openLocalDir(item.path, paneId)
+        isEditableTextFile(item.file) -> onOpenTextEditor(item.file)
         item.isImage || item.isVideo || item.isAudio -> {
             onOpenMedia(
                 MediaViewerPayload(

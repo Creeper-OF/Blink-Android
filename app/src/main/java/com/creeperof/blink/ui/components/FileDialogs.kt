@@ -169,7 +169,7 @@ fun AddManualPeerDialog(
                         selected = protocol == RemoteProtocol.WEBDAV,
                         onClick = {
                             protocol = RemoteProtocol.WEBDAV
-                            if (port == "22" || port == "2222") port = "52440"
+                            if (port in setOf("22", "2222", "21", "2121")) port = "52440"
                         },
                         label = { Text("WebDAV") }
                     )
@@ -177,9 +177,17 @@ fun AddManualPeerDialog(
                         selected = protocol == RemoteProtocol.SFTP,
                         onClick = {
                             protocol = RemoteProtocol.SFTP
-                            if (port == "52440" || port == "52443") port = "22"
+                            if (port in setOf("52440", "52443", "21", "2121")) port = "22"
                         },
-                        label = { Text("SFTP (NAS/VPS)") }
+                        label = { Text("SFTP") }
+                    )
+                    FilterChip(
+                        selected = protocol == RemoteProtocol.FTP,
+                        onClick = {
+                            protocol = RemoteProtocol.FTP
+                            if (port in setOf("52440", "52443", "22", "2222")) port = "2121"
+                        },
+                        label = { Text("FTP") }
                     )
                 }
                 OutlinedTextField(
@@ -199,7 +207,7 @@ fun AddManualPeerDialog(
                 OutlinedTextField(
                     value = port,
                     onValueChange = { port = it.filter { ch -> ch.isDigit() } },
-                    label = { Text(if (protocol == RemoteProtocol.SFTP) "端口 (默认 22 / Blink 2222)" else "端口 (默认 52440)") },
+                    label = { Text(when (protocol) { RemoteProtocol.SFTP -> "端口 (默认 22 / Blink 2222)"; RemoteProtocol.FTP -> "端口 (默认 21 / Blink 2121)"; RemoteProtocol.WEBDAV -> "端口 (默认 52440)" }) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -460,10 +468,13 @@ fun PhoneShareDialog(
     onNotice: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val settings = remember(context) { AppSettingsStore(context) }
     val state by PhoneShareManager.state.collectAsState()
+    var portText by remember { mutableStateOf((if (state.isRunning) state.port else settings.phoneSharePort).toString()) }
     var readOnly by remember { mutableStateOf(state.readOnly) }
     var requireAuth by remember { mutableStateOf(state.requireAuth) }
     var password by remember { mutableStateOf(state.password) }
+    val parsedPort = portText.toIntOrNull()?.takeIf { it in 1..65535 }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -485,12 +496,19 @@ fun PhoneShareDialog(
                         checked = state.isRunning,
                         onCheckedChange = { enable ->
                             if (enable) {
-                                PhoneShareManager.start(
-                                    context = context,
-                                    readOnly = readOnly,
-                                    requireAuth = requireAuth,
-                                    password = password
-                                )
+                                val targetPort = parsedPort
+                                if (targetPort == null) {
+                                    onNotice("请输入有效的端口号 (1 - 65535)")
+                                } else {
+                                    settings.phoneSharePort = targetPort
+                                    PhoneShareManager.start(
+                                        context = context,
+                                        port = targetPort,
+                                        readOnly = readOnly,
+                                        requireAuth = requireAuth,
+                                        password = password
+                                    )
+                                }
                             } else {
                                 PhoneShareManager.stop(context)
                             }
@@ -498,6 +516,14 @@ fun PhoneShareDialog(
                     )
                 }
                 if (!state.isRunning) {
+                    OutlinedTextField(
+                        value = portText,
+                        onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                        label = { Text("WebDAV 服务端口（默认 52440）") },
+                        singleLine = true,
+                        isError = parsedPort == null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = readOnly, onCheckedChange = { readOnly = it })
                         Text("只读共享（禁止电脑端写入删除）")

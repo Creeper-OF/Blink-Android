@@ -2,7 +2,8 @@ package com.creeperof.blink.protocol
 
 enum class RemoteProtocol(val label: String) {
     WEBDAV("WebDAV"),
-    SFTP("SFTP")
+    SFTP("SFTP"),
+    FTP("FTP")
 }
 
 data class LanPeer(

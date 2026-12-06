@@ -4,16 +4,22 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.creeperof.blink.ui.BlinkApp
 import com.creeperof.blink.ui.theme.BlinkTheme
+import com.creeperof.blink.ui.workspace.WorkspaceViewModel
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            BlinkTheme {
-                BlinkApp()
+            val workspaceViewModel: WorkspaceViewModel = viewModel()
+            val state by workspaceViewModel.uiState.collectAsState()
+            BlinkTheme(themeMode = state.themeMode) {
+                BlinkApp(viewModel = workspaceViewModel)
             }
         }
     }

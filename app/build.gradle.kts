@@ -12,8 +12,8 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.3.3"
+        versionCode = 7
+        versionName = "0.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -106,6 +106,9 @@ dependencies {
 
     // Modern JSch fork for native SFTP client (Windows Blink 2222 / NAS / VPS)
     implementation("com.github.mwiede:jsch:0.2.21")
+
+    // Apache Commons Net for native FTP client (Windows Blink 2121 / NAS)
+    implementation("commons-net:commons-net:3.11.1")
 
     // Coil for local & remote image/video thumbnails
     implementation("io.coil-kt:coil-compose:2.7.0")

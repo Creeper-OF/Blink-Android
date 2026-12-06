@@ -1,11 +1,14 @@
 package com.creeperof.blink.ui.theme
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import com.creeperof.blink.data.AppThemeMode
 
 private val BlinkDarkColorScheme = darkColorScheme(
     primary = BlinkSky400,
@@ -40,10 +43,19 @@ private val BlinkLightColorScheme = lightColorScheme(
 )
 
 @Composable
+fun blinkGlassBorder(): BorderStroke =
+    BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.42f))
+
+@Composable
 fun BlinkTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     content: @Composable () -> Unit
 ) {
+    val darkTheme = when (themeMode) {
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.DARK -> true
+    }
     val colorScheme = if (darkTheme) BlinkDarkColorScheme else BlinkLightColorScheme
     MaterialTheme(
         colorScheme = colorScheme,

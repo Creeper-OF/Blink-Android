@@ -11,3 +11,6 @@
 -dontwarn com.jcraft.jsch.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.ietf.jgss.**
+
+# Apache Commons Net FTP
+-dontwarn org.apache.commons.net.**

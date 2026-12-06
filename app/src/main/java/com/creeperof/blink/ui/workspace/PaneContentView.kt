@@ -102,6 +102,7 @@ fun PaneContentView(
     onLocalRename: (File) -> Unit,
     onLocalDelete: (File) -> Unit,
     onLocalUnzip: (File) -> Unit,
+    onLocalProperties: (File) -> Unit,
     onRemoteEntryClick: (WebDavEntry) -> Unit,
     onRemoteEntryLongClick: (WebDavEntry) -> Unit,
     onRemoteDownload: (WebDavEntry) -> Unit,
@@ -265,7 +266,8 @@ fun PaneContentView(
                                         onLongClick = { onFocusPane(); onLocalItemLongClick(item) },
                                         onRename = { onFocusPane(); onLocalRename(item.file) },
                                         onDelete = { onFocusPane(); onLocalDelete(item.file) },
-                                        onUnzip = if (item.isZip) ({ onFocusPane(); onLocalUnzip(item.file) }) else null
+                                        onUnzip = if (item.isZip) ({ onFocusPane(); onLocalUnzip(item.file) }) else null,
+                                        onProperties = { onFocusPane(); onLocalProperties(item.file) }
                                     )
                                     if (isDualPane) {
                                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -351,7 +353,7 @@ private fun RemoteHubPaneContent(
                 Button(onClick = onAddManual, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(4.dp))
-                    Text(if (compact) "添加" else "添加 SFTP / WebDAV", maxLines = 1)
+                    Text(if (compact) "添加" else "添加 WebDAV / SFTP / FTP", maxLines = 1)
                 }
                 Button(onClick = onScan, enabled = !isScanning) {
                     if (isScanning) {
@@ -515,7 +517,8 @@ private fun LocalFileListRow(
     onLongClick: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
-    onUnzip: (() -> Unit)?
+    onUnzip: (() -> Unit)?,
+    onProperties: () -> Unit
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val dateFmt = remember { SimpleDateFormat(if (compact) "MM-dd HH:mm" else "yyyy-MM-dd HH:mm", Locale.getDefault()) }
@@ -584,6 +587,7 @@ private fun LocalFileListRow(
                         Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(text = { Text("属性") }, onClick = { menuOpen = false; onProperties() })
                         DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
                         if (onUnzip != null) {
                             DropdownMenuItem(text = { Text("解压到当前目录") }, onClick = { menuOpen = false; onUnzip() })
