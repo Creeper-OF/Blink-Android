@@ -7,14 +7,6 @@ import com.creeperof.blink.protocol.RemoteProtocol
 import org.json.JSONArray
 import org.json.JSONObject
 
-/**
- * Persists user-added remote storages (manual SFTP/WebDAV + explicitly saved LAN Blink PCs).
- *
- * Ordering policy:
- *  - Only explicitly saved peers appear in the side drawer.
- *  - Manually added SFTP / third-party WebDAV storages have higher default priority than LAN-added hosts.
- *  - Users can long-press to reorder (move up / move down / pin to top), and the custom order is preserved.
- */
 class SavedPeerStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("blink_peers", Context.MODE_PRIVATE)
 
@@ -28,14 +20,19 @@ class SavedPeerStore(context: Context) {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
                     val protoName = obj.optString("protocol", RemoteProtocol.WEBDAV.name)
-                    val protocol = runCatching { RemoteProtocol.valueOf(protoName) }
-                        .getOrDefault(RemoteProtocol.WEBDAV)
+                    val protocol = runCatching { RemoteProtocol.valueOf(protoName) }.getOrNull() ?: continue
+                    val defaultPort = when (protocol) {
+                        RemoteProtocol.WEBDAV -> 52440
+                        RemoteProtocol.SFTP -> 22
+                        RemoteProtocol.SMB -> 445
+                        RemoteProtocol.NFS -> 2049
+                    }
                     add(
                         LanPeer(
                             deviceName = obj.optString("deviceName", "Blink-PC"),
                             ip = obj.getString("ip"),
-                            port = obj.optInt("port", if (protocol == RemoteProtocol.SFTP) 22 else 52440),
-                            requireAuth = obj.optBoolean("requireAuth", true),
+                            port = obj.optInt("port", defaultPort),
+                            requireAuth = obj.optBoolean("requireAuth", protocol != RemoteProtocol.NFS),
                             webDavEnabled = protocol == RemoteProtocol.WEBDAV,
                             sftpEnabled = protocol == RemoteProtocol.SFTP,
                             sftpPort = if (protocol == RemoteProtocol.SFTP) obj.optInt("port", 22) else 2222,
@@ -126,11 +123,6 @@ class SavedPeerStore(context: Context) {
         private const val KEY_LEGACY_MANUAL_PEERS = "manual_peers"
         private const val KEY_CRED_PREFIX = "cred_"
 
-        /**
-         * Pure-logic priority insertion:
-         * Manually added SFTP / WebDAV entries are inserted before LAN-added hosts,
-         * while preserving existing user-reordered positions within each group.
-         */
         fun insertWithPriority(existing: List<LanPeer>, incoming: LanPeer): List<LanPeer> {
             val list = existing.filterNot { it.id == incoming.id }.toMutableList()
             if (incoming.isManual) {

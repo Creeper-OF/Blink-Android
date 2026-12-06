@@ -1,6 +1,7 @@
 package com.creeperof.blink.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.Settings
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,7 +34,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
-import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
@@ -43,7 +44,6 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FolderZip
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
@@ -79,6 +80,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,7 +100,6 @@ import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
-import com.creeperof.blink.data.SortOrder
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
@@ -114,6 +115,7 @@ import com.creeperof.blink.ui.components.PeerReorderDialog
 import com.creeperof.blink.ui.components.PhoneShareDialog
 import com.creeperof.blink.ui.components.TextInputDialog
 import com.creeperof.blink.ui.components.TransferBanner
+import com.creeperof.blink.ui.components.ViewOptionsDialog
 import com.creeperof.blink.ui.viewer.MediaViewerPayload
 import com.creeperof.blink.ui.viewer.MediaViewerScreen
 import com.creeperof.blink.ui.viewer.TextEditorScreen
@@ -150,7 +152,7 @@ fun BlinkApp(
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var showSortMenu by remember { mutableStateOf(false) }
+    var showViewDialog by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
     var showClipboardDialog by remember { mutableStateOf(false) }
@@ -163,6 +165,7 @@ fun BlinkApp(
     var renameTarget by remember { mutableStateOf<File?>(null) }
     var singleDeleteLocal by remember { mutableStateOf<File?>(null) }
     var singleDeleteRemote by remember { mutableStateOf<WebDavEntry?>(null) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
     val legacyPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -218,11 +221,23 @@ fun BlinkApp(
 
     val activePaneState = state.activePaneState
 
-    BackHandler(enabled = drawerState.isOpen || activePaneState.isSelectionMode || activePaneState.canStepUp) {
-        if (drawerState.isOpen) {
-            scope.launch { drawerState.close() }
-        } else {
-            viewModel.stepUp(state.activePane)
+    // Always handle system back:
+    // 1. Close drawer if open
+    // 2. Step up inside active pane (including / -> Home and Remote / -> Home)
+    // 3. On Home: require 2 back swipes within 2 seconds to exit app
+    BackHandler(enabled = true) {
+        when {
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            activePaneState.isSelectionMode || activePaneState.canStepUp -> viewModel.stepUp(state.activePane)
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs <= 2000L) {
+                    (context as? Activity)?.finish()
+                } else {
+                    lastBackPressMs = now
+                    Toast.makeText(context, "再次滑动返回即可退出 Blink", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -310,7 +325,7 @@ fun BlinkApp(
                                 }
                             }
 
-                            if (activePaneState.mode is PaneMode.LocalDir) {
+                            if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.LocalCategory) {
                                 if (activePaneState.selectedKeys.size == 1) {
                                     val singleFile = activePaneState.localItems
                                         .firstOrNull { it.path in activePaneState.selectedKeys }?.file
@@ -321,8 +336,10 @@ fun BlinkApp(
                                         Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
                                     }
                                 }
-                                IconButton(onClick = { showZipDialog = true }) {
-                                    Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
+                                if (activePaneState.mode is PaneMode.LocalDir) {
+                                    IconButton(onClick = { showZipDialog = true }) {
+                                        Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
+                                    }
                                 }
                             }
                             IconButton(onClick = { showDeleteConfirm = true }) {
@@ -371,6 +388,14 @@ fun BlinkApp(
                                     onDismissRequest = { showOverflowMenu = false }
                                 ) {
                                     DropdownMenuItem(
+                                        text = { Text("查看") },
+                                        leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showViewDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text(if (state.isDualPane) "关闭双窗口（单窗口）" else "双窗口") },
                                         leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ViewSidebar, contentDescription = null) },
                                         onClick = {
@@ -388,28 +413,6 @@ fun BlinkApp(
                                             }
                                         )
                                     }
-                                    if (!state.isDualPane && activePaneState.mode is PaneMode.LocalDir) {
-                                        DropdownMenuItem(
-                                            text = { Text(if (state.isGridView) "切换为列表视图" else "切换为网格视图") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    if (state.isGridView) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
-                                                    contentDescription = null
-                                                )
-                                            },
-                                            onClick = {
-                                                showOverflowMenu = false
-                                                viewModel.toggleGridView()
-                                            }
-                                        )
-                                    }
-                                    DropdownMenuItem(
-                                        text = { Text("排序方式：${state.sortOrder.label}") },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            showSortMenu = true
-                                        }
-                                    )
                                     DropdownMenuItem(
                                         text = { Text("刷新") },
                                         leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
@@ -425,20 +428,6 @@ fun BlinkApp(
                                             showSettingsDialog = true
                                         }
                                     )
-                                }
-                                DropdownMenu(
-                                    expanded = showSortMenu,
-                                    onDismissRequest = { showSortMenu = false }
-                                ) {
-                                    SortOrder.entries.forEach { order ->
-                                        DropdownMenuItem(
-                                            text = { Text(order.label) },
-                                            onClick = {
-                                                showSortMenu = false
-                                                viewModel.setSortOrder(order)
-                                            }
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -480,7 +469,7 @@ fun BlinkApp(
             floatingActionButton = {
                 val remoteMode = activePaneState.mode as? PaneMode.RemoteDir
                 val canUploadHere = remoteMode != null &&
-                    (remoteMode.peer.protocol == RemoteProtocol.SFTP ||
+                    (remoteMode.peer.protocol != RemoteProtocol.WEBDAV ||
                         remoteMode.peer.basePath.isNotBlank() ||
                         remoteMode.remotePath != "/")
                 if (!state.isDualPane && canUploadHere) {
@@ -644,6 +633,21 @@ fun BlinkApp(
         )
     }
 
+    if (showViewDialog) {
+        ViewOptionsDialog(
+            viewLayoutMode = state.viewLayoutMode,
+            categoryGrouped = state.categoryGrouped,
+            showHiddenFiles = state.showHiddenFiles,
+            sortSpec = state.sortSpec,
+            showGroupingOption = activePaneState.mode is PaneMode.LocalCategory,
+            onSelectLayoutMode = { viewModel.setViewLayoutMode(it) },
+            onSelectCategoryGrouped = { viewModel.setCategoryGrouped(it) },
+            onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
+            onSelectSortSpec = { viewModel.setSortSpec(it) },
+            onDismiss = { showViewDialog = false }
+        )
+    }
+
     if (showSettingsDialog) {
         SettingsDialog(
             showSystemStorage = state.showSystemStorage,
@@ -802,7 +806,8 @@ private fun PaneSlot(
         pane = pane,
         isDualPane = state.isDualPane,
         isActive = isActive,
-        isGridView = state.isGridView,
+        viewLayoutMode = state.viewLayoutMode,
+        categoryGrouped = state.categoryGrouped,
         searchQuery = state.searchQuery,
         showSystemStorage = state.showSystemStorage,
         storageSpace = state.storageSpace,
@@ -815,6 +820,7 @@ private fun PaneSlot(
         onOpenSystemRoot = { viewModel.openLocalDir("/", paneId) },
         onOpenDownload = { viewModel.openCategory(FileCategory.DOWNLOAD, paneId) },
         onOpenCategory = { viewModel.openCategory(it, paneId) },
+        onOpenCategoryFolder = { viewModel.openCategoryFolder(it, paneId) },
         onOpenCloud = { viewModel.openCloudPlaceholder(paneId) },
         onOpenRemoteHub = { viewModel.openRemoteHub(paneId) },
         onScanPeers = { viewModel.scanLanPeers() },

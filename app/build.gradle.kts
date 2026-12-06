@@ -12,8 +12,8 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.4.0"
+        versionCode = 8
+        versionName = "0.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -71,6 +71,10 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/DEPENDENCIES"
+            excludes += "/META-INF/INDEX.LIST"
+            excludes += "/META-INF/LICENSE*"
+            excludes += "/META-INF/NOTICE*"
         }
     }
 
@@ -107,8 +111,11 @@ dependencies {
     // Modern JSch fork for native SFTP client (Windows Blink 2222 / NAS / VPS)
     implementation("com.github.mwiede:jsch:0.2.21")
 
-    // Apache Commons Net for native FTP client (Windows Blink 2121 / NAS)
-    implementation("commons-net:commons-net:3.11.1")
+    // SMBJ for native SMB2 / SMB3 client (Windows Share / NAS / Router)
+    implementation("com.hierynomus:smbj:0.13.0")
+
+    // Pure-Java NFSv3 client (Linux / Synology / TrueNAS)
+    implementation("com.emc.ecs:nfs-client:1.1.0")
 
     // Coil for local & remote image/video thumbnails
     implementation("io.coil-kt:coil-compose:2.7.0")

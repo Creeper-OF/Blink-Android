@@ -3,7 +3,8 @@ package com.creeperof.blink.protocol
 enum class RemoteProtocol(val label: String) {
     WEBDAV("WebDAV"),
     SFTP("SFTP"),
-    FTP("FTP")
+    SMB("SMB"),
+    NFS("NFS")
 }
 
 data class LanPeer(
@@ -20,7 +21,7 @@ data class LanPeer(
     val protocol: RemoteProtocol = RemoteProtocol.WEBDAV,
     val basePath: String = ""
 ) {
-    val id: String get() = "${protocol.name.lowercase()}:$ip:$port"
+    val id: String get() = "${protocol.name.lowercase()}:$ip:$port:${basePath.trim('/')}"
     val scheme: String get() = if (useHttps) "https" else "http"
     val baseUrl: String get() = "$scheme://$ip:$port${basePath.trimEnd('/')}"
 }

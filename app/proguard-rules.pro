@@ -12,5 +12,16 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.ietf.jgss.**
 
-# Apache Commons Net FTP
--dontwarn org.apache.commons.net.**
+# SMBJ (SMB2/3) & BouncyCastle / MBassy / SLF4J
+-keep class com.hierynomus.** { *; }
+-dontwarn com.hierynomus.**
+-dontwarn net.engio.mbassy.**
+-dontwarn javax.el.**
+-dontwarn org.slf4j.**
+-dontwarn javax.security.**
+
+# EMC NFSv3 client
+-keep class com.emc.ecs.nfsclient.** { *; }
+-dontwarn com.emc.ecs.nfsclient.**
+-dontwarn org.apache.commons.logging.**
+-dontwarn java.lang.management.**

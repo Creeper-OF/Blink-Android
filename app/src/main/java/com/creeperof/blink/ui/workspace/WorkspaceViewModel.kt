@@ -11,10 +11,13 @@ import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.SavedPeerStore
-import com.creeperof.blink.data.SortOrder
+import com.creeperof.blink.data.SortField
+import com.creeperof.blink.data.SortSpec
+import com.creeperof.blink.data.ViewLayoutMode
+import com.creeperof.blink.protocol.BlinkNfsClient
 import com.creeperof.blink.protocol.BlinkRemoteException
-import com.creeperof.blink.protocol.BlinkFtpClient
 import com.creeperof.blink.protocol.BlinkSftpClient
+import com.creeperof.blink.protocol.BlinkSmbClient
 import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanDiscoveryClient
 import com.creeperof.blink.protocol.LanPeer
@@ -36,7 +39,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val localRepo = LocalFileRepository()
     private val webDavClient = BlinkWebDavClient()
     private val sftpClient = BlinkSftpClient()
-    private val ftpClient = BlinkFtpClient()
+    private val smbClient = BlinkSmbClient()
+    private val nfsClient = BlinkNfsClient()
     private val peerStore = SavedPeerStore(application)
     private val settingsStore = AppSettingsStore(application)
 
@@ -47,6 +51,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             showSystemStorage = settingsStore.showSystemStorage,
             showHiddenFiles = settingsStore.showHiddenFiles,
             themeMode = settingsStore.themeMode,
+            viewLayoutMode = settingsStore.viewLayoutMode,
+            categoryGrouped = settingsStore.categoryGrouped,
+            sortSpec = settingsStore.sortSpec,
             storageSpace = AppSettingsStore.queryStorageSpace(Environment.getExternalStorageDirectory()),
             savedPeers = peerStore.loadSavedPeers()
         )
@@ -98,14 +105,29 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT)
     }
 
-    fun setSortOrder(order: SortOrder) {
-        _uiState.update { it.copy(sortOrder = order) }
+    fun setViewLayoutMode(mode: ViewLayoutMode) {
+        settingsStore.viewLayoutMode = mode
+        _uiState.update { it.copy(viewLayoutMode = mode) }
+    }
+
+    fun setCategoryGrouped(grouped: Boolean) {
+        settingsStore.categoryGrouped = grouped
+        _uiState.update {
+            it.copy(
+                categoryGrouped = grouped,
+                leftPane = it.leftPane.copy(openedCategoryFolderPath = null),
+                rightPane = it.rightPane.copy(openedCategoryFolderPath = null)
+            )
+        }
         refreshPane(PaneId.LEFT)
         if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT)
     }
 
-    fun toggleGridView() {
-        _uiState.update { it.copy(isGridView = !it.isGridView) }
+    fun setSortSpec(spec: SortSpec) {
+        settingsStore.sortSpec = spec
+        _uiState.update { it.copy(sortSpec = spec) }
+        refreshPane(PaneId.LEFT)
+        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT)
     }
 
     fun setSearchQuery(q: String) {
@@ -129,6 +151,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         updatePane(paneId) {
             it.copy(
                 mode = PaneMode.LocalDir(path),
+                openedCategoryFolderPath = null,
                 selectedKeys = emptySet(),
                 error = null,
                 needsAuth = false
@@ -142,12 +165,25 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         updatePane(paneId) {
             it.copy(
                 mode = PaneMode.LocalCategory(category),
+                openedCategoryFolderPath = null,
                 selectedKeys = emptySet(),
                 error = null,
                 needsAuth = false
             )
         }
         refreshPane(paneId)
+    }
+
+    fun openCategoryFolder(folderPath: String, paneId: PaneId = _uiState.value.activePane) {
+        setActivePane(paneId)
+        updatePane(paneId) { pane ->
+            val group = pane.categoryGroups.firstOrNull { it.folderPath == folderPath }
+            pane.copy(
+                openedCategoryFolderPath = folderPath,
+                localItems = LocalFileRepository.sortItems(group?.items.orEmpty(), _uiState.value.sortSpec),
+                selectedKeys = emptySet()
+            )
+        }
     }
 
     fun openRemoteHub(paneId: PaneId = _uiState.value.activePane) {
@@ -178,6 +214,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         refreshPane(paneId)
     }
 
+    /**
+     * Exact File Manager+ / MT hybrid Back/Up navigation:
+     * - LocalDir: /storage/emulated/0 -> /storage/emulated -> /storage -> / -> Home
+     * - RemoteDir: /a/b -> /a -> / -> Home (never exits app!)
+     * - LocalCategory: inside folder -> category groups -> Home
+     */
     fun stepUp(paneId: PaneId = _uiState.value.activePane): Boolean {
         val pane = _uiState.value.pane(paneId)
         if (pane.isSelectionMode) {
@@ -186,20 +228,33 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
         return when (val mode = pane.mode) {
             is PaneMode.LocalDir -> {
-                val parent = stepUpLocalPath(mode.path) ?: return false
-                openLocalDir(parent, paneId)
+                val parent = stepUpLocalPath(mode.path)
+                if (parent != null) {
+                    openLocalDir(parent, paneId)
+                } else {
+                    navigateHome(paneId)
+                }
                 true
             }
             is PaneMode.RemoteDir -> {
                 if (mode.remotePath == "/") {
-                    openRemoteHub(paneId)
+                    navigateHome(paneId)
                 } else {
                     val parent = mode.remotePath.substringBeforeLast('/', "").ifEmpty { "/" }
                     openRemotePeer(mode.peer, parent, paneId)
                 }
                 true
             }
-            is PaneMode.LocalCategory, PaneMode.RemoteHub, PaneMode.CloudPlaceholder -> {
+            is PaneMode.LocalCategory -> {
+                if (pane.openedCategoryFolderPath != null) {
+                    updatePane(paneId) { it.copy(openedCategoryFolderPath = null, selectedKeys = emptySet()) }
+                    refreshPane(paneId)
+                } else {
+                    navigateHome(paneId)
+                }
+                true
+            }
+            PaneMode.RemoteHub, PaneMode.CloudPlaceholder -> {
                 navigateHome(paneId)
                 true
             }
@@ -218,7 +273,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 viewModelScope.launch {
                     updatePane(paneId) { it.copy(isLoading = true, error = null) }
                     val res = runCatching {
-                        localRepo.listDirectory(File(mode.path), state.showHiddenFiles, state.sortOrder)
+                        localRepo.listDirectory(File(mode.path), state.showHiddenFiles, state.sortSpec)
                     }
                     res.fold(
                         onSuccess = { list ->
@@ -233,12 +288,39 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             is PaneMode.LocalCategory -> {
                 viewModelScope.launch {
                     updatePane(paneId) { it.copy(isLoading = true, error = null) }
+                    val effectiveSort = if (!state.categoryGrouped && mode.category == FileCategory.RECENT) {
+                        SortSpec(SortField.TIME, ascending = false)
+                    } else {
+                        state.sortSpec
+                    }
                     val res = runCatching {
-                        localRepo.scanByCategory(File(internalStoragePath), mode.category)
+                        localRepo.scanByCategory(
+                            rootDir = File(internalStoragePath),
+                            category = mode.category,
+                            showHidden = state.showHiddenFiles,
+                            sortSpec = effectiveSort
+                        )
                     }
                     res.fold(
                         onSuccess = { list ->
-                            updatePane(paneId) { it.copy(localItems = list, isLoading = false, selectedKeys = emptySet()) }
+                            val groups = LocalFileRepository.groupByParentFolder(list)
+                            val openedFolder = _uiState.value.pane(paneId).openedCategoryFolderPath
+                            val visibleList = if (openedFolder != null) {
+                                LocalFileRepository.sortItems(
+                                    groups.firstOrNull { it.folderPath == openedFolder }?.items.orEmpty(),
+                                    state.sortSpec
+                                )
+                            } else {
+                                list
+                            }
+                            updatePane(paneId) {
+                                it.copy(
+                                    localItems = visibleList,
+                                    categoryGroups = groups,
+                                    isLoading = false,
+                                    selectedKeys = emptySet()
+                                )
+                            }
                         },
                         onFailure = { err ->
                             updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "扫描失败") }
@@ -254,13 +336,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         when (mode.peer.protocol) {
                             RemoteProtocol.WEBDAV -> webDavClient.listDirectory(mode.peer, mode.remotePath, creds)
                             RemoteProtocol.SFTP -> sftpClient.listDirectory(mode.peer, mode.remotePath, creds)
-                            RemoteProtocol.FTP -> ftpClient.listDirectory(mode.peer, mode.remotePath, creds)
+                            RemoteProtocol.SMB -> smbClient.listDirectory(mode.peer, mode.remotePath, creds)
+                            RemoteProtocol.NFS -> nfsClient.listDirectory(mode.peer, mode.remotePath)
                         }
                     }
                     res.fold(
                         onSuccess = { list ->
                             if (creds != null) peerStore.saveCredentials(mode.peer.id, creds)
-                            updatePane(paneId) { it.copy(remoteEntries = list, isLoading = false, selectedKeys = emptySet()) }
+                            updatePane(paneId) { it.copy(remoteEntries = sortRemoteEntries(list, state.sortSpec), isLoading = false, selectedKeys = emptySet()) }
                         },
                         onFailure = { err ->
                             if (err is BlinkRemoteException.AuthRequired) {
@@ -275,7 +358,18 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // ---- Saved & Discovered Peers (with priority + long-press reorder) ----
+    private fun sortRemoteEntries(entries: List<WebDavEntry>, spec: SortSpec): List<WebDavEntry> {
+        val inner: Comparator<WebDavEntry> = when (spec.field) {
+            SortField.NAME -> compareBy { it.name.lowercase() }
+            SortField.SIZE -> compareBy<WebDavEntry> { it.sizeBytes }.thenBy { it.name.lowercase() }
+            SortField.TIME -> compareBy { it.name.lowercase() }
+            SortField.TYPE -> compareBy<WebDavEntry> { it.extension }.thenBy { it.name.lowercase() }
+        }
+        val directed = if (spec.ascending) inner else inner.reversed()
+        return entries.sortedWith(compareByDescending<WebDavEntry> { it.isDirectory }.then(directed))
+    }
+
+    // ---- Saved & Discovered Peers ----
 
     fun scanLanPeers() {
         viewModelScope.launch {
@@ -312,18 +406,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun moveSavedPeerUp(peerId: String) {
-        val updated = peerStore.movePeer(peerId, -1)
-        _uiState.update { it.copy(savedPeers = updated) }
+        _uiState.update { it.copy(savedPeers = peerStore.movePeer(peerId, -1)) }
     }
 
     fun moveSavedPeerDown(peerId: String) {
-        val updated = peerStore.movePeer(peerId, +1)
-        _uiState.update { it.copy(savedPeers = updated) }
+        _uiState.update { it.copy(savedPeers = peerStore.movePeer(peerId, +1)) }
     }
 
     fun pinSavedPeerToTop(peerId: String) {
-        val updated = peerStore.pinPeerToTop(peerId)
-        _uiState.update { it.copy(savedPeers = updated) }
+        _uiState.update { it.copy(savedPeers = peerStore.pinPeerToTop(peerId)) }
     }
 
     fun submitCredentials(paneId: PaneId, credentials: PeerCredentials) {
@@ -375,7 +466,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         when (mode.peer.protocol) {
                             RemoteProtocol.WEBDAV -> webDavClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
                             RemoteProtocol.SFTP -> sftpClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
-                            RemoteProtocol.FTP -> ftpClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
+                            RemoteProtocol.SMB -> smbClient.createDirectory(mode.peer, mode.remotePath, name, pane.credentials)
+                            RemoteProtocol.NFS -> nfsClient.createDirectory(mode.peer, mode.remotePath, name)
                         }
                     }.fold(
                         onSuccess = {
@@ -430,7 +522,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             when (mode.peer.protocol) {
                                 RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(mode.peer, entry.remotePath, pane.credentials)
                                 RemoteProtocol.SFTP -> sftpClient.deleteEntry(mode.peer, entry.remotePath, entry.isDirectory, pane.credentials)
-                                RemoteProtocol.FTP -> ftpClient.deleteEntry(mode.peer, entry.remotePath, entry.isDirectory, pane.credentials)
+                                RemoteProtocol.SMB -> smbClient.deleteEntry(mode.peer, entry.remotePath, entry.isDirectory, pane.credentials)
+                                RemoteProtocol.NFS -> nfsClient.deleteEntry(mode.peer, entry.remotePath, entry.isDirectory)
                             }
                         }.onFailure { failed = it.message }
                     }
@@ -525,7 +618,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val srcMode = srcPane.mode
         val dstMode = dstPane.mode
 
-        // 1. Local -> Local
         if ((srcMode is PaneMode.LocalDir || srcMode is PaneMode.LocalCategory) && dstMode is PaneMode.LocalDir) {
             val files = srcPane.localItems.filter { it.path in srcPane.selectedKeys }.map { it.file }
             if (files.isEmpty()) return
@@ -545,7 +637,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        // 2. Local -> Remote (WebDAV or SFTP)
         if ((srcMode is PaneMode.LocalDir || srcMode is PaneMode.LocalCategory) && dstMode is PaneMode.RemoteDir) {
             if (dstMode.peer.protocol == RemoteProtocol.WEBDAV && dstMode.peer.basePath.isBlank() && dstMode.remotePath == "/") {
                 showMessage("请先在另一侧进入具体共享目录再上传")
@@ -580,7 +671,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        // 3. Remote (WebDAV or SFTP) -> Local
         if (srcMode is PaneMode.RemoteDir && dstMode is PaneMode.LocalDir) {
             val entries = srcPane.remoteEntries.filter { it.remotePath in srcPane.selectedKeys && !it.isDirectory }
             if (entries.isEmpty()) {

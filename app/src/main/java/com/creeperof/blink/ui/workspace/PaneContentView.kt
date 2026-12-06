@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,6 +21,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -30,8 +34,10 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlayCircleFilled
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -54,18 +60,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.StorageSpaceInfo
+import com.creeperof.blink.data.ViewLayoutMode
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.ui.components.LocalFileThumbnail
 import com.creeperof.blink.ui.components.RemoteFileIcon
+import com.creeperof.blink.ui.theme.FolderAmber
+import com.creeperof.blink.ui.theme.blinkGlassBorder
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -77,7 +92,8 @@ fun PaneContentView(
     pane: PaneState,
     isDualPane: Boolean,
     isActive: Boolean,
-    isGridView: Boolean,
+    viewLayoutMode: ViewLayoutMode,
+    categoryGrouped: Boolean,
     searchQuery: String,
     showSystemStorage: Boolean,
     storageSpace: StorageSpaceInfo,
@@ -90,6 +106,7 @@ fun PaneContentView(
     onOpenSystemRoot: () -> Unit,
     onOpenDownload: () -> Unit,
     onOpenCategory: (FileCategory) -> Unit,
+    onOpenCategoryFolder: (String) -> Unit,
     onOpenCloud: () -> Unit,
     onOpenRemoteHub: () -> Unit,
     onScanPeers: () -> Unit,
@@ -160,7 +177,7 @@ fun PaneContentView(
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (pane.mode) {
+            when (val mode = pane.mode) {
                 PaneMode.Home -> {
                     HomeGridView(
                         compact = isDualPane,
@@ -216,61 +233,140 @@ fun PaneContentView(
                 }
 
                 is PaneMode.LocalDir, is PaneMode.LocalCategory -> {
-                    val items = if (searchQuery.isBlank() || !isActive) {
-                        pane.localItems
-                    } else {
-                        val q = searchQuery.trim().lowercase()
-                        pane.localItems.filter { it.name.lowercase().contains(q) }
-                    }
+                    val isGroupableCategory = mode is PaneMode.LocalCategory &&
+                        mode.category != FileCategory.RECENT &&
+                        mode.category != FileCategory.DOWNLOAD
+                    val showFolderGroups = isGroupableCategory &&
+                        categoryGrouped &&
+                        pane.openedCategoryFolderPath == null
+
                     when {
                         pane.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                         pane.error != null -> PaneErrorState(pane.error, onRetry, Modifier.align(Alignment.Center))
-                        items.isEmpty() -> Text(
-                            text = "目录为空",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.align(Alignment.Center)
-                        )
-                        !isDualPane && isGridView -> {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = 108.dp),
-                                contentPadding = PaddingValues(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                items(items, key = { it.path }) { item ->
-                                    LocalFileGridTile(
-                                        item = item,
-                                        selected = item.path in pane.selectedKeys,
-                                        onClick = { onFocusPane(); onLocalItemClick(item) },
-                                        onLongClick = { onFocusPane(); onLocalItemLongClick(item) }
-                                    )
+                        showFolderGroups -> {
+                            val groups = if (searchQuery.isBlank() || !isActive) {
+                                pane.categoryGroups
+                            } else {
+                                val q = searchQuery.trim().lowercase()
+                                pane.categoryGroups.filter { it.folderName.lowercase().contains(q) }
+                            }
+                            if (groups.isEmpty()) {
+                                Text(
+                                    text = "未找到该分类文件",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.align(Alignment.Center)
+                                )
+                            } else if (!isDualPane && viewLayoutMode != ViewLayoutMode.LIST) {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(minSize = 128.dp),
+                                    contentPadding = PaddingValues(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    items(groups, key = { it.folderPath }) { group ->
+                                        CategoryFolderGridCard(
+                                            group = group,
+                                            onClick = { onFocusPane(); onOpenCategoryFolder(group.folderPath) }
+                                        )
+                                    }
+                                }
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(
+                                        horizontal = if (isDualPane) 4.dp else 10.dp,
+                                        vertical = 4.dp
+                                    ),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    items(groups, key = { it.folderPath }) { group ->
+                                        CategoryFolderRow(
+                                            group = group,
+                                            compact = isDualPane,
+                                            onClick = { onFocusPane(); onOpenCategoryFolder(group.folderPath) }
+                                        )
+                                        if (isDualPane) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                        }
+                                    }
                                 }
                             }
                         }
                         else -> {
-                            LazyColumn(
-                                contentPadding = PaddingValues(
-                                    horizontal = if (isDualPane) 4.dp else 10.dp,
-                                    vertical = 4.dp
-                                ),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                items(items, key = { it.path }) { item ->
-                                    LocalFileListRow(
-                                        item = item,
-                                        compact = isDualPane,
-                                        selected = item.path in pane.selectedKeys,
-                                        onClick = { onFocusPane(); onLocalItemClick(item) },
-                                        onLongClick = { onFocusPane(); onLocalItemLongClick(item) },
-                                        onRename = { onFocusPane(); onLocalRename(item.file) },
-                                        onDelete = { onFocusPane(); onLocalDelete(item.file) },
-                                        onUnzip = if (item.isZip) ({ onFocusPane(); onLocalUnzip(item.file) }) else null,
-                                        onProperties = { onFocusPane(); onLocalProperties(item.file) }
-                                    )
-                                    if (isDualPane) {
-                                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                            val items = if (searchQuery.isBlank() || !isActive) {
+                                pane.localItems
+                            } else {
+                                val q = searchQuery.trim().lowercase()
+                                pane.localItems.filter { it.name.lowercase().contains(q) }
+                            }
+                            when {
+                                items.isEmpty() -> Text(
+                                    text = "目录为空",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.align(Alignment.Center)
+                                )
+                                !isDualPane && viewLayoutMode == ViewLayoutMode.WATERFALL -> {
+                                    LazyVerticalStaggeredGrid(
+                                        columns = StaggeredGridCells.Adaptive(minSize = 148.dp),
+                                        contentPadding = PaddingValues(10.dp),
+                                        verticalItemSpacing = 10.dp,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
+                                        items(items, key = { it.path }) { item ->
+                                            LocalWaterfallCard(
+                                                item = item,
+                                                selected = item.path in pane.selectedKeys,
+                                                onClick = { onFocusPane(); onLocalItemClick(item) },
+                                                onLongClick = { onFocusPane(); onLocalItemLongClick(item) }
+                                            )
+                                        }
+                                    }
+                                }
+                                !isDualPane && viewLayoutMode == ViewLayoutMode.GRID -> {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Adaptive(minSize = 108.dp),
+                                        contentPadding = PaddingValues(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
+                                        items(items, key = { it.path }) { item ->
+                                            LocalFileGridTile(
+                                                item = item,
+                                                selected = item.path in pane.selectedKeys,
+                                                onClick = { onFocusPane(); onLocalItemClick(item) },
+                                                onLongClick = { onFocusPane(); onLocalItemLongClick(item) }
+                                            )
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    LazyColumn(
+                                        contentPadding = PaddingValues(
+                                            horizontal = if (isDualPane) 4.dp else 10.dp,
+                                            vertical = 4.dp
+                                        ),
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
+                                        items(items, key = { it.path }) { item ->
+                                            LocalFileListRow(
+                                                item = item,
+                                                compact = isDualPane,
+                                                selected = item.path in pane.selectedKeys,
+                                                onClick = { onFocusPane(); onLocalItemClick(item) },
+                                                onLongClick = { onFocusPane(); onLocalItemLongClick(item) },
+                                                onRename = { onFocusPane(); onLocalRename(item.file) },
+                                                onDelete = { onFocusPane(); onLocalDelete(item.file) },
+                                                onUnzip = if (item.isZip) ({ onFocusPane(); onLocalUnzip(item.file) }) else null,
+                                                onProperties = { onFocusPane(); onLocalProperties(item.file) }
+                                            )
+                                            if (isDualPane) {
+                                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -289,7 +385,7 @@ fun PaneContentView(
                         pane.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                         pane.error != null -> PaneErrorState(pane.error, onRetry, Modifier.align(Alignment.Center))
                         entries.isEmpty() -> Text(
-                            text = if (pane.mode.remotePath == "/") "暂无可浏览目录" else "目录为空",
+                            text = if (mode.remotePath == "/") "暂无可浏览目录" else "目录为空",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.Center)
@@ -307,12 +403,10 @@ fun PaneContentView(
                                         entry = entry,
                                         compact = isDualPane,
                                         selected = entry.remotePath in pane.selectedKeys,
-                                        canDelete = pane.mode.peer.protocol == RemoteProtocol.SFTP || pane.mode.remotePath != "/",
-                                        canStream = pane.mode.peer.protocol == RemoteProtocol.WEBDAV,
+                                        canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
                                         onClick = { onFocusPane(); onRemoteEntryClick(entry) },
                                         onLongClick = { onFocusPane(); onRemoteEntryLongClick(entry) },
-                                        onDownload = { onFocusPane(); onRemoteDownload(entry) },
-                                        onDelete = { onFocusPane(); onRemoteDelete(entry) }
+                                        onDownload = { onFocusPane(); onRemoteDownload(entry) }
                                     )
                                     if (isDualPane) {
                                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -322,6 +416,214 @@ fun PaneContentView(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryFolderRow(
+    group: CategoryFolderGroup,
+    compact: Boolean,
+    onClick: () -> Unit
+) {
+    val cover = group.coverItem
+    Surface(
+        shape = RoundedCornerShape(if (compact) 6.dp else 12.dp),
+        color = if (compact) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = if (compact) 1.dp else 3.dp)
+            .clip(RoundedCornerShape(if (compact) 6.dp else 12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+            modifier = Modifier.padding(
+                horizontal = if (compact) 6.dp else 12.dp,
+                vertical = if (compact) 6.dp else 9.dp
+            )
+        ) {
+            if (cover != null && (cover.isImage || cover.isVideo)) {
+                LocalFileThumbnail(item = cover, size = if (compact) 34.dp else 44.dp)
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(if (compact) 34.dp else 44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(FolderAmber.copy(alpha = 0.14f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = FolderAmber,
+                        modifier = Modifier.size(if (compact) 20.dp else 26.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = group.folderName,
+                    fontSize = if (compact) 13.sp else 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${group.count} 项 · ${group.folderPath}",
+                    fontSize = if (compact) 10.sp else 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryFolderGridCard(
+    group: CategoryFolderGroup,
+    onClick: () -> Unit
+) {
+    val cover = group.coverItem
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+        border = blinkGlassBorder(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.25f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                if (cover != null && (cover.isImage || cover.isVideo)) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(cover.file)
+                            .size(320)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = group.folderName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = FolderAmber,
+                        modifier = Modifier.size(44.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = group.folderName,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${group.count} 项",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LocalWaterfallCard(
+    item: LocalFileItem,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.surface
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        border = blinkGlassBorder(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Column {
+            if (item.isImage || item.isVideo) {
+                // Vary height naturally for waterfall feel while keeping fast decoding
+                val ratio = if (item.path.hashCode() % 3 == 0) 0.78f else if (item.path.hashCode() % 2 == 0) 1.0f else 1.25f
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(ratio)
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(item.file)
+                            .size(480)
+                            .crossfade(true)
+                            .build(),
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (item.isVideo) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayCircleFilled,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.9f),
+                            modifier = Modifier.size(36.dp)
+                        )
+                    }
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .size(22.dp)
+                                .background(Color.White, RoundedCornerShape(11.dp))
+                        )
+                    }
+                }
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 16.dp)
+                ) {
+                    LocalFileThumbnail(item = item, size = 56.dp)
+                }
+            }
+            Column(modifier = Modifier.padding(8.dp)) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (item.isDirectory) "${item.childCount} 项" else formatFileSize(item.sizeBytes),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -353,7 +655,7 @@ private fun RemoteHubPaneContent(
                 Button(onClick = onAddManual, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(4.dp))
-                    Text(if (compact) "添加" else "添加 WebDAV / SFTP / FTP", maxLines = 1)
+                    Text(if (compact) "添加" else "添加 WebDAV / SFTP / SMB / NFS", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Button(onClick = onScan, enabled = !isScanning) {
                     if (isScanning) {
@@ -369,7 +671,6 @@ private fun RemoteHubPaneContent(
             }
         }
 
-        // Section 1: Saved Remote Storages (manual SFTP/WebDAV > LAN-added; long-press to reorder)
         item {
             Text(
                 text = if (savedPeers.isEmpty()) "已添加的远端存储" else "已添加的远端存储（长按可排序）",
@@ -385,7 +686,7 @@ private fun RemoteHubPaneContent(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "暂无已添加的远端存储。手动添加的 SFTP / WebDAV 或从下方添加的局域网主机都会显示在这里与左侧菜单中。",
+                        text = "暂无已添加的远端存储。手动添加的 SMB / NFS / SFTP / WebDAV 或从下方添加的局域网主机都会显示在这里与左侧菜单中。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp)
@@ -397,6 +698,7 @@ private fun RemoteHubPaneContent(
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surface,
+                    border = blinkGlassBorder(),
                     tonalElevation = 1.dp,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -412,7 +714,7 @@ private fun RemoteHubPaneContent(
                         modifier = Modifier.padding(if (compact) 10.dp else 14.dp)
                     ) {
                         Icon(
-                            imageVector = if (peer.protocol == RemoteProtocol.SFTP) Icons.Rounded.Dns else Icons.Rounded.Computer,
+                            imageVector = if (peer.protocol == RemoteProtocol.WEBDAV) Icons.Rounded.Computer else Icons.Rounded.Dns,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(if (compact) 26.dp else 32.dp)
@@ -437,7 +739,6 @@ private fun RemoteHubPaneContent(
             }
         }
 
-        // Section 2: Discovered LAN Blink PCs (not shown in side drawer until added)
         item {
             Spacer(Modifier.height(4.dp))
             Text(
@@ -639,12 +940,10 @@ private fun RemoteEntryRow(
     entry: WebDavEntry,
     compact: Boolean,
     selected: Boolean,
-    canDelete: Boolean,
     canStream: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onDownload: () -> Unit,
-    onDelete: () -> Unit
+    onDownload: () -> Unit
 ) {
     val bg = if (selected) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
@@ -703,18 +1002,15 @@ private fun RemoteEntryRow(
                     maxLines = 1
                 )
             }
-            if (!compact) {
-                if (!entry.isDirectory) {
-                    if (canStream && (entry.isVideo || entry.isAudio || entry.isImage)) {
-                        IconButton(onClick = onClick) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "在线播放", tint = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                    IconButton(onClick = onDownload) {
-                        Icon(Icons.Rounded.CloudDownload, contentDescription = "下载")
+            if (!compact && !entry.isDirectory) {
+                if (canStream && (entry.isVideo || entry.isAudio || entry.isImage)) {
+                    IconButton(onClick = onClick) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = "在线播放", tint = MaterialTheme.colorScheme.primary)
                     }
                 }
-
+                IconButton(onClick = onDownload) {
+                    Icon(Icons.Rounded.CloudDownload, contentDescription = "下载")
+                }
             }
         }
     }

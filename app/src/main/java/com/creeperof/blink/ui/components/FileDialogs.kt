@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -142,6 +144,7 @@ fun PeerAuthDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddManualPeerDialog(
     onDismiss: () -> Unit,
@@ -164,31 +167,23 @@ fun AddManualPeerDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.verticalScroll(rememberScrollState())
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = protocol == RemoteProtocol.WEBDAV,
-                        onClick = {
-                            protocol = RemoteProtocol.WEBDAV
-                            if (port in setOf("22", "2222", "21", "2121")) port = "52440"
-                        },
-                        label = { Text("WebDAV") }
-                    )
-                    FilterChip(
-                        selected = protocol == RemoteProtocol.SFTP,
-                        onClick = {
-                            protocol = RemoteProtocol.SFTP
-                            if (port in setOf("52440", "52443", "21", "2121")) port = "22"
-                        },
-                        label = { Text("SFTP") }
-                    )
-                    FilterChip(
-                        selected = protocol == RemoteProtocol.FTP,
-                        onClick = {
-                            protocol = RemoteProtocol.FTP
-                            if (port in setOf("52440", "52443", "22", "2222")) port = "2121"
-                        },
-                        label = { Text("FTP") }
-                    )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemoteProtocol.entries.forEach { proto ->
+                        FilterChip(
+                            selected = protocol == proto,
+                            onClick = {
+                                protocol = proto
+                                port = when (proto) {
+                                    RemoteProtocol.WEBDAV -> "52440"
+                                    RemoteProtocol.SFTP -> "22"
+                                    RemoteProtocol.SMB -> "445"
+                                    RemoteProtocol.NFS -> "2049"
+                                }
+                                if (proto == RemoteProtocol.SMB && username == "blink") username = ""
+                            },
+                            label = { Text(proto.label) }
+                        )
+                    }
                 }
                 OutlinedTextField(
                     value = name,
@@ -207,63 +202,103 @@ fun AddManualPeerDialog(
                 OutlinedTextField(
                     value = port,
                     onValueChange = { port = it.filter { ch -> ch.isDigit() } },
-                    label = { Text(when (protocol) { RemoteProtocol.SFTP -> "端口 (默认 22 / Blink 2222)"; RemoteProtocol.FTP -> "端口 (默认 21 / Blink 2121)"; RemoteProtocol.WEBDAV -> "端口 (默认 52440)" }) },
+                    label = {
+                        Text(
+                            when (protocol) {
+                                RemoteProtocol.WEBDAV -> "端口 (默认 52440)"
+                                RemoteProtocol.SFTP -> "端口 (默认 22 / Blink 2222)"
+                                RemoteProtocol.SMB -> "端口 (默认 445)"
+                                RemoteProtocol.NFS -> "端口 (默认 2049)"
+                            }
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (protocol == RemoteProtocol.WEBDAV) {
+                when (protocol) {
+                    RemoteProtocol.WEBDAV -> {
+                        OutlinedTextField(
+                            value = basePath,
+                            onValueChange = { basePath = it },
+                            label = { Text("自定义路径（Blink 留空，第三方如 /dav）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = useHttps, onCheckedChange = { useHttps = it })
+                            Text("使用 HTTPS")
+                        }
+                    }
+                    RemoteProtocol.SMB -> {
+                        OutlinedTextField(
+                            value = basePath,
+                            onValueChange = { basePath = it },
+                            label = { Text("SMB 共享名（必填，如 Public / Movies）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    RemoteProtocol.NFS -> {
+                        OutlinedTextField(
+                            value = basePath,
+                            onValueChange = { basePath = it },
+                            label = { Text("NFS 导出路径（必填，如 /volume1/share）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    RemoteProtocol.SFTP -> Unit
+                }
+                if (protocol != RemoteProtocol.NFS) {
                     OutlinedTextField(
-                        value = basePath,
-                        onValueChange = { basePath = it },
-                        label = { Text("自定义路径（Blink 留空，第三方如 /dav）") },
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text(if (protocol == RemoteProtocol.SMB) "用户名（留空为访客登录）" else "用户名") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = useHttps, onCheckedChange = { useHttps = it })
-                        Text("使用 HTTPS")
-                    }
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("用户名") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("密码") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
             }
         },
         confirmButton = {
             val portInt = port.toIntOrNull()
+            val pathValid = when (protocol) {
+                RemoteProtocol.SMB, RemoteProtocol.NFS -> basePath.isNotBlank()
+                else -> true
+            }
             TextButton(
                 onClick = {
-                    if (host.isNotBlank() && portInt != null && portInt in 1..65535) {
+                    if (host.isNotBlank() && portInt != null && portInt in 1..65535 && pathValid) {
                         val peer = LanPeer(
                             deviceName = name.trim().ifBlank { "${protocol.label} · ${host.trim()}" },
                             ip = host.trim(),
                             port = portInt,
-                            requireAuth = true,
+                            requireAuth = protocol != RemoteProtocol.NFS,
                             webDavEnabled = protocol == RemoteProtocol.WEBDAV,
                             sftpEnabled = protocol == RemoteProtocol.SFTP,
                             sftpPort = if (protocol == RemoteProtocol.SFTP) portInt else 2222,
                             useHttps = useHttps && protocol == RemoteProtocol.WEBDAV,
                             isManual = true,
                             protocol = protocol,
-                            basePath = if (protocol == RemoteProtocol.WEBDAV) basePath.trim() else ""
+                            basePath = if (protocol == RemoteProtocol.SFTP) "" else basePath.trim()
                         )
-                        val creds = if (username.isNotBlank()) PeerCredentials(username.trim(), password) else null
+                        val creds = if (protocol != RemoteProtocol.NFS && username.isNotBlank()) {
+                            PeerCredentials(username.trim(), password)
+                        } else {
+                            null
+                        }
                         onConfirm(peer, creds)
                     }
                 },
-                enabled = host.isNotBlank() && portInt != null && portInt in 1..65535
+                enabled = host.isNotBlank() && portInt != null && portInt in 1..65535 && pathValid
             ) {
                 Text("添加")
             }

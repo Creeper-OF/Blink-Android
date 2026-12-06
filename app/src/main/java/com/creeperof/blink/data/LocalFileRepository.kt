@@ -12,10 +12,32 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-enum class SortOrder(val label: String) {
-    NAME_ASC("名称 A-Z"),
-    TIME_DESC("最新修改"),
-    SIZE_DESC("从大到小")
+enum class SortField(val label: String) {
+    NAME("名称"),
+    SIZE("大小"),
+    TIME("时间"),
+    TYPE("类型")
+}
+
+data class SortSpec(
+    val field: SortField = SortField.NAME,
+    val ascending: Boolean = true
+)
+
+enum class ViewLayoutMode(val label: String) {
+    LIST("列表"),
+    GRID("网格"),
+    WATERFALL("瀑布流")
+}
+
+data class CategoryFolderGroup(
+    val folderPath: String,
+    val folderName: String,
+    val items: List<LocalFileItem>
+) {
+    val count: Int get() = items.size
+    val latestModified: Long get() = items.maxOfOrNull { it.lastModified } ?: 0L
+    val coverItem: LocalFileItem? get() = items.firstOrNull()
 }
 
 class LocalFileRepository {
@@ -23,27 +45,29 @@ class LocalFileRepository {
     suspend fun listDirectory(
         dir: File,
         showHidden: Boolean = false,
-        sortOrder: SortOrder = SortOrder.NAME_ASC
+        sortSpec: SortSpec = SortSpec()
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
         if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
         val raw = dir.listFiles()?.asSequence().orEmpty()
             .filter { showHidden || !it.name.startsWith(".") }
             .map { LocalFileItem.fromFile(it) }
             .toList()
-        sortItems(raw, sortOrder)
+        sortItems(raw, sortSpec)
     }
 
     suspend fun scanByCategory(
         rootDir: File,
         category: FileCategory,
-        maxResults: Int = 500
+        showHidden: Boolean = false,
+        sortSpec: SortSpec = SortSpec(SortField.TIME, ascending = false),
+        maxResults: Int = 800
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
         if (category == FileCategory.DOWNLOAD) {
             val dlDir = File(rootDir, "Download")
-            return@withContext listDirectory(dlDir, showHidden = false, sortOrder = SortOrder.TIME_DESC)
+            return@withContext listDirectory(dlDir, showHidden = showHidden, sortSpec = sortSpec)
         }
         if (category == FileCategory.RECENT) {
-            return@withContext scanRecentFiles(rootDir, maxResults = 150)
+            return@withContext scanRecentFiles(rootDir, showHidden = showHidden, maxResults = 150)
         }
 
         val matches = mutableListOf<LocalFileItem>()
@@ -54,7 +78,7 @@ class LocalFileRepository {
             val current = stack.removeLast()
             val children = current.listFiles() ?: continue
             for (child in children) {
-                if (child.name.startsWith(".")) continue
+                if (!showHidden && child.name.startsWith(".")) continue
                 if (child.isDirectory) {
                     val lower = child.name.lowercase()
                     if (lower == "android" && current == rootDir) continue
@@ -77,11 +101,12 @@ class LocalFileRepository {
                 }
             }
         }
-        matches.sortedByDescending { it.lastModified }
+        sortItems(matches, sortSpec)
     }
 
     suspend fun scanRecentFiles(
         rootDir: File,
+        showHidden: Boolean = false,
         maxResults: Int = 150
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
         val collected = mutableListOf<LocalFileItem>()
@@ -92,7 +117,7 @@ class LocalFileRepository {
             val current = stack.removeLast()
             val children = current.listFiles() ?: continue
             for (child in children) {
-                if (child.name.startsWith(".")) continue
+                if (!showHidden && child.name.startsWith(".")) continue
                 if (child.isDirectory) {
                     val lower = child.name.lowercase()
                     if (lower == "android" && current == rootDir) continue
@@ -193,9 +218,7 @@ class LocalFileRepository {
                     outFile.mkdirs()
                 } else {
                     outFile.parentFile?.mkdirs()
-                    FileOutputStream(outFile).use { fos ->
-                        zis.copyTo(fos)
-                    }
+                    FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
@@ -214,9 +237,7 @@ class LocalFileRepository {
             }
         } else {
             zos.putNextEntry(ZipEntry(entryName))
-            FileInputStream(file).use { fis ->
-                fis.copyTo(zos)
-            }
+            FileInputStream(file).use { fis -> fis.copyTo(zos) }
             zos.closeEntry()
         }
     }
@@ -243,16 +264,30 @@ class LocalFileRepository {
         return clean
     }
 
-    private fun sortItems(items: List<LocalFileItem>, order: SortOrder): List<LocalFileItem> {
-        val comparator = when (order) {
-            SortOrder.NAME_ASC -> compareByDescending<LocalFileItem> { it.isDirectory }
-                .thenBy { it.name.lowercase() }
-            SortOrder.TIME_DESC -> compareByDescending<LocalFileItem> { it.isDirectory }
-                .thenByDescending { it.lastModified }
-            SortOrder.SIZE_DESC -> compareByDescending<LocalFileItem> { it.isDirectory }
-                .thenByDescending { it.sizeBytes }
-                .thenBy { it.name.lowercase() }
+    companion object {
+        fun sortItems(items: List<LocalFileItem>, spec: SortSpec): List<LocalFileItem> {
+            val inner: Comparator<LocalFileItem> = when (spec.field) {
+                SortField.NAME -> compareBy { it.name.lowercase() }
+                SortField.SIZE -> compareBy<LocalFileItem> { it.sizeBytes }.thenBy { it.name.lowercase() }
+                SortField.TIME -> compareBy<LocalFileItem> { it.lastModified }.thenBy { it.name.lowercase() }
+                SortField.TYPE -> compareBy<LocalFileItem> { it.extension }.thenBy { it.name.lowercase() }
+            }
+            val directed = if (spec.ascending) inner else inner.reversed()
+            return items.sortedWith(compareByDescending<LocalFileItem> { it.isDirectory }.then(directed))
         }
-        return items.sortedWith(comparator)
+
+        fun groupByParentFolder(items: List<LocalFileItem>): List<CategoryFolderGroup> {
+            return items
+                .groupBy { it.file.parentFile?.absolutePath ?: "/" }
+                .map { (folderPath, groupItems) ->
+                    val folderName = File(folderPath).name.ifEmpty { folderPath }
+                    CategoryFolderGroup(
+                        folderPath = folderPath,
+                        folderName = folderName,
+                        items = groupItems.sortedByDescending { it.lastModified }
+                    )
+                }
+                .sortedByDescending { it.latestModified }
+        }
     }
 }

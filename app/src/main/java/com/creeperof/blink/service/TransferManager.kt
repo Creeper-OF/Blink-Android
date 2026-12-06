@@ -6,8 +6,9 @@ import android.os.Build
 import com.creeperof.blink.data.TransferDirection
 import com.creeperof.blink.data.TransferStatus
 import com.creeperof.blink.data.TransferTask
-import com.creeperof.blink.protocol.BlinkFtpClient
+import com.creeperof.blink.protocol.BlinkNfsClient
 import com.creeperof.blink.protocol.BlinkSftpClient
+import com.creeperof.blink.protocol.BlinkSmbClient
 import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
@@ -27,7 +28,8 @@ object TransferManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val webDavClient = BlinkWebDavClient()
     private val sftpClient = BlinkSftpClient()
-    private val ftpClient = BlinkFtpClient()
+    private val smbClient = BlinkSmbClient()
+    private val nfsClient = BlinkNfsClient()
 
     private val _tasks = MutableStateFlow<List<TransferTask>>(emptyList())
     val tasks: StateFlow<List<TransferTask>> = _tasks.asStateFlow()
@@ -53,7 +55,8 @@ object TransferManager {
                 when (peer.protocol) {
                     RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
                     RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
-                    RemoteProtocol.FTP -> ftpClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
+                    RemoteProtocol.SMB -> smbClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
+                    RemoteProtocol.NFS -> nfsClient.downloadFile(peer, remotePath, destFile, onProgress)
                 }
                 destFile
             }
@@ -104,7 +107,8 @@ object TransferManager {
                 when (peer.protocol) {
                     RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
                     RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
-                    RemoteProtocol.FTP -> ftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
+                    RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
+                    RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteDirPath, localFile, onProgress)
                 }
             }
             result.fold(
