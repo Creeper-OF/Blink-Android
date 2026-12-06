@@ -1,5 +1,6 @@
 package com.creeperof.blink.ui.viewer
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -84,6 +85,8 @@ fun TextEditorScreen(
             }
         )
     }
+
+    BackHandler(enabled = true) { onBack() }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },

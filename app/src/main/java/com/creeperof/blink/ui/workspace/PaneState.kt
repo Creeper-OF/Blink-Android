@@ -25,7 +25,7 @@ sealed interface PaneMode {
     data class LocalDir(val path: String) : PaneMode
     data class LocalCategory(val category: FileCategory) : PaneMode
     data object RemoteHub : PaneMode
-    data class RemoteDir(val peer: LanPeer, val remotePath: String) : PaneMode
+    data class RemoteDir(val peer: LanPeer, val remotePath: String, val fromHub: Boolean = false) : PaneMode
     data object CloudPlaceholder : PaneMode
 }
 
@@ -88,6 +88,7 @@ data class WorkspaceUiState(
     val showHiddenFiles: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val viewLayoutMode: ViewLayoutMode = ViewLayoutMode.LIST,
+    val gridColumns: Int = 3,
     val categoryGrouped: Boolean = true,
     val sortSpec: SortSpec = SortSpec(),
     val searchQuery: String = "",

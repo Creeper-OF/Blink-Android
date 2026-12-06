@@ -2,6 +2,7 @@ package com.creeperof.blink.ui.viewer
 
 import android.net.Uri
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -60,6 +61,8 @@ fun MediaViewerScreen(
     payload: MediaViewerPayload,
     onBack: () -> Unit
 ) {
+    BackHandler(enabled = true) { onBack() }
+
     Scaffold(
         containerColor = Color.Black,
         topBar = {

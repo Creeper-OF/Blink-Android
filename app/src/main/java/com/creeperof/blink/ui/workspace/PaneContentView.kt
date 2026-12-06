@@ -4,6 +4,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -93,6 +96,8 @@ fun PaneContentView(
     isDualPane: Boolean,
     isActive: Boolean,
     viewLayoutMode: ViewLayoutMode,
+    gridColumns: Int,
+    onGridColumnsChange: (Int) -> Unit,
     categoryGrouped: Boolean,
     searchQuery: String,
     recursiveSearchResults: List<LocalFileItem>?,
@@ -128,6 +133,37 @@ fun PaneContentView(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val runIfActive: (() -> Unit) -> Unit = { action ->
+        if (isDualPane && !isActive) {
+            onFocusPane()
+        } else {
+            action()
+        }
+    }
+
+    val pinchGridModifier = Modifier.pointerInput(gridColumns) {
+        awaitEachGesture {
+            var zoomAccum = 1f
+            do {
+                val event = awaitPointerEvent()
+                val pressed = event.changes.count { it.pressed }
+                if (pressed >= 2) {
+                    val zoom = event.calculateZoom()
+                    zoomAccum *= zoom
+                    if (zoomAccum < 0.82f) {
+                        onGridColumnsChange((gridColumns + 1).coerceAtMost(6))
+                        zoomAccum = 1f
+                        event.changes.forEach { it.consume() }
+                    } else if (zoomAccum > 1.22f) {
+                        onGridColumnsChange((gridColumns - 1).coerceAtLeast(2))
+                        zoomAccum = 1f
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            } while (event.changes.any { it.pressed })
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -160,8 +196,7 @@ fun PaneContentView(
                         modifier = Modifier
                             .size(18.dp)
                             .clickable {
-                                onFocusPane()
-                                onStepUp()
+                                runIfActive { onStepUp() }
                             }
                     )
                     Spacer(Modifier.size(4.dp))
@@ -185,12 +220,12 @@ fun PaneContentView(
                         showSystemStorage = showSystemStorage,
                         storageSpace = storageSpace,
                         remotePeerCount = savedPeers.size,
-                        onOpenMainStorage = { onFocusPane(); onOpenMainStorage() },
-                        onOpenSystemRoot = { onFocusPane(); onOpenSystemRoot() },
-                        onOpenDownload = { onFocusPane(); onOpenDownload() },
-                        onOpenCategory = { onFocusPane(); onOpenCategory(it) },
-                        onOpenCloud = { onFocusPane(); onOpenCloud() },
-                        onOpenRemote = { onFocusPane(); onOpenRemoteHub() }
+                        onOpenMainStorage = { runIfActive { onOpenMainStorage() } },
+                        onOpenSystemRoot = { runIfActive { onOpenSystemRoot() } },
+                        onOpenDownload = { runIfActive { onOpenDownload() } },
+                        onOpenCategory = { runIfActive { onOpenCategory(it) } },
+                        onOpenCloud = { runIfActive { onOpenCloud() } },
+                        onOpenRemote = { runIfActive { onOpenRemoteHub() } }
                     )
                 }
 
@@ -225,11 +260,11 @@ fun PaneContentView(
                         savedPeers = savedPeers,
                         unsavedDiscoveredPeers = unsavedDiscoveredPeers,
                         isScanning = isScanningPeers,
-                        onScan = { onFocusPane(); onScanPeers() },
-                        onAddManual = { onFocusPane(); onRequestAddManualPeer() },
-                        onOpenPeer = { onFocusPane(); onOpenRemotePeer(it) },
-                        onLongPressSavedPeer = { onFocusPane(); onLongPressSavedPeer(it) },
-                        onSaveDiscoveredPeer = { onFocusPane(); onSaveDiscoveredPeer(it) }
+                        onScan = { runIfActive { onScanPeers() } },
+                        onAddManual = { runIfActive { onRequestAddManualPeer() } },
+                        onOpenPeer = { runIfActive { onOpenRemotePeer(it) } },
+                        onLongPressSavedPeer = { runIfActive { onLongPressSavedPeer(it) } },
+                        onSaveDiscoveredPeer = { runIfActive { onSaveDiscoveredPeer(it) } }
                     )
                 }
 
@@ -260,16 +295,16 @@ fun PaneContentView(
                                 )
                             } else if (!isDualPane && viewLayoutMode != ViewLayoutMode.LIST) {
                                 LazyVerticalGrid(
-                                    columns = GridCells.Adaptive(minSize = 128.dp),
+                                    columns = GridCells.Fixed(gridColumns.coerceAtMost(4)),
                                     contentPadding = PaddingValues(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.fillMaxSize()
+                                    modifier = Modifier.fillMaxSize().then(pinchGridModifier)
                                 ) {
                                     items(groups, key = { it.folderPath }) { group ->
                                         CategoryFolderGridCard(
                                             group = group,
-                                            onClick = { onFocusPane(); onOpenCategoryFolder(group.folderPath) }
+                                            onClick = { runIfActive { onOpenCategoryFolder(group.folderPath) } }
                                         )
                                     }
                                 }
@@ -285,7 +320,7 @@ fun PaneContentView(
                                         CategoryFolderRow(
                                             group = group,
                                             compact = isDualPane,
-                                            onClick = { onFocusPane(); onOpenCategoryFolder(group.folderPath) }
+                                            onClick = { runIfActive { onOpenCategoryFolder(group.folderPath) } }
                                         )
                                         if (isDualPane) {
                                             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -312,36 +347,37 @@ fun PaneContentView(
                                 )
                                 !isDualPane && viewLayoutMode == ViewLayoutMode.WATERFALL -> {
                                     LazyVerticalStaggeredGrid(
-                                        columns = StaggeredGridCells.Adaptive(minSize = 148.dp),
+                                        columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
                                         contentPadding = PaddingValues(10.dp),
                                         verticalItemSpacing = 10.dp,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.fillMaxSize()
+                                        modifier = Modifier.fillMaxSize().then(pinchGridModifier)
                                     ) {
                                         items(items, key = { it.path }) { item ->
                                             LocalWaterfallCard(
                                                 item = item,
                                                 selected = item.path in pane.selectedKeys,
-                                                onClick = { onFocusPane(); onLocalItemClick(item) },
-                                                onLongClick = { onFocusPane(); onLocalItemLongClick(item) }
+                                                onClick = { runIfActive { onLocalItemClick(item) } },
+                                                onLongClick = { runIfActive { onLocalItemLongClick(item) } }
                                             )
                                         }
                                     }
                                 }
                                 !isDualPane && viewLayoutMode == ViewLayoutMode.GRID -> {
                                     LazyVerticalGrid(
-                                        columns = GridCells.Adaptive(minSize = 108.dp),
-                                        contentPadding = PaddingValues(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.fillMaxSize()
+                                        columns = GridCells.Fixed(gridColumns),
+                                        contentPadding = PaddingValues(if (gridColumns >= 5) 6.dp else 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
+                                        modifier = Modifier.fillMaxSize().then(pinchGridModifier)
                                     ) {
                                         items(items, key = { it.path }) { item ->
                                             LocalFileGridTile(
                                                 item = item,
+                                                columns = gridColumns,
                                                 selected = item.path in pane.selectedKeys,
-                                                onClick = { onFocusPane(); onLocalItemClick(item) },
-                                                onLongClick = { onFocusPane(); onLocalItemLongClick(item) }
+                                                onClick = { runIfActive { onLocalItemClick(item) } },
+                                                onLongClick = { runIfActive { onLocalItemLongClick(item) } }
                                             )
                                         }
                                     }
@@ -359,12 +395,12 @@ fun PaneContentView(
                                                 item = item,
                                                 compact = isDualPane,
                                                 selected = item.path in pane.selectedKeys,
-                                                onClick = { onFocusPane(); onLocalItemClick(item) },
-                                                onLongClick = { onFocusPane(); onLocalItemLongClick(item) },
-                                                onRename = { onFocusPane(); onLocalRename(item.file) },
-                                                onDelete = { onFocusPane(); onLocalDelete(item.file) },
-                                                onUnzip = if (item.isZip) ({ onFocusPane(); onLocalUnzip(item.file) }) else null,
-                                                onProperties = { onFocusPane(); onLocalProperties(item.file) }
+                                                onClick = { runIfActive { onLocalItemClick(item) } },
+                                                onLongClick = { runIfActive { onLocalItemLongClick(item) } },
+                                                onRename = { runIfActive { onLocalRename(item.file) } },
+                                                onDelete = { runIfActive { onLocalDelete(item.file) } },
+                                                onUnzip = if (item.isZip) ({ runIfActive { onLocalUnzip(item.file) } }) else null,
+                                                onProperties = { runIfActive { onLocalProperties(item.file) } }
                                             )
                                             if (isDualPane) {
                                                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -407,9 +443,9 @@ fun PaneContentView(
                                         compact = isDualPane,
                                         selected = entry.remotePath in pane.selectedKeys,
                                         canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
-                                        onClick = { onFocusPane(); onRemoteEntryClick(entry) },
-                                        onLongClick = { onFocusPane(); onRemoteEntryLongClick(entry) },
-                                        onDownload = { onFocusPane(); onRemoteDownload(entry) }
+                                        onClick = { runIfActive { onRemoteEntryClick(entry) } },
+                                        onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
+                                        onDownload = { runIfActive { onRemoteDownload(entry) } }
                                     )
                                     if (isDualPane) {
                                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -908,31 +944,47 @@ private fun LocalFileListRow(
 @Composable
 private fun LocalFileGridTile(
     item: LocalFileItem,
+    columns: Int,
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val bg = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surface
+    val dense = columns >= 5
+    val thumbSize = when (columns) {
+        2 -> 96.dp
+        3 -> 72.dp
+        4 -> 56.dp
+        5 -> 44.dp
+        else -> 36.dp
+    }
     Card(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(if (dense) 10.dp else 14.dp),
         colors = CardDefaults.cardColors(containerColor = bg),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(if (dense) 10.dp else 14.dp))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(10.dp)
+            modifier = Modifier.padding(if (dense) 6.dp else 10.dp)
         ) {
-            LocalFileThumbnail(item = item, size = 60.dp)
-            Spacer(Modifier.height(6.dp))
-            Text(text = item.name, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            LocalFileThumbnail(item = item, size = thumbSize)
+            Spacer(Modifier.height(if (dense) 4.dp else 6.dp))
             Text(
-                text = if (item.isDirectory) "${item.childCount} 项" else formatFileSize(item.sizeBytes),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = item.name,
+                fontSize = if (dense) 10.sp else 12.sp,
+                maxLines = if (dense) 1 else 2,
+                overflow = TextOverflow.Ellipsis
             )
+            if (!dense) {
+                Text(
+                    text = if (item.isDirectory) "${item.childCount} 项" else formatFileSize(item.sizeBytes),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

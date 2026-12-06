@@ -44,6 +44,10 @@ class AppSettingsStore(context: Context) {
         }.getOrDefault(ViewLayoutMode.LIST)
         set(value) { prefs.edit().putString(KEY_VIEW_LAYOUT, value.name).apply() }
 
+    var gridColumns: Int
+        get() = prefs.getInt(KEY_GRID_COLUMNS, 3).coerceIn(2, 6)
+        set(value) { prefs.edit().putInt(KEY_GRID_COLUMNS, value.coerceIn(2, 6)).apply() }
+
     var categoryGrouped: Boolean
         get() = prefs.getBoolean(KEY_CATEGORY_GROUPED, true)
         set(value) { prefs.edit().putBoolean(KEY_CATEGORY_GROUPED, value).apply() }
@@ -85,6 +89,7 @@ class AppSettingsStore(context: Context) {
         private const val KEY_SHOW_HIDDEN = "show_hidden_files"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_VIEW_LAYOUT = "view_layout_mode"
+        private const val KEY_GRID_COLUMNS = "grid_columns"
         private const val KEY_CATEGORY_GROUPED = "category_grouped"
         private const val KEY_SORT_FIELD = "sort_field"
         private const val KEY_SORT_ASC = "sort_ascending"

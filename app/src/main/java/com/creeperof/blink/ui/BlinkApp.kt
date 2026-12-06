@@ -483,8 +483,8 @@ fun BlinkApp(
                             ) {
                                 Icon(Icons.Rounded.ArrowUpward, contentDescription = "返回上级")
                             }
-                            IconButton(onClick = { viewModel.setActivePane(state.activePane.opposite()) }) {
-                                Icon(Icons.Rounded.SwapHoriz, contentDescription = "切换焦点窗口")
+                            IconButton(onClick = { viewModel.swapPanes() }) {
+                                Icon(Icons.Rounded.SwapHoriz, contentDescription = "左右窗口互换")
                             }
                             IconButton(
                                 onClick = { showNewFolderDialog = true },
@@ -867,6 +867,8 @@ private fun PaneSlot(
         isDualPane = state.isDualPane,
         isActive = isActive,
         viewLayoutMode = state.viewLayoutMode,
+        gridColumns = state.gridColumns,
+        onGridColumnsChange = { viewModel.setGridColumns(it) },
         categoryGrouped = state.categoryGrouped,
         searchQuery = state.searchQuery,
         recursiveSearchResults = state.recursiveSearchResults,
@@ -888,7 +890,7 @@ private fun PaneSlot(
         onRequestAddManualPeer = onRequestAddManualPeer,
         onSaveDiscoveredPeer = { viewModel.saveDiscoveredPeer(it) },
         onLongPressSavedPeer = onLongPressSavedPeer,
-        onOpenRemotePeer = { viewModel.openRemotePeer(it, "/", paneId) },
+        onOpenRemotePeer = { viewModel.openRemotePeer(it, "/", paneId, fromHub = true) },
         onLocalItemClick = { item ->
             if (pane.isSelectionMode) {
                 viewModel.toggleSelection(paneId, item.path)
@@ -907,7 +909,7 @@ private fun PaneSlot(
             } else {
                 val remoteMode = pane.mode as? PaneMode.RemoteDir ?: return@PaneContentView
                 when {
-                    entry.isDirectory -> viewModel.openRemotePeer(remoteMode.peer, entry.remotePath, paneId)
+                    entry.isDirectory -> viewModel.openRemotePeer(remoteMode.peer, entry.remotePath, paneId, fromHub = remoteMode.fromHub)
                     remoteMode.peer.protocol == RemoteProtocol.WEBDAV &&
                         (entry.isImage || entry.isVideo || entry.isAudio) -> {
                         onOpenMedia(

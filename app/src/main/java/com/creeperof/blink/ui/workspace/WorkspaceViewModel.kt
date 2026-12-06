@@ -54,6 +54,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             showHiddenFiles = settingsStore.showHiddenFiles,
             themeMode = settingsStore.themeMode,
             viewLayoutMode = settingsStore.viewLayoutMode,
+            gridColumns = settingsStore.gridColumns,
             categoryGrouped = settingsStore.categoryGrouped,
             sortSpec = settingsStore.sortSpec,
             storageSpace = AppSettingsStore.queryStorageSpace(Environment.getExternalStorageDirectory()),
@@ -106,6 +107,20 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(showHiddenFiles = enabled) }
         refreshPane(PaneId.LEFT)
         if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT)
+    }
+
+    fun swapPanes() {
+        _uiState.update { st ->
+            if (!st.isDualPane) st
+            else st.copy(leftPane = st.rightPane, rightPane = st.leftPane, searchQuery = "")
+        }
+    }
+
+    fun setGridColumns(columns: Int) {
+        val clamped = columns.coerceIn(2, 6)
+        if (_uiState.value.gridColumns == clamped) return
+        settingsStore.gridColumns = clamped
+        _uiState.update { it.copy(gridColumns = clamped) }
     }
 
     fun setViewLayoutMode(mode: ViewLayoutMode) {
@@ -243,14 +258,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         updatePane(paneId) { PaneState(mode = PaneMode.CloudPlaceholder) }
     }
 
-    fun openRemotePeer(peer: LanPeer, remotePath: String = "/", paneId: PaneId = _uiState.value.activePane) {
+    fun openRemotePeer(peer: LanPeer, remotePath: String = "/", paneId: PaneId = _uiState.value.activePane, fromHub: Boolean = false) {
         setActivePane(paneId)
         val savedCreds = peerStore.getCredentials(peer.id)
         updatePane(paneId) {
             val prevPeer = (it.mode as? PaneMode.RemoteDir)?.peer
             val creds = if (prevPeer?.id == peer.id && it.credentials != null) it.credentials else savedCreds
             it.copy(
-                mode = PaneMode.RemoteDir(peer, remotePath),
+                mode = PaneMode.RemoteDir(peer, remotePath, fromHub = fromHub),
                 credentials = creds,
                 selectedKeys = emptySet(),
                 error = null,
@@ -284,10 +299,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is PaneMode.RemoteDir -> {
                 if (mode.remotePath == "/") {
-                    navigateHome(paneId)
+                    if (mode.fromHub) openRemoteHub(paneId) else navigateHome(paneId)
                 } else {
                     val parent = mode.remotePath.substringBeforeLast('/', "").ifEmpty { "/" }
-                    openRemotePeer(mode.peer, parent, paneId)
+                    openRemotePeer(mode.peer, parent, paneId, fromHub = mode.fromHub)
                 }
                 true
             }
