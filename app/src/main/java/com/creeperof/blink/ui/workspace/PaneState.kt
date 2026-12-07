@@ -110,6 +110,7 @@ data class WorkspaceUiState(
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val viewLayoutMode: ViewLayoutMode = ViewLayoutMode.LIST,
     val gridColumns: Int = 3,
+    val waterfallColumns: Int = 3,
     val categoryGrouped: Boolean = true,
     val sortSpec: SortSpec = SortSpec(),
     val searchQuery: String = "",

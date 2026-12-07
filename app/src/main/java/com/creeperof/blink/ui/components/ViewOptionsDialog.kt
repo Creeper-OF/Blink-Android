@@ -34,17 +34,20 @@ import com.creeperof.blink.data.SortField
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.ViewApplyScope
 import com.creeperof.blink.data.ViewLayoutMode
+import com.creeperof.blink.data.WaterfallOrientation
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ViewOptionsDialog(
     targetLabel: String,
     viewLayoutMode: ViewLayoutMode,
+    waterfallOrientation: WaterfallOrientation,
     categoryGrouped: Boolean,
     showHiddenFiles: Boolean,
     sortSpec: SortSpec,
     showGroupingOption: Boolean,
     onSelectLayoutMode: (ViewLayoutMode) -> Unit,
+    onSelectWaterfallOrientation: (WaterfallOrientation) -> Unit,
     onSelectCategoryGrouped: (Boolean) -> Unit,
     onToggleHiddenFiles: (Boolean) -> Unit,
     onSelectSortSpec: (SortSpec) -> Unit,
@@ -84,6 +87,23 @@ fun ViewOptionsDialog(
                                 leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp)) },
                                 modifier = Modifier.height(32.dp)
                             )
+                        }
+                    }
+                }
+
+                // 1.5 瀑布流朝向（仅瀑布流模式下显示）
+                if (viewLayoutMode == ViewLayoutMode.WATERFALL) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("瀑布流朝向", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            WaterfallOrientation.entries.forEach { orient ->
+                                FilterChip(
+                                    selected = waterfallOrientation == orient,
+                                    onClick = { onSelectWaterfallOrientation(orient) },
+                                    label = { Text(orient.label, fontSize = 11.sp) },
+                                    modifier = Modifier.height(30.dp)
+                                )
+                            }
                         }
                     }
                 }

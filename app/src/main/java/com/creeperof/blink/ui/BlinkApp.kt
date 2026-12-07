@@ -765,11 +765,13 @@ fun BlinkApp(
         ViewOptionsDialog(
             targetLabel = activePaneState.headerTitle,
             viewLayoutMode = activePrefs.layoutMode,
+            waterfallOrientation = activePrefs.waterfallOrientation,
             categoryGrouped = activePrefs.categoryGrouped,
             showHiddenFiles = state.showHiddenFiles,
             sortSpec = activePrefs.sortSpec,
             showGroupingOption = activePaneState.mode is PaneMode.LocalCategory,
             onSelectLayoutMode = { viewModel.setViewLayoutMode(it) },
+            onSelectWaterfallOrientation = { viewModel.setWaterfallOrientation(it) },
             onSelectCategoryGrouped = { viewModel.setCategoryGrouped(it) },
             onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
             onSelectSortSpec = { viewModel.setSortSpec(it) },
@@ -997,8 +999,11 @@ private fun PaneSlot(
         isDualPane = state.isDualPane,
         isActive = isActive,
         viewLayoutMode = pane.viewPrefs.layoutMode,
-        gridColumns = pane.viewPrefs.gridColumns,
-        onGridColumnsChange = { viewModel.setGridColumns(it, paneId) },
+        gridColumns = state.gridColumns,
+        onGridColumnsChange = { viewModel.setGridColumns(it) },
+        waterfallColumns = state.waterfallColumns,
+        onWaterfallColumnsChange = { viewModel.setWaterfallColumns(it) },
+        waterfallOrientation = pane.viewPrefs.waterfallOrientation,
         categoryGrouped = pane.viewPrefs.categoryGrouped,
         searchQuery = state.searchQuery,
         recursiveSearchResults = state.recursiveSearchResults,
@@ -1091,13 +1096,26 @@ private fun PaneSlot(
                                 )
                             )
                         } else {
+                            val siblings = pane.remoteEntries.filter { if (entry.isVideo) it.isVideo else it.isAudio }
+                            val idx = siblings.indexOfFirst { it.remotePath == entry.remotePath }.coerceAtLeast(0)
+                            val playlist = siblings.map { sEntry ->
+                                MediaViewerPayload(
+                                    title = sEntry.name,
+                                    remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, sEntry),
+                                    authHeader = authHeader,
+                                    isVideo = sEntry.isVideo,
+                                    isAudio = sEntry.isAudio
+                                )
+                            }
                             onOpenMedia(
                                 MediaViewerPayload(
                                     title = entry.name,
                                     remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, entry),
                                     authHeader = authHeader,
                                     isVideo = entry.isVideo,
-                                    isAudio = entry.isAudio
+                                    isAudio = entry.isAudio,
+                                    galleryItems = playlist,
+                                    initialIndex = idx
                                 )
                             )
                         }
@@ -1128,7 +1146,24 @@ private fun PaneSlot(
                         )
                     }
                     !entry.isDirectory && (entry.isVideo || entry.isAudio) -> {
-                        val streamUrl = RemoteStreamProxyServer.registerStream(
+                        val siblings = pane.remoteEntries.filter { if (entry.isVideo) it.isVideo else it.isAudio }
+                        val idx = siblings.indexOfFirst { it.remotePath == entry.remotePath }.coerceAtLeast(0)
+                        val playlist = siblings.map { sEntry ->
+                            val url = RemoteStreamProxyServer.registerStream(
+                                peer = remoteMode.peer,
+                                remotePath = sEntry.remotePath,
+                                fileName = sEntry.name,
+                                sizeBytes = sEntry.sizeBytes,
+                                credentials = pane.credentials
+                            )
+                            MediaViewerPayload(
+                                title = sEntry.name,
+                                remoteUrl = url,
+                                isVideo = sEntry.isVideo,
+                                isAudio = sEntry.isAudio
+                            )
+                        }
+                        val firstUrl = playlist.getOrNull(idx)?.remoteUrl ?: RemoteStreamProxyServer.registerStream(
                             peer = remoteMode.peer,
                             remotePath = entry.remotePath,
                             fileName = entry.name,
@@ -1138,9 +1173,11 @@ private fun PaneSlot(
                         onOpenMedia(
                             MediaViewerPayload(
                                 title = entry.name,
-                                remoteUrl = streamUrl,
+                                remoteUrl = firstUrl,
                                 isVideo = entry.isVideo,
-                                isAudio = entry.isAudio
+                                isAudio = entry.isAudio,
+                                galleryItems = playlist,
+                                initialIndex = idx
                             )
                         )
                     }
@@ -1450,12 +1487,25 @@ private fun handleLocalOpen(
                     )
                 )
             } else {
+                val siblings = viewModel.uiState.value.pane(paneId).localItems
+                    .filter { if (item.isVideo) it.isVideo else it.isAudio }
+                val idx = siblings.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
+                val playlist = siblings.map { sItem ->
+                    MediaViewerPayload(
+                        title = sItem.name,
+                        localFile = sItem.file,
+                        isVideo = sItem.isVideo,
+                        isAudio = sItem.isAudio
+                    )
+                }
                 onOpenMedia(
                     MediaViewerPayload(
                         title = item.name,
                         localFile = item.file,
                         isVideo = item.isVideo,
-                        isAudio = item.isAudio
+                        isAudio = item.isAudio,
+                        galleryItems = playlist,
+                        initialIndex = idx
                     )
                 )
             }

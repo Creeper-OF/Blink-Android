@@ -86,6 +86,7 @@ import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.RemoteThumbRequest
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.ViewLayoutMode
+import com.creeperof.blink.data.WaterfallOrientation
 import com.creeperof.blink.data.ZipVirtualEntry
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.protocol.LanPeer
@@ -105,6 +106,38 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Packs items strictly in order into justified horizontal rows (Windows Photos style)
+ * where every row sums to ~targetPerRow aspect-ratio units so reading order stays strictly
+ * left-to-right, top-to-bottom.
+ */
+internal fun <T> packJustifiedRows(
+    items: List<T>,
+    targetPerRow: Int,
+    ratioOf: (T) -> Float
+): List<List<Pair<T, Float>>> {
+    if (items.isEmpty()) return emptyList()
+    val target = targetPerRow.coerceIn(2, 5).toFloat()
+    val rows = mutableListOf<List<Pair<T, Float>>>()
+    var curRow = mutableListOf<Pair<T, Float>>()
+    var curSum = 0f
+
+    for (item in items) {
+        val ratio = ratioOf(item).coerceIn(0.45f, 2.2f)
+        curRow.add(item to ratio)
+        curSum += ratio
+        if (curSum >= target) {
+            rows.add(curRow)
+            curRow = mutableListOf()
+            curSum = 0f
+        }
+    }
+    if (curRow.isNotEmpty()) {
+        rows.add(curRow)
+    }
+    return rows
+}
+
 @Composable
 fun PaneContentView(
     paneId: PaneId,
@@ -114,6 +147,9 @@ fun PaneContentView(
     viewLayoutMode: ViewLayoutMode,
     gridColumns: Int,
     onGridColumnsChange: (Int) -> Unit,
+    waterfallColumns: Int,
+    onWaterfallColumnsChange: (Int) -> Unit,
+    waterfallOrientation: WaterfallOrientation,
     categoryGrouped: Boolean,
     searchQuery: String,
     recursiveSearchResults: List<LocalFileItem>?,
@@ -182,6 +218,29 @@ fun PaneContentView(
                         event.changes.forEach { it.consume() }
                     } else if (zoomAccum > 1.22f) {
                         onGridColumnsChange((gridColumns - 1).coerceAtLeast(2))
+                        zoomAccum = 1f
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            } while (event.changes.any { it.pressed })
+        }
+    }
+
+    val pinchWaterfallModifier = Modifier.pointerInput(waterfallColumns) {
+        awaitEachGesture {
+            var zoomAccum = 1f
+            do {
+                val event = awaitPointerEvent()
+                val pressed = event.changes.count { it.pressed }
+                if (pressed >= 2) {
+                    val zoom = event.calculateZoom()
+                    zoomAccum *= zoom
+                    if (zoomAccum < 0.82f) {
+                        onWaterfallColumnsChange((waterfallColumns + 1).coerceAtMost(5))
+                        zoomAccum = 1f
+                        event.changes.forEach { it.consume() }
+                    } else if (zoomAccum > 1.22f) {
+                        onWaterfallColumnsChange((waterfallColumns - 1).coerceAtLeast(2))
                         zoomAccum = 1f
                         event.changes.forEach { it.consume() }
                     }
@@ -395,6 +454,64 @@ fun PaneContentView(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.align(Alignment.Center)
                                 )
+                                !isDualPane && viewLayoutMode == ViewLayoutMode.WATERFALL && waterfallOrientation == WaterfallOrientation.HORIZONTAL -> {
+                                    val scrollKey = "${mode}|${pane.openedCategoryFolderPath}|wf_h"
+                                    key(scrollKey) {
+                                        val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                        val listState = rememberLazyListState(saved.first, saved.second)
+                                        DisposableEffect(scrollKey) {
+                                            onDispose {
+                                                scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                                            }
+                                        }
+                                        val rows = remember(items, waterfallColumns) {
+                                            packJustifiedRows(items, waterfallColumns) { it.aspectRatio ?: WaterfallVisualCache.peekRatio(it.path) ?: 1f }
+                                        }
+                                        BoxWithConstraints(modifier = Modifier.fillMaxSize().then(pinchWaterfallModifier)) {
+                                            val availWidth = (maxWidth - 6.dp).coerceAtLeast(120.dp)
+                                            val gap = 3.dp
+                                            LazyColumn(
+                                                state = listState,
+                                                contentPadding = PaddingValues(start = 3.dp, end = 3.dp, top = 3.dp, bottom = 84.dp),
+                                                verticalArrangement = Arrangement.spacedBy(gap),
+                                                modifier = Modifier.fillMaxSize()
+                                            ) {
+                                                items(rows.size, key = { idx -> rows[idx].firstOrNull()?.first?.path ?: "r_$idx" }) { rowIdx ->
+                                                    val row = rows[rowIdx]
+                                                    val sumRatio = row.sumOf { it.second.toDouble() }.toFloat().coerceAtLeast(0.5f)
+                                                    val isPartialLast = rowIdx == rows.lastIndex && sumRatio < waterfallColumns * 0.72f
+                                                    val rowHeight = if (isPartialLast) {
+                                                        (availWidth / waterfallColumns.toFloat()).coerceIn(88.dp, 210.dp)
+                                                    } else {
+                                                        ((availWidth - gap * (row.size - 1)) / sumRatio).coerceIn(72.dp, 320.dp)
+                                                    }
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(gap),
+                                                        modifier = Modifier.fillMaxWidth().height(rowHeight)
+                                                    ) {
+                                                        row.forEach { (item, ratio) ->
+                                                            Box(
+                                                                modifier = if (isPartialLast) {
+                                                                    Modifier.height(rowHeight).aspectRatio(ratio)
+                                                                } else {
+                                                                    Modifier.weight(ratio).fillMaxSize()
+                                                                }
+                                                            ) {
+                                                                LocalWaterfallCard(
+                                                                    item = item,
+                                                                    selected = item.path in pane.selectedKeys,
+                                                                    fixedHeight = true,
+                                                                    onClick = { runIfActive { onLocalItemClick(item) } },
+                                                                    onLongClick = { runIfActive { onLocalItemLongClick(item) } }
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 !isDualPane && viewLayoutMode == ViewLayoutMode.WATERFALL -> {
                                     val scrollKey = "${mode}|${pane.openedCategoryFolderPath}|waterfall"
                                     key(scrollKey) {
@@ -407,13 +524,13 @@ fun PaneContentView(
                                         }
                                         LazyVerticalStaggeredGrid(
                                             state = staggeredState,
-                                            columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
+                                            columns = StaggeredGridCells.Fixed(waterfallColumns.coerceIn(2, 5)),
                                             contentPadding = PaddingValues(start = 3.dp, end = 3.dp, top = 3.dp, bottom = 84.dp),
                                             verticalItemSpacing = 3.dp,
                                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .then(pinchGridModifier)
+                                                .then(pinchWaterfallModifier)
                                                 .dragRangeSelect(
                                                     staggeredState = staggeredState,
                                                     itemKeys = items.map { it.path },
@@ -613,13 +730,13 @@ fun PaneContentView(
                                 }
                                 LazyVerticalStaggeredGrid(
                                     state = staggeredState,
-                                    columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
+                                    columns = StaggeredGridCells.Fixed(waterfallColumns.coerceIn(2, 5)),
                                     contentPadding = PaddingValues(start = 3.dp, end = 3.dp, top = 3.dp, bottom = 84.dp),
                                     verticalItemSpacing = 3.dp,
                                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .then(pinchGridModifier)
+                                        .then(pinchWaterfallModifier)
                                         .dragRangeSelect(
                                             staggeredState = staggeredState,
                                             itemKeys = entries.map { it.remotePath },
@@ -931,6 +1048,7 @@ private fun CategoryFolderGridCard(
 private fun LocalWaterfallCard(
     item: LocalFileItem,
     selected: Boolean,
+    fixedHeight: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -957,9 +1075,7 @@ private fun LocalWaterfallCard(
                     .build()
             }
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(ratio)
+                modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(ratio))
                     .clip(shape)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .combinedClickable(onClick = onClick, onLongClick = onLongClick)
@@ -1024,9 +1140,7 @@ private fun LocalWaterfallCard(
                 }
             }
             BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1f)
+                modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
                     .clip(shape)
                     .background(
                         if (coverFile != null) MaterialTheme.colorScheme.surfaceVariant
@@ -1114,9 +1228,7 @@ private fun LocalWaterfallCard(
         else -> {
             val (icon, tint) = iconForFile(isDirectory = false, extension = item.extension)
             BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1f)
+                modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
                     .clip(shape)
                     .background(tint.copy(alpha = 0.14f))
                     .combinedClickable(onClick = onClick, onLongClick = onLongClick)

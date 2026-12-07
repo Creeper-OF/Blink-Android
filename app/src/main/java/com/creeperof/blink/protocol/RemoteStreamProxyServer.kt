@@ -60,7 +60,7 @@ object RemoteStreamProxyServer {
         ensureStarted()
         val token = UUID.randomUUID().toString().replace("-", "").take(16)
         // Keep last 12 registered stream tokens bounded
-        if (targets.size > 12) targets.clear()
+        if (targets.size > 256) targets.clear()
         targets[token] = StreamTarget(peer, remotePath, fileName, sizeBytes, credentials)
         val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
         return "http://127.0.0.1:$boundPort/stream/$token/$encodedName"

@@ -23,6 +23,7 @@ import com.creeperof.blink.data.SavedPeerStore
 import com.creeperof.blink.data.SortField
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.ViewLayoutMode
+import com.creeperof.blink.data.WaterfallOrientation
 import com.creeperof.blink.data.ZipArchiveBrowser
 import com.creeperof.blink.data.ZipVirtualEntry
 import com.creeperof.blink.ui.components.BatchRenameEntry
@@ -73,6 +74,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             themeMode = settingsStore.themeMode,
             viewLayoutMode = settingsStore.viewLayoutMode,
             gridColumns = settingsStore.gridColumns,
+            waterfallColumns = settingsStore.waterfallColumns,
             categoryGrouped = settingsStore.categoryGrouped,
             sortSpec = settingsStore.sortSpec,
             storageSpace = AppSettingsStore.queryStorageSpace(Environment.getExternalStorageDirectory()),
@@ -326,10 +328,22 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setGridColumns(columns: Int, paneId: PaneId = _uiState.value.activePane) {
+    fun setGridColumns(columns: Int) {
         val clamped = columns.coerceIn(2, 6)
-        if (_uiState.value.pane(paneId).viewPrefs.gridColumns == clamped) return
-        updateFocusedPaneViewPrefs(paneId = paneId, reload = false) { it.copy(gridColumns = clamped) }
+        if (_uiState.value.gridColumns == clamped) return
+        settingsStore.gridColumns = clamped
+        _uiState.update { it.copy(gridColumns = clamped) }
+    }
+
+    fun setWaterfallColumns(columns: Int) {
+        val clamped = columns.coerceIn(2, 5)
+        if (_uiState.value.waterfallColumns == clamped) return
+        settingsStore.waterfallColumns = clamped
+        _uiState.update { it.copy(waterfallColumns = clamped) }
+    }
+
+    fun setWaterfallOrientation(orientation: WaterfallOrientation) {
+        updateFocusedPaneViewPrefs(reload = false) { it.copy(waterfallOrientation = orientation) }
     }
 
     fun setViewLayoutMode(mode: ViewLayoutMode) {

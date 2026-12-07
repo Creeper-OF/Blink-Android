@@ -130,17 +130,21 @@ fun MediaViewerScreen(
         payload
     }
 
+    if (payload.isVideo || payload.isAudio) {
+        MxMediaPlayerView(
+            payload = payload,
+            onOpenExternal = { item -> openInExternalPlayer(context, item) },
+            onBack = onBack
+        )
+        return
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        if (payload.isVideo || payload.isAudio) {
-            MediaStreamPlayer(
-                payload = payload,
-                onOpenExternal = { openInExternalPlayer(context, payload) }
-            )
-        } else if (gallery.isNotEmpty()) {
+        if (gallery.isNotEmpty()) {
             HorizontalPager(
                 state = pagerState,
                 userScrollEnabled = !currentZoomed,
@@ -435,82 +439,6 @@ private fun ZoomableImagePage(
                         translationY = offset.y
                     )
             )
-        }
-    }
-}
-
-@OptIn(UnstableApi::class)
-@Composable
-private fun MediaStreamPlayer(
-    payload: MediaViewerPayload,
-    onOpenExternal: () -> Unit
-) {
-    val context = LocalContext.current
-    var errorText by remember(payload) { mutableStateOf<String?>(null) }
-
-    val exoPlayer = remember(payload) {
-        val builder = ExoPlayer.Builder(context)
-        if (payload.remoteUrl != null) {
-            val httpClient = OkHttpClient.Builder()
-                .connectTimeout(12, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .build()
-            val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
-            if (!payload.authHeader.isNullOrBlank()) {
-                dataSourceFactory.setDefaultRequestProperties(
-                    mapOf("Authorization" to payload.authHeader)
-                )
-            }
-            builder.setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-        }
-        builder.build().apply {
-            addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    errorText = "播放失败（${error.errorCodeName}）：可能是编码格式不受系统内置解码器支持，或网络连接中断。"
-                }
-            })
-            val uri = payload.localFile?.let { Uri.fromFile(it) } ?: Uri.parse(payload.remoteUrl)
-            setMediaItem(MediaItem.fromUri(uri))
-            prepare()
-            playWhenReady = true
-        }
-    }
-
-    DisposableEffect(exoPlayer) {
-        onDispose { exoPlayer.release() }
-    }
-
-    Box(modifier = Modifier.fillMaxSize().padding(top = 56.dp)) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = true
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
-        if (errorText != null) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.85f))
-                    .padding(24.dp)
-            ) {
-                Text(text = errorText!!, color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(14.dp))
-                Button(onClick = onOpenExternal) {
-                    Text("用外部播放器打开（MX / VLC 等）")
-                }
-            }
         }
     }
 }

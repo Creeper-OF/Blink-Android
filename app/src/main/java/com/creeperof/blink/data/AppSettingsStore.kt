@@ -22,12 +22,18 @@ enum class ViewApplyScope {
     GLOBAL
 }
 
+enum class WaterfallOrientation(val label: String) {
+    HORIZONTAL("横向（按顺序）"),
+    VERTICAL("纵向（瀑布列）")
+}
+
 data class FolderViewPrefs(
     val layoutMode: ViewLayoutMode = ViewLayoutMode.LIST,
     val gridColumns: Int = 3,
     val categoryGrouped: Boolean = true,
     val sortSpec: SortSpec = SortSpec(),
-    val showHiddenFiles: Boolean = false
+    val showHiddenFiles: Boolean = false,
+    val waterfallOrientation: WaterfallOrientation = WaterfallOrientation.HORIZONTAL
 )
 
 /** Pure-Kotlin 3-tier scope resolver (exact folder > longest parent subtree > global default). */
@@ -95,6 +101,16 @@ class AppSettingsStore(context: Context) {
         get() = prefs.getInt(KEY_GRID_COLUMNS, 3).coerceIn(2, 6)
         set(value) { prefs.edit().putInt(KEY_GRID_COLUMNS, value.coerceIn(2, 6)).apply() }
 
+    var waterfallColumns: Int
+        get() = prefs.getInt(KEY_WATERFALL_COLUMNS, 3).coerceIn(2, 5)
+        set(value) { prefs.edit().putInt(KEY_WATERFALL_COLUMNS, value.coerceIn(2, 5)).apply() }
+
+    var waterfallOrientation: WaterfallOrientation
+        get() = runCatching {
+            WaterfallOrientation.valueOf(prefs.getString(KEY_WATERFALL_ORIENTATION, WaterfallOrientation.HORIZONTAL.name)!!)
+        }.getOrDefault(WaterfallOrientation.HORIZONTAL)
+        set(value) { prefs.edit().putString(KEY_WATERFALL_ORIENTATION, value.name).apply() }
+
     var categoryGrouped: Boolean
         get() = prefs.getBoolean(KEY_CATEGORY_GROUPED, true)
         set(value) { prefs.edit().putBoolean(KEY_CATEGORY_GROUPED, value).apply() }
@@ -119,7 +135,8 @@ class AppSettingsStore(context: Context) {
         gridColumns = gridColumns,
         categoryGrouped = categoryGrouped,
         sortSpec = sortSpec,
-        showHiddenFiles = showHiddenFiles
+        showHiddenFiles = showHiddenFiles,
+        waterfallOrientation = waterfallOrientation
     )
 
     @Volatile private var cachedExactOverrides: Map<String, FolderViewPrefs>? = null
@@ -162,9 +179,9 @@ class AppSettingsStore(context: Context) {
             }
             ViewApplyScope.GLOBAL -> {
                 viewLayoutMode = folderPrefs.layoutMode
-                gridColumns = folderPrefs.gridColumns
                 categoryGrouped = folderPrefs.categoryGrouped
                 sortSpec = folderPrefs.sortSpec
+                waterfallOrientation = folderPrefs.waterfallOrientation
                 cachedExactOverrides = emptyMap()
                 cachedSubtreeOverrides = emptyMap()
                 prefs.edit()
@@ -194,12 +211,16 @@ class AppSettingsStore(context: Context) {
                 }.getOrDefault(SortField.NAME)
                 val asc = obj.optBoolean("sortAsc", true)
                 val hidden = obj.optBoolean("hidden", false)
+                val wfOrient = runCatching {
+                    WaterfallOrientation.valueOf(obj.optString("wfOrient", WaterfallOrientation.HORIZONTAL.name))
+                }.getOrDefault(WaterfallOrientation.HORIZONTAL)
                 result[k] = FolderViewPrefs(
                     layoutMode = layout,
                     gridColumns = cols,
                     categoryGrouped = grouped,
                     sortSpec = SortSpec(field, asc),
-                    showHiddenFiles = hidden
+                    showHiddenFiles = hidden,
+                    waterfallOrientation = wfOrient
                 )
             }
         }
@@ -220,6 +241,7 @@ class AppSettingsStore(context: Context) {
                     put("sortField", v.sortSpec.field.name)
                     put("sortAsc", v.sortSpec.ascending)
                     put("hidden", v.showHiddenFiles)
+                    put("wfOrient", v.waterfallOrientation.name)
                 }
             )
         }
@@ -259,6 +281,8 @@ class AppSettingsStore(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_VIEW_LAYOUT = "view_layout_mode"
         private const val KEY_GRID_COLUMNS = "grid_columns"
+        private const val KEY_WATERFALL_COLUMNS = "waterfall_columns"
+        private const val KEY_WATERFALL_ORIENTATION = "waterfall_orientation"
         private const val KEY_CATEGORY_GROUPED = "category_grouped"
         private const val KEY_SORT_FIELD = "sort_field"
         private const val KEY_SORT_ASC = "sort_ascending"
