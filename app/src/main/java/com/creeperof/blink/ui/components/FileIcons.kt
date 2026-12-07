@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,7 +60,18 @@ fun LocalFileThumbnail(
 ) {
     val shape = RoundedCornerShape(10.dp)
     if (item.isImage || item.isVideo) {
+        val context = LocalContext.current
         val cacheKey = "${item.path}_${item.lastModified}_256"
+        val request = remember(cacheKey) {
+            ImageRequest.Builder(context)
+                .data(item.thumbnailModel)
+                .memoryCacheKey(cacheKey)
+                .diskCacheKey(cacheKey)
+                .size(256)
+                .allowRgb565(true)
+                .crossfade(120)
+                .build()
+        }
         Box(
             modifier = modifier
                 .size(size)
@@ -68,14 +80,7 @@ fun LocalFileThumbnail(
             contentAlignment = Alignment.Center
         ) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(item.thumbnailModel)
-                    .memoryCacheKey(cacheKey)
-                    .diskCacheKey(cacheKey)
-                    .size(256)
-                    .allowRgb565(true)
-                    .crossfade(120)
-                    .build(),
+                model = request,
                 contentDescription = item.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

@@ -6,6 +6,7 @@ import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.creeperof.blink.data.MediaThumbnailFetcher
 
 class BlinkApplication : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
@@ -22,6 +23,7 @@ class BlinkApplication : Application(), ImageLoaderFactory {
                     .build()
             }
             .components {
+                add(MediaThumbnailFetcher.Factory(this@BlinkApplication))
                 add(VideoFrameDecoder.Factory())
             }
             .allowRgb565(true)

@@ -595,16 +595,20 @@ private fun CategoryFolderGridCard(
     ) {
         val scrimHeight = (maxHeight / 8f).coerceAtLeast(20.dp)
         if (cover != null && (cover.isImage || cover.isVideo)) {
+            val ctx = LocalContext.current
             val coverKey = "${cover.path}_${cover.lastModified}_320"
-            AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
+            val coverReq = remember(coverKey) {
+                ImageRequest.Builder(ctx)
                     .data(cover.thumbnailModel)
                     .memoryCacheKey(coverKey)
                     .diskCacheKey(coverKey)
                     .size(320)
                     .allowRgb565(true)
                     .crossfade(120)
-                    .build(),
+                    .build()
+            }
+            AsyncImage(
+                model = coverReq,
                 contentDescription = group.folderName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -673,7 +677,18 @@ private fun LocalWaterfallCard(
                     value = withContext(Dispatchers.IO) { WaterfallVisualCache.resolveImageRatio(item.file) }
                 }
             }
+            val ctx = LocalContext.current
             val wfKey = "${item.path}_${item.lastModified}_480"
+            val wfReq = remember(wfKey) {
+                ImageRequest.Builder(ctx)
+                    .data(item.thumbnailModel)
+                    .memoryCacheKey(wfKey)
+                    .diskCacheKey(wfKey)
+                    .size(480)
+                    .allowRgb565(true)
+                    .crossfade(120)
+                    .build()
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -683,14 +698,7 @@ private fun LocalWaterfallCard(
                     .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             ) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(item.thumbnailModel)
-                        .memoryCacheKey(wfKey)
-                        .diskCacheKey(wfKey)
-                        .size(480)
-                        .allowRgb565(true)
-                        .crossfade(120)
-                        .build(),
+                    model = wfReq,
                     contentDescription = item.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -750,16 +758,20 @@ private fun LocalWaterfallCard(
                 val scrimHeight = (maxHeight / 8f).coerceAtLeast(18.dp)
                 val cover = coverFile
                 if (cover != null) {
+                    val ctx = LocalContext.current
                     val coverKey = "${cover.absolutePath}_${cover.lastModified()}_320"
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
+                    val dirCoverReq = remember(coverKey) {
+                        ImageRequest.Builder(ctx)
                             .data(cover)
                             .memoryCacheKey(coverKey)
                             .diskCacheKey(coverKey)
                             .size(320)
                             .allowRgb565(true)
                             .crossfade(120)
-                            .build(),
+                            .build()
+                    }
+                    AsyncImage(
+                        model = dirCoverReq,
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
