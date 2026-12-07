@@ -13,6 +13,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.Properties
 import java.util.Vector
+import java.util.concurrent.ConcurrentHashMap
 
 class BlinkSftpClient {
 
@@ -175,6 +176,29 @@ class BlinkSftpClient {
         }
     }
 
+    suspend fun readHeadBytes(
+        peer: LanPeer,
+        remotePath: String,
+        maxBytes: Int,
+        credentials: PeerCredentials?
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            val target = normalizeSftpPath(remotePath)
+            withSftpChannel(peer, credentials) { sftp ->
+                sftp.get(target).use { input ->
+                    val buf = ByteArray(maxBytes)
+                    var total = 0
+                    while (total < maxBytes) {
+                        val read = input.read(buf, total, maxBytes - total)
+                        if (read <= 0) break
+                        total += read
+                    }
+                    if (total == maxBytes) buf else buf.copyOf(total)
+                }
+            }
+        }.getOrNull()
+    }
+
     private fun <T> withSftpChannel(
         peer: LanPeer,
         credentials: PeerCredentials?,
@@ -182,11 +206,13 @@ class BlinkSftpClient {
     ): T {
         val creds = credentials?.takeIf { it.username.isNotBlank() }
             ?: throw BlinkRemoteException.AuthRequired()
-        var session: Session? = null
-        var channel: ChannelSftp? = null
-        try {
+        val poolKey = "${peer.ip}:${peer.port}|${creds.username}|${creds.password.hashCode()}"
+
+        fun acquireSession(): Session {
+            val existing = sessionPool[poolKey]
+            if (existing != null && existing.isConnected) return existing
             val jsch = JSch()
-            session = jsch.getSession(creds.username, peer.ip, peer.port).apply {
+            val fresh = jsch.getSession(creds.username, peer.ip, peer.port).apply {
                 setPassword(creds.password)
                 setConfig(
                     Properties().apply {
@@ -194,25 +220,53 @@ class BlinkSftpClient {
                         put("PreferredAuthentications", "password,keyboard-interactive")
                     }
                 )
+                serverAliveInterval = 30_000
                 connect(8_000)
             }
-            channel = (session.openChannel("sftp") as ChannelSftp).apply {
-                connect(8_000)
+            sessionPool[poolKey] = fresh
+            return fresh
+        }
+
+        var attempt = 0
+        while (true) {
+            var channel: ChannelSftp? = null
+            try {
+                val session = synchronized(sessionPool) { acquireSession() }
+                channel = (session.openChannel("sftp") as ChannelSftp).apply {
+                    connect(8_000)
+                }
+                return block(channel)
+            } catch (e: JSchException) {
+                val msg = e.message.orEmpty()
+                if (msg.contains("Auth fail", ignoreCase = true) || msg.contains("Auth cancel", ignoreCase = true)) {
+                    evictSession(poolKey)
+                    throw BlinkRemoteException.AuthRequired()
+                }
+                evictSession(poolKey)
+                if (attempt == 0) {
+                    attempt++
+                    continue
+                }
+                throw IOException("SFTP 连接失败：${e.message ?: "无法连接到主机"}", e)
+            } catch (e: Exception) {
+                if (attempt == 0 && e !is BlinkRemoteException) {
+                    evictSession(poolKey)
+                    attempt++
+                    continue
+                }
+                throw e
+            } finally {
+                runCatching { channel?.disconnect() }
             }
-            return block(channel)
-        } catch (e: JSchException) {
-            val msg = e.message.orEmpty()
-            if (msg.contains("Auth fail", ignoreCase = true) || msg.contains("Auth cancel", ignoreCase = true)) {
-                throw BlinkRemoteException.AuthRequired()
-            }
-            throw IOException("SFTP 连接失败：${e.message ?: "无法连接到主机"}", e)
-        } finally {
-            runCatching { channel?.disconnect() }
-            runCatching { session?.disconnect() }
         }
     }
 
     companion object {
+        private val sessionPool = ConcurrentHashMap<String, Session>()
+
+        private fun evictSession(key: String) {
+            sessionPool.remove(key)?.let { runCatching { it.disconnect() } }
+        }
         fun normalizeSftpPath(path: String): String {
             val cleaned = path.trim().replace(Regex("/+"), "/")
             if (cleaned.isEmpty() || cleaned == "/") return "/"

@@ -77,8 +77,27 @@ class MediaThumbnailFetcher(
             )
         }
 
-        // 2. Persistent disk-cached video thumbnail for local video File
+        // 2. Local APK real app icon extraction via PackageManager
         val targetFile = checkNotNull(file)
+        if (isApkFile(targetFile)) {
+            val pm = context.packageManager
+            @Suppress("DEPRECATION")
+            val pkgInfo = runCatching { pm.getPackageArchiveInfo(targetFile.absolutePath, 0) }.getOrNull()
+            val appInfo = pkgInfo?.applicationInfo
+            if (appInfo != null) {
+                appInfo.sourceDir = targetFile.absolutePath
+                appInfo.publicSourceDir = targetFile.absolutePath
+                val iconDrawable = runCatching { appInfo.loadIcon(pm) }.getOrNull()
+                if (iconDrawable != null) {
+                    return DrawableResult(
+                        drawable = iconDrawable,
+                        isSampled = false,
+                        dataSource = DataSource.DISK
+                    )
+                }
+            }
+            throw java.io.IOException("无法解析 APK 图标")
+        }
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
         val key = videoCacheKey(targetFile.absolutePath, targetFile.lastModified(), maxOf(targetW, targetH))
         val cacheFile = File(cacheDir, "$key.jpg")
@@ -197,7 +216,7 @@ class MediaThumbnailFetcher(
                     } else null
                 }
                 is File -> {
-                    if (isVideoFile(data)) {
+                    if (isVideoFile(data) || isApkFile(data)) {
                         MediaThumbnailFetcher(context, uri = null, file = data, options = options)
                     } else null
                 }
@@ -215,6 +234,8 @@ class MediaThumbnailFetcher(
             val ext = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
             return ext in LocalFileItem.VIDEO_EXTS
         }
+
+        fun isApkFile(file: File): Boolean = file.name.endsWith(".apk", ignoreCase = true)
 
         fun videoCacheKey(path: String, lastModified: Long, maxDim: Int): String {
             val raw = "$path|$lastModified|$maxDim"

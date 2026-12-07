@@ -218,6 +218,34 @@ class BlinkWebDavClient(
         }
     }
 
+    suspend fun readHeadBytes(
+        peer: LanPeer,
+        remotePath: String,
+        maxBytes: Int,
+        credentials: PeerCredentials? = null
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            val reqBuilder = Request.Builder()
+                .url(buildDavUrl(peer, remotePath))
+                .get()
+                .header("Range", "bytes=0-${maxBytes - 1}")
+            buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code !in 200..299) return@runCatching null
+                resp.body?.byteStream()?.use { input ->
+                    val buf = ByteArray(maxBytes)
+                    var total = 0
+                    while (total < maxBytes) {
+                        val read = input.read(buf, total, maxBytes - total)
+                        if (read <= 0) break
+                        total += read
+                    }
+                    if (total == maxBytes) buf else buf.copyOf(total)
+                }
+            }
+        }.getOrNull()
+    }
+
     private fun checkResponseCode(code: Int, message: String) {
         when (code) {
             in 200..299 -> return

@@ -74,6 +74,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -82,6 +83,7 @@ import coil.request.ImageRequest
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
+import com.creeperof.blink.data.RemoteThumbRequest
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.ViewLayoutMode
 import com.creeperof.blink.data.formatFileSize
@@ -145,7 +147,7 @@ fun PaneContentView(
     onRemoteRename: (WebDavEntry) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
     onSelectKeys: (Set<String>) -> Unit,
-    remoteThumbProvider: (WebDavEntry) -> Pair<String, String?>? = { null },
+    remoteThumbProvider: (WebDavEntry) -> RemoteThumbRequest? = { null },
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -324,7 +326,7 @@ fun PaneContentView(
                                     LazyVerticalGrid(
                                         state = gridState,
                                         columns = GridCells.Fixed(gridColumns.coerceAtMost(4)),
-                                        contentPadding = PaddingValues(3.dp),
+                                        contentPadding = PaddingValues(start = 3.dp, end = 3.dp, top = 3.dp, bottom = 84.dp),
                                         verticalArrangement = Arrangement.spacedBy(3.dp),
                                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                                         modifier = Modifier.fillMaxSize().then(pinchGridModifier)
@@ -398,7 +400,7 @@ fun PaneContentView(
                                         LazyVerticalStaggeredGrid(
                                             state = staggeredState,
                                             columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
-                                            contentPadding = PaddingValues(3.dp),
+                                            contentPadding = PaddingValues(start = 3.dp, end = 3.dp, top = 3.dp, bottom = 84.dp),
                                             verticalItemSpacing = 3.dp,
                                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                                             modifier = Modifier
@@ -436,7 +438,7 @@ fun PaneContentView(
                                         LazyVerticalGrid(
                                             state = gridState,
                                             columns = GridCells.Fixed(gridColumns),
-                                            contentPadding = PaddingValues(if (gridColumns >= 5) 6.dp else 10.dp),
+                                            contentPadding = PaddingValues(start = if (gridColumns >= 5) 6.dp else 10.dp, end = if (gridColumns >= 5) 6.dp else 10.dp, top = if (gridColumns >= 5) 6.dp else 10.dp, bottom = 84.dp),
                                             verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
                                             horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
                                             modifier = Modifier
@@ -541,7 +543,7 @@ fun PaneContentView(
                                 LazyVerticalStaggeredGrid(
                                     state = staggeredState,
                                     columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
-                                    contentPadding = PaddingValues(3.dp),
+                                    contentPadding = PaddingValues(start = 3.dp, end = 3.dp, top = 3.dp, bottom = 84.dp),
                                     verticalItemSpacing = 3.dp,
                                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                                     modifier = Modifier
@@ -559,7 +561,7 @@ fun PaneContentView(
                                         RemoteWaterfallCard(
                                             entry = entry,
                                             selected = entry.remotePath in pane.selectedKeys,
-                                            thumbInfo = if (mode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) remoteThumbProvider(entry) else null,
+                                            thumbInfo = if (entry.isImage) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
                                         )
@@ -580,7 +582,7 @@ fun PaneContentView(
                                 LazyVerticalGrid(
                                     state = gridState,
                                     columns = GridCells.Fixed(gridColumns),
-                                    contentPadding = PaddingValues(if (gridColumns >= 5) 6.dp else 10.dp),
+                                    contentPadding = PaddingValues(start = if (gridColumns >= 5) 6.dp else 10.dp, end = if (gridColumns >= 5) 6.dp else 10.dp, top = if (gridColumns >= 5) 6.dp else 10.dp, bottom = 84.dp),
                                     verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
                                     horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
                                     modifier = Modifier
@@ -599,7 +601,7 @@ fun PaneContentView(
                                             entry = entry,
                                             columns = gridColumns,
                                             selected = entry.remotePath in pane.selectedKeys,
-                                            thumbInfo = if (mode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) remoteThumbProvider(entry) else null,
+                                            thumbInfo = if (entry.isImage) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
                                         )
@@ -639,7 +641,7 @@ fun PaneContentView(
                                             compact = isDualPane,
                                             selected = entry.remotePath in pane.selectedKeys,
                                             canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
-                                            thumbInfo = if (mode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) remoteThumbProvider(entry) else null,
+                                            thumbInfo = if (entry.isImage) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
                                             onDownload = { runIfActive { onRemoteDownload(entry) } },
@@ -1384,21 +1386,27 @@ private fun LocalFileGridTile(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(if (dense) 6.dp else 10.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(if (dense) 6.dp else 10.dp)
         ) {
             LocalFileThumbnail(item = item, size = thumbSize)
             Spacer(Modifier.height(if (dense) 4.dp else 6.dp))
             Text(
                 text = item.name,
                 fontSize = if (dense) 10.sp else 12.sp,
+                textAlign = TextAlign.Center,
                 maxLines = if (dense) 1 else 2,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth()
             )
             if (!dense) {
                 Text(
                     text = if (item.isDirectory) "${item.childCount} 项" else formatFileSize(item.sizeBytes),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }
@@ -1412,7 +1420,7 @@ private fun RemoteEntryRow(
     compact: Boolean,
     selected: Boolean,
     canStream: Boolean,
-    thumbInfo: Pair<String, String?>?,
+    thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onDownload: () -> Unit,
@@ -1447,16 +1455,18 @@ private fun RemoteEntryRow(
         ) {
             val iconSize = if (compact) 32.dp else 42.dp
             Box {
+                RemoteFileIcon(
+                    isDirectory = entry.isDirectory,
+                    extension = entry.extension,
+                    size = iconSize
+                )
                 if (thumbInfo != null) {
                     val ctx = LocalContext.current
-                    val (url, authHeader) = thumbInfo
-                    val thumbKey = "remote_thumb_${url}_${entry.sizeBytes}"
+                    val thumbKey = "${thumbInfo.cacheKey}_160"
                     val req = remember(thumbKey) {
                         ImageRequest.Builder(ctx)
-                            .data(url)
-                            .apply { if (!authHeader.isNullOrBlank()) addHeader("Authorization", authHeader) }
+                            .data(thumbInfo)
                             .memoryCacheKey(thumbKey)
-                            .diskCacheKey(thumbKey)
                             .size(160)
                             .allowRgb565(true)
                             .crossfade(120)
@@ -1469,13 +1479,6 @@ private fun RemoteEntryRow(
                         modifier = Modifier
                             .size(iconSize)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                    )
-                } else {
-                    RemoteFileIcon(
-                        isDirectory = entry.isDirectory,
-                        extension = entry.extension,
-                        size = iconSize
                     )
                 }
                 if (selected) {
@@ -1530,34 +1533,34 @@ private fun RemoteEntryRow(
 private fun RemoteWaterfallCard(
     entry: WebDavEntry,
     selected: Boolean,
-    thumbInfo: Pair<String, String?>?,
+    thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(4.dp)
     if (thumbInfo != null && entry.isImage) {
         val ctx = LocalContext.current
-        val (url, authHeader) = thumbInfo
-        val keyStr = "remote_wf_${url}_${entry.sizeBytes}"
+        val keyStr = "${thumbInfo.cacheKey}_480"
         val req = remember(keyStr) {
             ImageRequest.Builder(ctx)
-                .data(url)
-                .apply { if (!authHeader.isNullOrBlank()) addHeader("Authorization", authHeader) }
+                .data(thumbInfo)
                 .memoryCacheKey(keyStr)
-                .diskCacheKey(keyStr)
                 .size(480)
                 .allowRgb565(true)
                 .crossfade(120)
                 .build()
         }
+        val (icon, tint) = iconForFile(isDirectory = false, extension = entry.extension)
         Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
                 .clip(shape)
-                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .background(tint.copy(alpha = 0.14f))
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         ) {
+            Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(32.dp))
             AsyncImage(
                 model = req,
                 contentDescription = entry.name,
@@ -1632,7 +1635,7 @@ private fun RemoteFileGridTile(
     entry: WebDavEntry,
     columns: Int,
     selected: Boolean,
-    thumbInfo: Pair<String, String?>?,
+    thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -1655,44 +1658,48 @@ private fun RemoteFileGridTile(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(if (dense) 6.dp else 10.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(if (dense) 6.dp else 10.dp)
         ) {
-            if (thumbInfo != null && entry.isImage) {
-                val ctx = LocalContext.current
-                val (url, authHeader) = thumbInfo
-                val keyStr = "remote_grid_${url}_${entry.sizeBytes}"
-                val req = remember(keyStr) {
-                    ImageRequest.Builder(ctx)
-                        .data(url)
-                        .apply { if (!authHeader.isNullOrBlank()) addHeader("Authorization", authHeader) }
-                        .memoryCacheKey(keyStr)
-                        .diskCacheKey(keyStr)
-                        .size(256)
-                        .allowRgb565(true)
-                        .crossfade(120)
-                        .build()
-                }
-                AsyncImage(
-                    model = req,
-                    contentDescription = entry.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(thumbSize).clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
-                )
-            } else {
+            Box(contentAlignment = Alignment.Center) {
                 RemoteFileIcon(isDirectory = entry.isDirectory, extension = entry.extension, size = thumbSize)
+                if (thumbInfo != null && entry.isImage) {
+                    val ctx = LocalContext.current
+                    val keyStr = "${thumbInfo.cacheKey}_256"
+                    val req = remember(keyStr) {
+                        ImageRequest.Builder(ctx)
+                            .data(thumbInfo)
+                            .memoryCacheKey(keyStr)
+                            .size(256)
+                            .allowRgb565(true)
+                            .crossfade(120)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = req,
+                        contentDescription = entry.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(thumbSize).clip(RoundedCornerShape(10.dp))
+                    )
+                }
             }
             Spacer(Modifier.height(if (dense) 4.dp else 6.dp))
             Text(
                 text = entry.name,
                 fontSize = if (dense) 10.sp else 12.sp,
+                textAlign = TextAlign.Center,
                 maxLines = if (dense) 1 else 2,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth()
             )
             if (!dense) {
                 Text(
                     text = if (entry.isDirectory) "文件夹" else formatFileSize(entry.sizeBytes),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }

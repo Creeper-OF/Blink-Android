@@ -17,6 +17,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.EnumSet
+import com.hierynomus.smbj.connection.Connection
+import com.hierynomus.smbj.session.Session
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -215,6 +218,54 @@ class BlinkSmbClient {
         }
     }
 
+    suspend fun readHeadBytes(
+        peer: LanPeer,
+        remotePath: String,
+        maxBytes: Int,
+        credentials: PeerCredentials?
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            val smbPath = toSmbPath(remotePath)
+            withDiskShare(peer, credentials) { share ->
+                val remoteFile = share.openFile(
+                    smbPath,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                )
+                remoteFile.use { rf ->
+                    rf.inputStream.use { input ->
+                        val buf = ByteArray(maxBytes)
+                        var total = 0
+                        while (total < maxBytes) {
+                            val read = input.read(buf, total, maxBytes - total)
+                            if (read <= 0) break
+                            total += read
+                        }
+                        if (total == maxBytes) buf else buf.copyOf(total)
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
+    private class PooledSmbShare(
+        val client: SMBClient,
+        val connection: Connection,
+        val session: Session,
+        val share: DiskShare
+    ) {
+        fun isAlive(): Boolean = connection.isConnected && share.isConnected
+        fun closeQuietly() {
+            runCatching { share.close() }
+            runCatching { session.close() }
+            runCatching { connection.close() }
+            runCatching { client.close() }
+        }
+    }
+
     private fun <T> withDiskShare(
         peer: LanPeer,
         credentials: PeerCredentials?,
@@ -224,39 +275,67 @@ class BlinkSmbClient {
         if (shareName.isEmpty()) {
             throw IOException("请在添加 SMB 存储时填写共享名（例如 Public 或 Movies）")
         }
-        val config = SmbConfig.builder()
-            .withTimeout(10, TimeUnit.SECONDS)
-            .withSoTimeout(15, TimeUnit.SECONDS)
-            .build()
+        val poolKey = "${peer.ip}:${peer.port}|$shareName|${credentials?.username.orEmpty()}|${credentials?.password.orEmpty().hashCode()}"
 
-        val auth = if (credentials == null || credentials.username.isBlank()) {
-            AuthenticationContext.guest()
-        } else {
-            val rawUser = credentials.username
-            val domain = if (rawUser.contains('\\')) rawUser.substringBefore('\\') else ""
-            val user = if (rawUser.contains('\\')) rawUser.substringAfter('\\') else rawUser
-            AuthenticationContext(user, credentials.password.toCharArray(), domain)
+        fun acquireShare(): DiskShare {
+            val existing = sharePool[poolKey]
+            if (existing != null && existing.isAlive()) return existing.share
+            existing?.closeQuietly()
+
+            val config = SmbConfig.builder()
+                .withTimeout(10, TimeUnit.SECONDS)
+                .withSoTimeout(15, TimeUnit.SECONDS)
+                .build()
+            val auth = if (credentials == null || credentials.username.isBlank()) {
+                AuthenticationContext.guest()
+            } else {
+                val rawUser = credentials.username
+                val domain = if (rawUser.contains('\\')) rawUser.substringBefore('\\') else ""
+                val user = if (rawUser.contains('\\')) rawUser.substringAfter('\\') else rawUser
+                AuthenticationContext(user, credentials.password.toCharArray(), domain)
+            }
+            val client = SMBClient(config)
+            try {
+                val conn = client.connect(peer.ip, peer.port)
+                val session = conn.authenticate(auth)
+                val share = session.connectShare(shareName) as? DiskShare
+                    ?: throw IOException("SMB 共享「$shareName」不是有效的文件共享")
+                sharePool[poolKey] = PooledSmbShare(client, conn, session, share)
+                return share
+            } catch (e: Throwable) {
+                runCatching { client.close() }
+                throw e
+            }
         }
 
-        try {
-            SMBClient(config).use { client ->
-                client.connect(peer.ip, peer.port).use { conn ->
-                    conn.authenticate(auth).use { session ->
-                        val share = session.connectShare(shareName) as? DiskShare
-                            ?: throw IOException("SMB 共享「$shareName」不是有效的文件共享")
-                        share.use { return block(it) }
-                    }
+        var attempt = 0
+        while (true) {
+            try {
+                val share = synchronized(sharePool) { acquireShare() }
+                return block(share)
+            } catch (e: SMBApiException) {
+                if (e.status == NtStatus.STATUS_LOGON_FAILURE || e.status == NtStatus.STATUS_ACCESS_DENIED) {
+                    evictShare(poolKey)
+                    throw BlinkRemoteException.AuthRequired()
                 }
+                throw IOException("SMB 错误：${e.message ?: e.status}", e)
+            } catch (e: Exception) {
+                evictShare(poolKey)
+                if (attempt == 0 && e !is BlinkRemoteException) {
+                    attempt++
+                    continue
+                }
+                throw e
             }
-        } catch (e: SMBApiException) {
-            if (e.status == NtStatus.STATUS_LOGON_FAILURE || e.status == NtStatus.STATUS_ACCESS_DENIED) {
-                throw BlinkRemoteException.AuthRequired()
-            }
-            throw IOException("SMB 错误：${e.message ?: e.status}", e)
         }
     }
 
     companion object {
+        private val sharePool = ConcurrentHashMap<String, PooledSmbShare>()
+
+        private fun evictShare(key: String) {
+            sharePool.remove(key)?.closeQuietly()
+        }
         fun toSmbPath(remotePath: String): String {
             val cleaned = BlinkSftpClient.normalizeSftpPath(remotePath).trim('/')
             return cleaned.replace('/', '\\')

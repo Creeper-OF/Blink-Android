@@ -106,6 +106,7 @@ import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
+import com.creeperof.blink.data.RemoteThumbRequest
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.ReleaseUpdateInfo
@@ -721,7 +722,7 @@ fun BlinkApp(
             targetLabel = activePaneState.headerTitle,
             viewLayoutMode = activePrefs.layoutMode,
             categoryGrouped = activePrefs.categoryGrouped,
-            showHiddenFiles = activePrefs.showHiddenFiles,
+            showHiddenFiles = state.showHiddenFiles,
             sortSpec = activePrefs.sortSpec,
             showGroupingOption = activePaneState.mode is PaneMode.LocalCategory,
             onSelectLayoutMode = { viewModel.setViewLayoutMode(it) },
@@ -739,7 +740,7 @@ fun BlinkApp(
             showHiddenFiles = state.showHiddenFiles,
             themeMode = state.themeMode,
             onToggleSystemStorage = { viewModel.setShowSystemStorage(it) },
-            onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it, global = true) },
+            onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
             onSelectThemeMode = { viewModel.setThemeMode(it) },
             onDismiss = { showSettingsDialog = false }
         )
@@ -1089,8 +1090,14 @@ private fun PaneSlot(
         onSelectKeys = { keys -> viewModel.setSelectedKeys(paneId, keys) },
         remoteThumbProvider = { entry ->
             val remoteMode = pane.mode as? PaneMode.RemoteDir
-            if (remoteMode != null && remoteMode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) {
-                viewModel.buildRemoteMediaUrl(remoteMode.peer, entry) to viewModel.buildAuthHeader(pane.credentials)
+            if (remoteMode != null && entry.isImage) {
+                RemoteThumbRequest(
+                    peer = remoteMode.peer,
+                    remotePath = entry.remotePath,
+                    sizeBytes = entry.sizeBytes,
+                    lastModified = entry.lastModified,
+                    credentials = pane.credentials
+                )
             } else null
         },
         onRetry = { viewModel.refreshPane(paneId) },

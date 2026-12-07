@@ -249,21 +249,17 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setShowHiddenFiles(enabled: Boolean, global: Boolean = false) {
-        if (global) {
-            settingsStore.showHiddenFiles = enabled
-            _uiState.update {
-                it.copy(
-                    showHiddenFiles = enabled,
-                    leftPane = it.leftPane.copy(viewPrefs = it.leftPane.viewPrefs.copy(showHiddenFiles = enabled)),
-                    rightPane = it.rightPane.copy(viewPrefs = it.rightPane.viewPrefs.copy(showHiddenFiles = enabled))
-                )
-            }
-            refreshPane(PaneId.LEFT, silent = true)
-            if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
-        } else {
-            updateFocusedPaneViewPrefs(reload = true) { it.copy(showHiddenFiles = enabled) }
+    fun setShowHiddenFiles(enabled: Boolean) {
+        settingsStore.showHiddenFiles = enabled
+        _uiState.update {
+            it.copy(
+                showHiddenFiles = enabled,
+                leftPane = it.leftPane.copy(viewPrefs = it.leftPane.viewPrefs.copy(showHiddenFiles = enabled)),
+                rightPane = it.rightPane.copy(viewPrefs = it.rightPane.viewPrefs.copy(showHiddenFiles = enabled))
+            )
         }
+        refreshPane(PaneId.LEFT, silent = true)
+        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
     }
 
     fun swapPanes() {
@@ -529,7 +525,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         updatePane(paneId) { it.copy(isLoading = true, error = null) }
                     }
                     val res = runCatching {
-                        localRepo.listDirectory(File(mode.path), pane.viewPrefs.showHiddenFiles, pane.viewPrefs.sortSpec)
+                        localRepo.listDirectory(File(mode.path), state.showHiddenFiles, pane.viewPrefs.sortSpec)
                     }
                     res.fold(
                         onSuccess = { list ->
@@ -543,10 +539,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is PaneMode.LocalCategory -> {
                 val panePrefs = pane.viewPrefs
-                val isFastIndexedGroupable = !panePrefs.showHiddenFiles &&
+                val isFastIndexedGroupable = !state.showHiddenFiles &&
                     mode.category != FileCategory.RECENT &&
                     mode.category != FileCategory.DOWNLOAD
-                val isFastMedia = isFastIndexedGroupable || (!panePrefs.showHiddenFiles && mode.category == FileCategory.RECENT)
+                val isFastMedia = isFastIndexedGroupable || (!state.showHiddenFiles && mode.category == FileCategory.RECENT)
                 val openedFolder = pane.openedCategoryFolderPath
 
                 if (isFastIndexedGroupable && panePrefs.categoryGrouped && openedFolder == null) {
@@ -663,7 +659,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         localRepo.scanByCategory(
                             rootDir = File(internalStoragePath),
                             category = mode.category,
-                            showHidden = panePrefs.showHiddenFiles,
+                            showHidden = state.showHiddenFiles,
                             sortSpec = effectiveSort
                         )
                     }
@@ -764,7 +760,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun filterAndSortRemoteEntries(entries: List<WebDavEntry>, prefs: FolderViewPrefs): List<WebDavEntry> {
-        val visible = if (prefs.showHiddenFiles) entries else entries.filterNot { it.name.startsWith(".") }
+        val showHidden = _uiState.value.showHiddenFiles
+        val visible = if (showHidden) entries else entries.filterNot { it.name.startsWith(".") }
         return sortRemoteEntries(visible, prefs.sortSpec)
     }
 

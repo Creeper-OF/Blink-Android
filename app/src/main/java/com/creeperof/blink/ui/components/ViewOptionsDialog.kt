@@ -4,8 +4,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ViewList
@@ -25,7 +27,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.creeperof.blink.data.SortField
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.ViewApplyScope
@@ -50,21 +54,23 @@ fun ViewOptionsDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("查看")
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text("查看", style = MaterialTheme.typography.titleMedium)
                 Text(
                     text = "默认仅更改「$targetLabel」",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                // 1. 查看方式：列表 / 网格 / 瀑布流
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("查看方式", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // 1. 查看方式
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("查看方式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                         ViewLayoutMode.entries.forEach { mode ->
                             val icon = when (mode) {
                                 ViewLayoutMode.LIST -> Icons.AutoMirrored.Rounded.ViewList
@@ -74,66 +80,77 @@ fun ViewOptionsDialog(
                             FilterChip(
                                 selected = viewLayoutMode == mode,
                                 onClick = { onSelectLayoutMode(mode) },
-                                label = { Text(mode.label) },
-                                leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                label = { Text(mode.label, fontSize = 12.sp) },
+                                leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                modifier = Modifier.height(32.dp)
                             )
                         }
                     }
                 }
 
-                // 2. 分组显示 vs 平铺（分类页适用）
+                // 2. 分组 vs 平铺（分类页适用）
                 if (showGroupingOption) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("展示方式", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = categoryGrouped,
-                                onClick = { onSelectCategoryGrouped(true) },
-                                label = { Text("分组（按文件夹）") }
-                            )
-                            FilterChip(
-                                selected = !categoryGrouped,
-                                onClick = { onSelectCategoryGrouped(false) },
-                                label = { Text("平铺（最近文件）") }
-                            )
-                        }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilterChip(
+                            selected = categoryGrouped,
+                            onClick = { onSelectCategoryGrouped(true) },
+                            label = { Text("分组", fontSize = 12.sp) },
+                            modifier = Modifier.height(32.dp)
+                        )
+                        FilterChip(
+                            selected = !categoryGrouped,
+                            onClick = { onSelectCategoryGrouped(false) },
+                            label = { Text("平铺", fontSize = 12.sp) },
+                            modifier = Modifier.height(32.dp)
+                        )
                     }
                 }
 
-                // 3. 显示隐藏文件夹
+                // 3. 显示隐藏文件（全局生效）
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("显示隐藏文件/文件夹", style = MaterialTheme.typography.bodyMedium)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("显示隐藏文件/文件夹", style = MaterialTheme.typography.bodySmall)
+                        Text("全局生效", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     Switch(checked = showHiddenFiles, onCheckedChange = onToggleHiddenFiles)
                 }
 
                 HorizontalDivider()
 
-                // 4. 排序区：名称 / 大小 / 时间 / 类型 + 升序 / 降序
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // 4. 排序区（紧凑单行标题 + 紧凑芯片）
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("排序方式", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("排序方式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         FilterChip(
                             selected = true,
                             onClick = { onSelectSortSpec(sortSpec.copy(ascending = !sortSpec.ascending)) },
-                            label = { Text(if (sortSpec.ascending) "升序" else "降序") },
+                            label = { Text(if (sortSpec.ascending) "升序" else "降序", fontSize = 12.sp) },
                             leadingIcon = {
                                 Icon(
                                     if (sortSpec.ascending) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(14.dp)
                                 )
-                            }
+                            },
+                            modifier = Modifier.height(30.dp)
                         )
                     }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         SortField.entries.forEach { field ->
                             FilterChip(
                                 selected = sortSpec.field == field,
@@ -144,7 +161,8 @@ fun ViewOptionsDialog(
                                         onSelectSortSpec(sortSpec.copy(field = field))
                                     }
                                 },
-                                label = { Text(field.label) }
+                                label = { Text(field.label, fontSize = 12.sp) },
+                                modifier = Modifier.height(30.dp)
                             )
                         }
                     }
@@ -152,26 +170,30 @@ fun ViewOptionsDialog(
 
                 HorizontalDivider()
 
-                // 5. 作用域扩展按钮（不点击则默认仅当前文件夹生效）
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("批量应用范围（可选）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                onApplyScope(ViewApplyScope.CURRENT_AND_SUBFOLDERS)
-                                onDismiss()
-                            }
-                        ) {
-                            Text("应用到当前及子文件夹")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                onApplyScope(ViewApplyScope.GLOBAL)
-                                onDismiss()
-                            }
-                        ) {
-                            Text("应用到全局")
-                        }
+                // 5. 紧凑作用域按钮
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onApplyScope(ViewApplyScope.CURRENT_AND_SUBFOLDERS)
+                            onDismiss()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f).height(34.dp)
+                    ) {
+                        Text("含子文件夹", fontSize = 11.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onApplyScope(ViewApplyScope.GLOBAL)
+                            onDismiss()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f).height(34.dp)
+                    ) {
+                        Text("应用到全局", fontSize = 11.sp, maxLines = 1)
                     }
                 }
             }

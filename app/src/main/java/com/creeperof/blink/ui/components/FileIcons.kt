@@ -59,6 +59,39 @@ fun LocalFileThumbnail(
     modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(10.dp)
+    if (item.isApk) {
+        val context = LocalContext.current
+        val cacheKey = "apk_${item.path}_${item.lastModified}"
+        val request = remember(cacheKey) {
+            ImageRequest.Builder(context)
+                .data(item.file)
+                .memoryCacheKey(cacheKey)
+                .size(160)
+                .crossfade(120)
+                .build()
+        }
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .background(ApkTeal.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Android,
+                contentDescription = null,
+                tint = ApkTeal,
+                modifier = Modifier.size(size * 0.56f)
+            )
+            AsyncImage(
+                model = request,
+                contentDescription = item.name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        return
+    }
     if (item.isImage || item.isVideo) {
         val context = LocalContext.current
         val cacheKey = "${item.path}_${item.lastModified}_256"

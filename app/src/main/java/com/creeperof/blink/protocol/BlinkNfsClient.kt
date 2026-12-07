@@ -11,6 +11,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Native NFSv3 client powered by EMC pure-Java nfs-client.
@@ -164,6 +165,27 @@ class BlinkNfsClient {
         dir.delete()
     }
 
+    suspend fun readHeadBytes(
+        peer: LanPeer,
+        remotePath: String,
+        maxBytes: Int
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            val nfs = openNfs3(peer)
+            val remoteFile = Nfs3File(nfs, BlinkSftpClient.normalizeSftpPath(remotePath))
+            NfsFileInputStream(remoteFile).use { input ->
+                val buf = ByteArray(maxBytes)
+                var total = 0
+                while (total < maxBytes) {
+                    val read = input.read(buf, total, maxBytes - total)
+                    if (read <= 0) break
+                    total += read
+                }
+                if (total == maxBytes) buf else buf.copyOf(total)
+            }
+        }.getOrNull()
+    }
+
     private fun openNfs3(peer: LanPeer): Nfs3 {
         val exportPath = peer.basePath.trim().let {
             if (it.isEmpty()) "" else if (it.startsWith("/")) it else "/$it"
@@ -171,6 +193,13 @@ class BlinkNfsClient {
         if (exportPath.isEmpty()) {
             throw IOException("请在添加 NFS 存储时填写导出路径（例如 /volume1/share）")
         }
-        return Nfs3(peer.ip, exportPath, CredentialUnix(0, 0, null), 3)
+        val key = "${peer.ip}|$exportPath"
+        return nfsPool.computeIfAbsent(key) {
+            Nfs3(peer.ip, exportPath, CredentialUnix(0, 0, null), 3)
+        }
+    }
+
+    companion object {
+        private val nfsPool = ConcurrentHashMap<String, Nfs3>()
     }
 }
