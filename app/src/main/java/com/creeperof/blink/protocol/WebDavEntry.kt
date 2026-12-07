@@ -4,7 +4,8 @@ data class WebDavEntry(
     val name: String,
     val remotePath: String,
     val isDirectory: Boolean,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val lastModified: Long = 0L
 ) {
     val extension: String
         get() = name.substringAfterLast('.', "").lowercase()

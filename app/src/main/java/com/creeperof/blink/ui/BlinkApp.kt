@@ -716,16 +716,19 @@ fun BlinkApp(
     }
 
     if (showViewDialog) {
+        val activePrefs = activePaneState.viewPrefs
         ViewOptionsDialog(
-            viewLayoutMode = state.viewLayoutMode,
-            categoryGrouped = state.categoryGrouped,
-            showHiddenFiles = state.showHiddenFiles,
-            sortSpec = state.sortSpec,
+            targetLabel = activePaneState.headerTitle,
+            viewLayoutMode = activePrefs.layoutMode,
+            categoryGrouped = activePrefs.categoryGrouped,
+            showHiddenFiles = activePrefs.showHiddenFiles,
+            sortSpec = activePrefs.sortSpec,
             showGroupingOption = activePaneState.mode is PaneMode.LocalCategory,
             onSelectLayoutMode = { viewModel.setViewLayoutMode(it) },
             onSelectCategoryGrouped = { viewModel.setCategoryGrouped(it) },
             onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
             onSelectSortSpec = { viewModel.setSortSpec(it) },
+            onApplyScope = { viewModel.applyActivePaneViewScope(it) },
             onDismiss = { showViewDialog = false }
         )
     }
@@ -736,7 +739,7 @@ fun BlinkApp(
             showHiddenFiles = state.showHiddenFiles,
             themeMode = state.themeMode,
             onToggleSystemStorage = { viewModel.setShowSystemStorage(it) },
-            onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
+            onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it, global = true) },
             onSelectThemeMode = { viewModel.setThemeMode(it) },
             onDismiss = { showSettingsDialog = false }
         )
@@ -918,10 +921,10 @@ private fun PaneSlot(
         pane = pane,
         isDualPane = state.isDualPane,
         isActive = isActive,
-        viewLayoutMode = state.viewLayoutMode,
-        gridColumns = state.gridColumns,
-        onGridColumnsChange = { viewModel.setGridColumns(it) },
-        categoryGrouped = state.categoryGrouped,
+        viewLayoutMode = pane.viewPrefs.layoutMode,
+        gridColumns = pane.viewPrefs.gridColumns,
+        onGridColumnsChange = { viewModel.setGridColumns(it, paneId) },
+        categoryGrouped = pane.viewPrefs.categoryGrouped,
         searchQuery = state.searchQuery,
         recursiveSearchResults = state.recursiveSearchResults,
         showSystemStorage = state.showSystemStorage,
@@ -1024,7 +1027,32 @@ private fun PaneSlot(
                             )
                         }
                     }
-                    !entry.isDirectory && (entry.isImage || entry.isVideo || entry.isAudio) -> {
+                    !entry.isDirectory && entry.isImage -> {
+                        val images = pane.remoteEntries.filter { it.isImage }
+                        val idx = images.indexOfFirst { it.remotePath == entry.remotePath }.coerceAtLeast(0)
+                        val gallery = images.map { img ->
+                            MediaViewerPayload(
+                                title = img.name,
+                                lazyFileLoader = {
+                                    viewModel.downloadRemoteToCache(
+                                        peer = remoteMode.peer,
+                                        entry = img,
+                                        credentials = pane.credentials,
+                                        subDir = "blink_remote_preview"
+                                    ).getOrNull()
+                                }
+                            )
+                        }
+                        onOpenMedia(
+                            MediaViewerPayload(
+                                title = entry.name,
+                                galleryItems = gallery,
+                                initialIndex = idx,
+                                lazyFileLoader = gallery.getOrNull(idx)?.lazyFileLoader
+                            )
+                        )
+                    }
+                    !entry.isDirectory && (entry.isVideo || entry.isAudio) -> {
                         paneScope.launch {
                             Toast.makeText(context, "正在缓冲远端媒体…", Toast.LENGTH_SHORT).show()
                             val res = viewModel.downloadRemoteToCache(
@@ -1058,6 +1086,7 @@ private fun PaneSlot(
         onRemoteDownload = { viewModel.downloadRemoteEntryToDefaultDir(paneId, it) },
         onRemoteRename = onRemoteRename,
         onRemoteDelete = onRemoteDelete,
+        onSelectKeys = { keys -> viewModel.setSelectedKeys(paneId, keys) },
         remoteThumbProvider = { entry ->
             val remoteMode = pane.mode as? PaneMode.RemoteDir
             if (remoteMode != null && remoteMode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) {

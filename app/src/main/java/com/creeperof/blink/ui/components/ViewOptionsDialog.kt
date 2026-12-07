@@ -18,6 +18,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,11 +28,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.creeperof.blink.data.SortField
 import com.creeperof.blink.data.SortSpec
+import com.creeperof.blink.data.ViewApplyScope
 import com.creeperof.blink.data.ViewLayoutMode
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ViewOptionsDialog(
+    targetLabel: String,
     viewLayoutMode: ViewLayoutMode,
     categoryGrouped: Boolean,
     showHiddenFiles: Boolean,
@@ -41,11 +44,21 @@ fun ViewOptionsDialog(
     onSelectCategoryGrouped: (Boolean) -> Unit,
     onToggleHiddenFiles: (Boolean) -> Unit,
     onSelectSortSpec: (SortSpec) -> Unit,
+    onApplyScope: (ViewApplyScope) -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("查看") },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("查看")
+                Text(
+                    text = "默认仅更改「$targetLabel」",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 // 1. 查看方式：列表 / 网格 / 瀑布流
@@ -99,7 +112,7 @@ fun ViewOptionsDialog(
 
                 HorizontalDivider()
 
-                // 4. 最下方排序区：名称 / 大小 / 时间 / 类型 + 升序 / 降序
+                // 4. 排序区：名称 / 大小 / 时间 / 类型 + 升序 / 降序
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -136,10 +149,35 @@ fun ViewOptionsDialog(
                         }
                     }
                 }
+
+                HorizontalDivider()
+
+                // 5. 作用域扩展按钮（不点击则默认仅当前文件夹生效）
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("批量应用范围（可选）", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                onApplyScope(ViewApplyScope.CURRENT_AND_SUBFOLDERS)
+                                onDismiss()
+                            }
+                        ) {
+                            Text("应用到当前及子文件夹")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onApplyScope(ViewApplyScope.GLOBAL)
+                                onDismiss()
+                            }
+                        ) {
+                            Text("应用到全局")
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("完成") }
+            TextButton(onClick = onDismiss) { Text("完成（仅当前）") }
         }
     )
 }

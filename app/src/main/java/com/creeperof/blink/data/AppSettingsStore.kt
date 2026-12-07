@@ -3,6 +3,7 @@ package com.creeperof.blink.data
 import android.content.Context
 import android.os.StatFs
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
+import org.json.JSONObject
 import java.io.File
 
 enum class AppThemeMode(val code: Int, val label: String) {
@@ -12,6 +13,52 @@ enum class AppThemeMode(val code: Int, val label: String) {
 
     companion object {
         fun fromCode(code: Int): AppThemeMode = entries.firstOrNull { it.code == code } ?: SYSTEM
+    }
+}
+
+enum class ViewApplyScope {
+    CURRENT_ONLY,
+    CURRENT_AND_SUBFOLDERS,
+    GLOBAL
+}
+
+data class FolderViewPrefs(
+    val layoutMode: ViewLayoutMode = ViewLayoutMode.LIST,
+    val gridColumns: Int = 3,
+    val categoryGrouped: Boolean = true,
+    val sortSpec: SortSpec = SortSpec(),
+    val showHiddenFiles: Boolean = false
+)
+
+/** Pure-Kotlin 3-tier scope resolver (exact folder > longest parent subtree > global default). */
+object ViewPrefsResolver {
+    fun resolve(
+        scopeKey: String,
+        globalDefault: FolderViewPrefs,
+        exactOverrides: Map<String, FolderViewPrefs>,
+        subtreeOverrides: Map<String, FolderViewPrefs>
+    ): FolderViewPrefs {
+        exactOverrides[scopeKey]?.let { return it }
+        var bestPrefix = ""
+        var bestPrefs: FolderViewPrefs? = null
+        for ((prefix, prefs) in subtreeOverrides) {
+            val matches = scopeKey == prefix ||
+                scopeKey.startsWith("$prefix/") ||
+                scopeKey.startsWith("$prefix|") ||
+                (prefix.endsWith("/") && scopeKey.startsWith(prefix))
+            if (matches && prefix.length >= bestPrefix.length) {
+                bestPrefix = prefix
+                bestPrefs = prefs
+            }
+        }
+        return bestPrefs ?: globalDefault
+    }
+
+    fun isUnderPrefix(key: String, prefix: String): Boolean {
+        return key == prefix ||
+            key.startsWith("$prefix/") ||
+            key.startsWith("$prefix|") ||
+            (prefix.endsWith("/") && key.startsWith(prefix))
     }
 }
 
@@ -67,6 +114,105 @@ class AppSettingsStore(context: Context) {
                 .apply()
         }
 
+    fun globalViewPrefs(): FolderViewPrefs = FolderViewPrefs(
+        layoutMode = viewLayoutMode,
+        gridColumns = gridColumns,
+        categoryGrouped = categoryGrouped,
+        sortSpec = sortSpec,
+        showHiddenFiles = showHiddenFiles
+    )
+
+    fun resolveViewPrefs(scopeKey: String): FolderViewPrefs {
+        return ViewPrefsResolver.resolve(
+            scopeKey = scopeKey,
+            globalDefault = globalViewPrefs(),
+            exactOverrides = loadPrefsMap(KEY_EXACT_VIEW_OVERRIDES),
+            subtreeOverrides = loadPrefsMap(KEY_SUBTREE_VIEW_OVERRIDES)
+        )
+    }
+
+    fun applyViewPrefs(scopeKey: String, folderPrefs: FolderViewPrefs, scope: ViewApplyScope) {
+        when (scope) {
+            ViewApplyScope.CURRENT_ONLY -> {
+                val exact = loadPrefsMap(KEY_EXACT_VIEW_OVERRIDES).toMutableMap()
+                exact[scopeKey] = folderPrefs
+                savePrefsMap(KEY_EXACT_VIEW_OVERRIDES, exact)
+            }
+            ViewApplyScope.CURRENT_AND_SUBFOLDERS -> {
+                val exact = loadPrefsMap(KEY_EXACT_VIEW_OVERRIDES).toMutableMap()
+                exact.keys.removeIf { ViewPrefsResolver.isUnderPrefix(it, scopeKey) }
+                savePrefsMap(KEY_EXACT_VIEW_OVERRIDES, exact)
+
+                val subtree = loadPrefsMap(KEY_SUBTREE_VIEW_OVERRIDES).toMutableMap()
+                subtree.keys.removeIf { ViewPrefsResolver.isUnderPrefix(it, scopeKey) }
+                subtree[scopeKey] = folderPrefs
+                savePrefsMap(KEY_SUBTREE_VIEW_OVERRIDES, subtree)
+            }
+            ViewApplyScope.GLOBAL -> {
+                viewLayoutMode = folderPrefs.layoutMode
+                gridColumns = folderPrefs.gridColumns
+                categoryGrouped = folderPrefs.categoryGrouped
+                sortSpec = folderPrefs.sortSpec
+                showHiddenFiles = folderPrefs.showHiddenFiles
+                prefs.edit()
+                    .remove(KEY_EXACT_VIEW_OVERRIDES)
+                    .remove(KEY_SUBTREE_VIEW_OVERRIDES)
+                    .apply()
+            }
+        }
+    }
+
+    private fun loadPrefsMap(key: String): Map<String, FolderViewPrefs> {
+        val raw = prefs.getString(key, null) ?: return emptyMap()
+        val result = LinkedHashMap<String, FolderViewPrefs>()
+        runCatching {
+            val root = JSONObject(raw)
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val obj = root.optJSONObject(k) ?: continue
+                val layout = runCatching {
+                    ViewLayoutMode.valueOf(obj.optString("layout", ViewLayoutMode.LIST.name))
+                }.getOrDefault(ViewLayoutMode.LIST)
+                val cols = obj.optInt("cols", 3).coerceIn(2, 6)
+                val grouped = obj.optBoolean("grouped", true)
+                val field = runCatching {
+                    SortField.valueOf(obj.optString("sortField", SortField.NAME.name))
+                }.getOrDefault(SortField.NAME)
+                val asc = obj.optBoolean("sortAsc", true)
+                val hidden = obj.optBoolean("hidden", false)
+                result[k] = FolderViewPrefs(
+                    layoutMode = layout,
+                    gridColumns = cols,
+                    categoryGrouped = grouped,
+                    sortSpec = SortSpec(field, asc),
+                    showHiddenFiles = hidden
+                )
+            }
+        }
+        return result
+    }
+
+    private fun savePrefsMap(key: String, map: Map<String, FolderViewPrefs>) {
+        val root = JSONObject()
+        // Cap stored overrides to last 200 entries so SharedPreferences stays tiny
+        val trimmed = if (map.size > 200) map.entries.toList().takeLast(200) else map.entries
+        for ((k, v) in trimmed) {
+            root.put(
+                k,
+                JSONObject().apply {
+                    put("layout", v.layoutMode.name)
+                    put("cols", v.gridColumns)
+                    put("grouped", v.categoryGrouped)
+                    put("sortField", v.sortSpec.field.name)
+                    put("sortAsc", v.sortSpec.ascending)
+                    put("hidden", v.showHiddenFiles)
+                }
+            )
+        }
+        prefs.edit().putString(key, root.toString()).apply()
+    }
+
     var clipboardPort: Int
         get() = prefs.getInt(KEY_CLIPBOARD_PORT, ClipboardSyncProtocol.DEFAULT_PORT)
             .takeIf { it in 1..65535 } ?: ClipboardSyncProtocol.DEFAULT_PORT
@@ -93,6 +239,8 @@ class AppSettingsStore(context: Context) {
         private const val KEY_CATEGORY_GROUPED = "category_grouped"
         private const val KEY_SORT_FIELD = "sort_field"
         private const val KEY_SORT_ASC = "sort_ascending"
+        private const val KEY_EXACT_VIEW_OVERRIDES = "exact_view_overrides_v1"
+        private const val KEY_SUBTREE_VIEW_OVERRIDES = "subtree_view_overrides_v1"
         private const val KEY_CLIPBOARD_PORT = "clipboard_port"
         private const val KEY_CLIPBOARD_ROOM = "clipboard_room_key"
         private const val KEY_PHONE_SHARE_PORT = "phone_share_port"

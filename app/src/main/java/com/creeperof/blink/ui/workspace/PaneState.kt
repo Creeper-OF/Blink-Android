@@ -4,6 +4,7 @@ import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.FolderBookmark
+import com.creeperof.blink.data.FolderViewPrefs
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.StorageSpaceInfo
@@ -49,8 +50,19 @@ data class PaneState(
     val isLoading: Boolean = false,
     val error: String? = null,
     val needsAuth: Boolean = false,
-    val credentials: PeerCredentials? = null
+    val credentials: PeerCredentials? = null,
+    val viewPrefs: FolderViewPrefs = FolderViewPrefs()
 ) {
+    val viewScopeKey: String
+        get() = when (val m = mode) {
+            is PaneMode.LocalDir -> "local:${m.path.trimEnd('/').ifEmpty { "/" }}"
+            is PaneMode.LocalCategory -> {
+                val folder = openedCategoryFolderPath
+                if (folder != null) "cat:${m.category.name}|$folder" else "cat:${m.category.name}"
+            }
+            is PaneMode.RemoteDir -> "remote:${m.peer.id}:${m.remotePath.trimEnd('/').ifEmpty { "/" }}"
+            else -> "global"
+        }
     val isSelectionMode: Boolean get() = selectedKeys.isNotEmpty()
 
     val headerTitle: String

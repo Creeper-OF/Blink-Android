@@ -17,6 +17,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -30,6 +31,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,7 +67,8 @@ data class MediaViewerPayload(
     val isVideo: Boolean = false,
     val isAudio: Boolean = false,
     val galleryItems: List<MediaViewerPayload> = emptyList(),
-    val initialIndex: Int = 0
+    val initialIndex: Int = 0,
+    val lazyFileLoader: (suspend () -> File?)? = null
 )
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
@@ -183,14 +186,24 @@ private fun ZoomableImagePage(
         }
     }
 
-    val imageRequest = remember(payload) {
-        val builder = ImageRequest.Builder(context)
-            .data(payload.localFile ?: payload.remoteUrl)
-            .crossfade(120)
-        if (!payload.authHeader.isNullOrBlank()) {
-            builder.addHeader("Authorization", payload.authHeader)
+    val resolvedFile by produceState<File?>(initialValue = payload.localFile, key1 = payload) {
+        if (payload.localFile == null && payload.remoteUrl == null && payload.lazyFileLoader != null) {
+            value = payload.lazyFileLoader.invoke()
         }
-        builder.build()
+    }
+
+    val modelData: Any? = resolvedFile ?: payload.remoteUrl
+    val imageRequest = remember(payload, modelData) {
+        if (modelData == null) null
+        else {
+            val builder = ImageRequest.Builder(context)
+                .data(modelData)
+                .crossfade(120)
+            if (!payload.authHeader.isNullOrBlank()) {
+                builder.addHeader("Authorization", payload.authHeader)
+            }
+            builder.build()
+        }
     }
 
     fun clampOffset(raw: Offset, currentScale: Float): Offset {
@@ -251,19 +264,23 @@ private fun ZoomableImagePage(
                 }
             }
     ) {
-        AsyncImage(
-            model = imageRequest,
-            contentDescription = payload.title,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer(
-                    scaleX = scale,
-                    scaleY = scale,
-                    translationX = offset.x,
-                    translationY = offset.y
-                )
-        )
+        if (imageRequest == null) {
+            CircularProgressIndicator(color = Color.White)
+        } else {
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = payload.title,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
+            )
+        }
     }
 }
 

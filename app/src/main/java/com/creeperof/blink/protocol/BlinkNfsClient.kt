@@ -35,7 +35,8 @@ class BlinkNfsClient {
                     name = child.name,
                     remotePath = childPath,
                     isDirectory = isDir,
-                    sizeBytes = if (isDir) 0L else child.length().coerceAtLeast(0L)
+                    sizeBytes = if (isDir) 0L else child.length().coerceAtLeast(0L),
+                    lastModified = runCatching { child.lastModified() }.getOrDefault(0L)
                 )
             }
             .sortedWith(

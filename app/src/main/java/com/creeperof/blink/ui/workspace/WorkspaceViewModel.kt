@@ -15,6 +15,8 @@ import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.BookmarkStore
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
+import com.creeperof.blink.data.FolderViewPrefs
+import com.creeperof.blink.data.ViewApplyScope
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.SavedPeerStore
@@ -60,6 +62,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _uiState = MutableStateFlow(
         WorkspaceUiState(
+            leftPane = PaneState(mode = PaneMode.Home, viewPrefs = settingsStore.globalViewPrefs()),
+            rightPane = PaneState(mode = PaneMode.Home, viewPrefs = settingsStore.globalViewPrefs()),
             showSystemStorage = settingsStore.showSystemStorage,
             showHiddenFiles = settingsStore.showHiddenFiles,
             themeMode = settingsStore.themeMode,
@@ -187,11 +191,79 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(themeMode = mode) }
     }
 
-    fun setShowHiddenFiles(enabled: Boolean) {
-        settingsStore.showHiddenFiles = enabled
-        _uiState.update { it.copy(showHiddenFiles = enabled) }
-        refreshPane(PaneId.LEFT, silent = true)
-        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
+    private fun updateFocusedPaneViewPrefs(
+        paneId: PaneId = _uiState.value.activePane,
+        reload: Boolean = false,
+        resetCategoryFolder: Boolean = false,
+        transform: (FolderViewPrefs) -> FolderViewPrefs
+    ) {
+        val pane = _uiState.value.pane(paneId)
+        val updatedPrefs = transform(pane.viewPrefs)
+        settingsStore.applyViewPrefs(pane.viewScopeKey, updatedPrefs, ViewApplyScope.CURRENT_ONLY)
+        updatePane(paneId) {
+            it.copy(
+                viewPrefs = updatedPrefs,
+                openedCategoryFolderPath = if (resetCategoryFolder) null else it.openedCategoryFolderPath
+            )
+        }
+        if (reload) refreshPane(paneId, silent = true)
+    }
+
+    fun applyActivePaneViewScope(scope: ViewApplyScope) {
+        val st = _uiState.value
+        val activeId = st.activePane
+        val activePane = st.pane(activeId)
+        val prefs = activePane.viewPrefs
+        settingsStore.applyViewPrefs(activePane.viewScopeKey, prefs, scope)
+
+        when (scope) {
+            ViewApplyScope.CURRENT_ONLY -> Unit
+            ViewApplyScope.CURRENT_AND_SUBFOLDERS -> {
+                if (st.isDualPane) {
+                    val otherId = activeId.opposite()
+                    val otherPane = st.pane(otherId)
+                    val resolvedOther = settingsStore.resolveViewPrefs(otherPane.viewScopeKey)
+                    if (resolvedOther != otherPane.viewPrefs) {
+                        updatePane(otherId) { it.copy(viewPrefs = resolvedOther) }
+                        refreshPane(otherId, silent = true)
+                    }
+                }
+                showMessage("已应用查看方式到当前及所有子文件夹")
+            }
+            ViewApplyScope.GLOBAL -> {
+                _uiState.update {
+                    it.copy(
+                        viewLayoutMode = prefs.layoutMode,
+                        gridColumns = prefs.gridColumns,
+                        categoryGrouped = prefs.categoryGrouped,
+                        sortSpec = prefs.sortSpec,
+                        showHiddenFiles = prefs.showHiddenFiles,
+                        leftPane = it.leftPane.copy(viewPrefs = prefs),
+                        rightPane = it.rightPane.copy(viewPrefs = prefs)
+                    )
+                }
+                refreshPane(PaneId.LEFT, silent = true)
+                if (st.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
+                showMessage("已应用查看方式到全局")
+            }
+        }
+    }
+
+    fun setShowHiddenFiles(enabled: Boolean, global: Boolean = false) {
+        if (global) {
+            settingsStore.showHiddenFiles = enabled
+            _uiState.update {
+                it.copy(
+                    showHiddenFiles = enabled,
+                    leftPane = it.leftPane.copy(viewPrefs = it.leftPane.viewPrefs.copy(showHiddenFiles = enabled)),
+                    rightPane = it.rightPane.copy(viewPrefs = it.rightPane.viewPrefs.copy(showHiddenFiles = enabled))
+                )
+            }
+            refreshPane(PaneId.LEFT, silent = true)
+            if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
+        } else {
+            updateFocusedPaneViewPrefs(reload = true) { it.copy(showHiddenFiles = enabled) }
+        }
     }
 
     fun swapPanes() {
@@ -201,36 +273,22 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setGridColumns(columns: Int) {
+    fun setGridColumns(columns: Int, paneId: PaneId = _uiState.value.activePane) {
         val clamped = columns.coerceIn(2, 6)
-        if (_uiState.value.gridColumns == clamped) return
-        settingsStore.gridColumns = clamped
-        _uiState.update { it.copy(gridColumns = clamped) }
+        if (_uiState.value.pane(paneId).viewPrefs.gridColumns == clamped) return
+        updateFocusedPaneViewPrefs(paneId = paneId, reload = false) { it.copy(gridColumns = clamped) }
     }
 
     fun setViewLayoutMode(mode: ViewLayoutMode) {
-        settingsStore.viewLayoutMode = mode
-        _uiState.update { it.copy(viewLayoutMode = mode) }
+        updateFocusedPaneViewPrefs(reload = false) { it.copy(layoutMode = mode) }
     }
 
     fun setCategoryGrouped(grouped: Boolean) {
-        settingsStore.categoryGrouped = grouped
-        _uiState.update {
-            it.copy(
-                categoryGrouped = grouped,
-                leftPane = it.leftPane.copy(openedCategoryFolderPath = null),
-                rightPane = it.rightPane.copy(openedCategoryFolderPath = null)
-            )
-        }
-        refreshPane(PaneId.LEFT, silent = true)
-        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
+        updateFocusedPaneViewPrefs(reload = true, resetCategoryFolder = true) { it.copy(categoryGrouped = grouped) }
     }
 
     fun setSortSpec(spec: SortSpec) {
-        settingsStore.sortSpec = spec
-        _uiState.update { it.copy(sortSpec = spec) }
-        refreshPane(PaneId.LEFT, silent = true)
-        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
+        updateFocusedPaneViewPrefs(reload = true) { it.copy(sortSpec = spec) }
     }
 
     fun setSearchQuery(q: String) {
@@ -294,13 +352,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openLocalDir(path: String, paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
+        val scopeKey = "local:${path.trimEnd('/').ifEmpty { "/" }}"
+        val resolved = settingsStore.resolveViewPrefs(scopeKey)
         updatePane(paneId) {
             it.copy(
                 mode = PaneMode.LocalDir(path),
                 openedCategoryFolderPath = null,
                 selectedKeys = emptySet(),
                 error = null,
-                needsAuth = false
+                needsAuth = false,
+                viewPrefs = resolved
             )
         }
         refreshPane(paneId)
@@ -308,13 +369,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openCategory(category: FileCategory, paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
+        val resolved = settingsStore.resolveViewPrefs("cat:${category.name}")
         updatePane(paneId) {
             it.copy(
                 mode = PaneMode.LocalCategory(category),
                 openedCategoryFolderPath = null,
                 selectedKeys = emptySet(),
                 error = null,
-                needsAuth = false
+                needsAuth = false,
+                viewPrefs = resolved
             )
         }
         refreshPane(paneId)
@@ -331,7 +394,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             updatePane(paneId) {
                 it.copy(
                     openedCategoryFolderPath = folderPath,
-                    localItems = LocalFileRepository.sortItems(group.items, state.sortSpec),
+                    localItems = LocalFileRepository.sortItems(group.items, pane.viewPrefs.sortSpec),
                     isLoading = false,
                     selectedKeys = emptySet()
                 )
@@ -392,12 +455,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         updatePane(paneId) {
             val prevPeer = (it.mode as? PaneMode.RemoteDir)?.peer
             val creds = if (prevPeer?.id == peer.id && it.credentials != null) it.credentials else savedCreds
+            val scopeKey = "remote:${peer.id}:${remotePath.trimEnd('/').ifEmpty { "/" }}"
             it.copy(
                 mode = PaneMode.RemoteDir(peer, remotePath, fromHub = fromHub),
                 credentials = creds,
                 selectedKeys = emptySet(),
                 error = null,
-                needsAuth = false
+                needsAuth = false,
+                viewPrefs = settingsStore.resolveViewPrefs(scopeKey)
             )
         }
         refreshPane(paneId)
@@ -464,7 +529,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         updatePane(paneId) { it.copy(isLoading = true, error = null) }
                     }
                     val res = runCatching {
-                        localRepo.listDirectory(File(mode.path), state.showHiddenFiles, state.sortSpec)
+                        localRepo.listDirectory(File(mode.path), pane.viewPrefs.showHiddenFiles, pane.viewPrefs.sortSpec)
                     }
                     res.fold(
                         onSuccess = { list ->
@@ -477,13 +542,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             is PaneMode.LocalCategory -> {
-                val isFastIndexedGroupable = !state.showHiddenFiles &&
+                val panePrefs = pane.viewPrefs
+                val isFastIndexedGroupable = !panePrefs.showHiddenFiles &&
                     mode.category != FileCategory.RECENT &&
                     mode.category != FileCategory.DOWNLOAD
-                val isFastMedia = isFastIndexedGroupable || (!state.showHiddenFiles && mode.category == FileCategory.RECENT)
+                val isFastMedia = isFastIndexedGroupable || (!panePrefs.showHiddenFiles && mode.category == FileCategory.RECENT)
                 val openedFolder = pane.openedCategoryFolderPath
 
-                if (isFastIndexedGroupable && state.categoryGrouped && openedFolder == null) {
+                if (isFastIndexedGroupable && panePrefs.categoryGrouped && openedFolder == null) {
                     val cachedBuckets = mediaBucketCache[mode.category]
                     if (!cachedBuckets.isNullOrEmpty()) {
                         updatePane(paneId) {
@@ -554,7 +620,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                                 category = mode.category,
                                 bucketId = group?.bucketId,
                                 folderPath = openedFolder,
-                                sortSpec = state.sortSpec
+                                sortSpec = panePrefs.sortSpec
                             )
                         }
                         res.fold(
@@ -573,11 +639,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     return
                 }
 
-                val cachedFlat = if (isFastMedia && (!state.categoryGrouped || mode.category == FileCategory.RECENT)) mediaFlatCache[mode.category] else null
+                val cachedFlat = if (isFastMedia && (!panePrefs.categoryGrouped || mode.category == FileCategory.RECENT)) mediaFlatCache[mode.category] else null
                 if (!cachedFlat.isNullOrEmpty()) {
                     updatePane(paneId) {
                         it.copy(
-                            localItems = LocalFileRepository.sortItems(cachedFlat, state.sortSpec),
+                            localItems = LocalFileRepository.sortItems(cachedFlat, panePrefs.sortSpec),
                             isLoading = false,
                             error = null,
                             selectedKeys = emptySet()
@@ -588,7 +654,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 viewModelScope.launch {
-                    val effectiveSort = if (!state.categoryGrouped && mode.category == FileCategory.RECENT) {
+                    val effectiveSort = if (!panePrefs.categoryGrouped && mode.category == FileCategory.RECENT) {
                         SortSpec(SortField.TIME, ascending = false)
                     } else {
                         state.sortSpec
@@ -597,7 +663,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         localRepo.scanByCategory(
                             rootDir = File(internalStoragePath),
                             category = mode.category,
-                            showHidden = state.showHiddenFiles,
+                            showHidden = panePrefs.showHiddenFiles,
                             sortSpec = effectiveSort
                         )
                     }
@@ -642,7 +708,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 if (hasFreshCache) {
                     updatePane(paneId) {
                         it.copy(
-                            remoteEntries = sortRemoteEntries(cached!!.second, state.sortSpec),
+                            remoteEntries = filterAndSortRemoteEntries(cached!!.second, pane.viewPrefs),
                             isLoading = false,
                             error = null,
                             needsAuth = false
@@ -671,7 +737,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             updatePane(paneId) {
                                 if (it.mode == mode) {
                                     it.copy(
-                                        remoteEntries = sortRemoteEntries(list, _uiState.value.sortSpec),
+                                        remoteEntries = filterAndSortRemoteEntries(list, it.viewPrefs),
                                         isLoading = false,
                                         error = null,
                                         selectedKeys = emptySet()
@@ -697,11 +763,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun filterAndSortRemoteEntries(entries: List<WebDavEntry>, prefs: FolderViewPrefs): List<WebDavEntry> {
+        val visible = if (prefs.showHiddenFiles) entries else entries.filterNot { it.name.startsWith(".") }
+        return sortRemoteEntries(visible, prefs.sortSpec)
+    }
+
     private fun sortRemoteEntries(entries: List<WebDavEntry>, spec: SortSpec): List<WebDavEntry> {
         val inner: Comparator<WebDavEntry> = when (spec.field) {
             SortField.NAME -> compareBy { it.name.lowercase() }
             SortField.SIZE -> compareBy<WebDavEntry> { it.sizeBytes }.thenBy { it.name.lowercase() }
-            SortField.TIME -> compareBy { it.name.lowercase() }
+            SortField.TIME -> compareBy<WebDavEntry> { it.lastModified }.thenBy { it.name.lowercase() }
             SortField.TYPE -> compareBy<WebDavEntry> { it.extension }.thenBy { it.name.lowercase() }
         }
         val directed = if (spec.ascending) inner else inner.reversed()
@@ -774,6 +845,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val next = pane.selectedKeys.toMutableSet()
             if (!next.add(key)) next.remove(key)
             pane.copy(selectedKeys = next)
+        }
+    }
+
+    fun setSelectedKeys(paneId: PaneId, keys: Set<String>) {
+        setActivePane(paneId)
+        updatePane(paneId) { pane ->
+            if (pane.selectedKeys == keys) pane else pane.copy(selectedKeys = keys)
         }
     }
 

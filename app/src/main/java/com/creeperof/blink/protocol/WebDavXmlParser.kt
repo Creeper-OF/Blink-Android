@@ -5,6 +5,9 @@ import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.net.URI
 import java.net.URLDecoder
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -58,11 +61,14 @@ object WebDavXmlParser {
             val finalName = displayName.ifEmpty { fallbackName }
             if (finalName.isEmpty()) continue
 
+            val rawMod = propEl?.let { findFirstChildText(it, "getlastmodified") }?.trim().orEmpty()
+            val lastModMs = parseHttpDateMillis(rawMod)
             entries += WebDavEntry(
                 name = finalName,
                 remotePath = normalizedItemPath,
                 isDirectory = isDir,
-                sizeBytes = sizeBytes
+                sizeBytes = sizeBytes,
+                lastModified = lastModMs
             )
         }
 
@@ -111,5 +117,23 @@ object WebDavXmlParser {
             if (node.nodeType == Node.ELEMENT_NODE) return node as Element
         }
         return null
+    }
+
+    internal fun parseHttpDateMillis(raw: String): Long {
+        if (raw.isBlank()) return 0L
+        val patterns = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        )
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("GMT")
+                }.parse(raw)?.time
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return 0L
     }
 }

@@ -89,6 +89,7 @@ import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.ui.components.LocalFileThumbnail
+import com.creeperof.blink.ui.components.dragRangeSelect
 import com.creeperof.blink.ui.components.RemoteFileIcon
 import com.creeperof.blink.ui.components.iconForFile
 import kotlinx.coroutines.Dispatchers
@@ -143,6 +144,7 @@ fun PaneContentView(
     onRemoteDownload: (WebDavEntry) -> Unit,
     onRemoteRename: (WebDavEntry) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
+    onSelectKeys: (Set<String>) -> Unit,
     remoteThumbProvider: (WebDavEntry) -> Pair<String, String?>? = { null },
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
@@ -399,7 +401,16 @@ fun PaneContentView(
                                             contentPadding = PaddingValues(3.dp),
                                             verticalItemSpacing = 3.dp,
                                             horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                            modifier = Modifier.fillMaxSize().then(pinchGridModifier)
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .then(pinchGridModifier)
+                                                .dragRangeSelect(
+                                                    staggeredState = staggeredState,
+                                                    itemKeys = items.map { it.path },
+                                                    selectedKeys = pane.selectedKeys,
+                                                    enabled = !isDualPane || isActive,
+                                                    onSelectionChange = onSelectKeys
+                                                )
                                         ) {
                                             items(items, key = { it.path }) { item ->
                                                 LocalWaterfallCard(
@@ -428,7 +439,16 @@ fun PaneContentView(
                                             contentPadding = PaddingValues(if (gridColumns >= 5) 6.dp else 10.dp),
                                             verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
                                             horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
-                                            modifier = Modifier.fillMaxSize().then(pinchGridModifier)
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .then(pinchGridModifier)
+                                                .dragRangeSelect(
+                                                    gridState = gridState,
+                                                    itemKeys = items.map { it.path },
+                                                    selectedKeys = pane.selectedKeys,
+                                                    enabled = !isDualPane || isActive,
+                                                    onSelectionChange = onSelectKeys
+                                                )
                                         ) {
                                             items(items, key = { it.path }) { item ->
                                                 LocalFileGridTile(
@@ -458,7 +478,15 @@ fun PaneContentView(
                                                 horizontal = if (isDualPane) 4.dp else 10.dp,
                                                 vertical = 4.dp
                                             ),
-                                            modifier = Modifier.fillMaxSize()
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .dragRangeSelect(
+                                                    listState = listState,
+                                                    itemKeys = items.map { it.path },
+                                                    selectedKeys = pane.selectedKeys,
+                                                    enabled = !isDualPane || isActive,
+                                                    onSelectionChange = onSelectKeys
+                                                )
                                         ) {
                                             items(items, key = { it.path }) { item ->
                                                 LocalFileListRow(
@@ -500,8 +528,87 @@ fun PaneContentView(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.Center)
                         )
+                        !isDualPane && viewLayoutMode == ViewLayoutMode.WATERFALL -> {
+                            val scrollKey = "remote|${mode.peer.id}|${mode.remotePath}|waterfall"
+                            key(scrollKey) {
+                                val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                val staggeredState = rememberLazyStaggeredGridState(saved.first, saved.second)
+                                DisposableEffect(scrollKey) {
+                                    onDispose {
+                                        scrollPositions[scrollKey] = staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
+                                    }
+                                }
+                                LazyVerticalStaggeredGrid(
+                                    state = staggeredState,
+                                    columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
+                                    contentPadding = PaddingValues(3.dp),
+                                    verticalItemSpacing = 3.dp,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(pinchGridModifier)
+                                        .dragRangeSelect(
+                                            staggeredState = staggeredState,
+                                            itemKeys = entries.map { it.remotePath },
+                                            selectedKeys = pane.selectedKeys,
+                                            enabled = true,
+                                            onSelectionChange = onSelectKeys
+                                        )
+                                ) {
+                                    items(entries, key = { it.remotePath }) { entry ->
+                                        RemoteWaterfallCard(
+                                            entry = entry,
+                                            selected = entry.remotePath in pane.selectedKeys,
+                                            thumbInfo = if (mode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) remoteThumbProvider(entry) else null,
+                                            onClick = { runIfActive { onRemoteEntryClick(entry) } },
+                                            onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        !isDualPane && viewLayoutMode == ViewLayoutMode.GRID -> {
+                            val scrollKey = "remote|${mode.peer.id}|${mode.remotePath}|grid"
+                            key(scrollKey) {
+                                val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                val gridState = rememberLazyGridState(saved.first, saved.second)
+                                DisposableEffect(scrollKey) {
+                                    onDispose {
+                                        scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+                                    }
+                                }
+                                LazyVerticalGrid(
+                                    state = gridState,
+                                    columns = GridCells.Fixed(gridColumns),
+                                    contentPadding = PaddingValues(if (gridColumns >= 5) 6.dp else 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(pinchGridModifier)
+                                        .dragRangeSelect(
+                                            gridState = gridState,
+                                            itemKeys = entries.map { it.remotePath },
+                                            selectedKeys = pane.selectedKeys,
+                                            enabled = true,
+                                            onSelectionChange = onSelectKeys
+                                        )
+                                ) {
+                                    items(entries, key = { it.remotePath }) { entry ->
+                                        RemoteFileGridTile(
+                                            entry = entry,
+                                            columns = gridColumns,
+                                            selected = entry.remotePath in pane.selectedKeys,
+                                            thumbInfo = if (mode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) remoteThumbProvider(entry) else null,
+                                            onClick = { runIfActive { onRemoteEntryClick(entry) } },
+                                            onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         else -> {
-                            val scrollKey = "remote|${mode.peer.id}|${mode.remotePath}"
+                            val scrollKey = "remote|${mode.peer.id}|${mode.remotePath}|list"
                             key(scrollKey) {
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val listState = rememberLazyListState(saved.first, saved.second)
@@ -516,7 +623,15 @@ fun PaneContentView(
                                         horizontal = if (isDualPane) 4.dp else 10.dp,
                                         vertical = 4.dp
                                     ),
-                                    modifier = Modifier.fillMaxSize()
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .dragRangeSelect(
+                                            listState = listState,
+                                            itemKeys = entries.map { it.remotePath },
+                                            selectedKeys = pane.selectedKeys,
+                                            enabled = !isDualPane || isActive,
+                                            onSelectionChange = onSelectKeys
+                                        )
                                 ) {
                                     items(entries, key = { it.remotePath }) { entry ->
                                         RemoteEntryRow(
@@ -1405,6 +1520,180 @@ private fun RemoteEntryRow(
                         DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RemoteWaterfallCard(
+    entry: WebDavEntry,
+    selected: Boolean,
+    thumbInfo: Pair<String, String?>?,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(4.dp)
+    if (thumbInfo != null && entry.isImage) {
+        val ctx = LocalContext.current
+        val (url, authHeader) = thumbInfo
+        val keyStr = "remote_wf_${url}_${entry.sizeBytes}"
+        val req = remember(keyStr) {
+            ImageRequest.Builder(ctx)
+                .data(url)
+                .apply { if (!authHeader.isNullOrBlank()) addHeader("Authorization", authHeader) }
+                .memoryCacheKey(keyStr)
+                .diskCacheKey(keyStr)
+                .size(480)
+                .allowRgb565(true)
+                .crossfade(120)
+                .build()
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        ) {
+            AsyncImage(
+                model = req,
+                contentDescription = entry.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (selected) {
+                Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)))
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).size(20.dp).background(Color.White, RoundedCornerShape(10.dp))
+                )
+            }
+        }
+    } else {
+        val (icon, tint) = iconForFile(isDirectory = entry.isDirectory, extension = entry.extension)
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(shape)
+                .background(tint.copy(alpha = 0.14f))
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        ) {
+            val scrimHeight = (maxHeight / 8f).coerceAtLeast(18.dp)
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.align(Alignment.Center).size(38.dp)
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(scrimHeight)
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .padding(horizontal = 6.dp)
+            ) {
+                if (entry.isDirectory) {
+                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(12.dp))
+                }
+                Text(
+                    text = entry.name,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            if (selected) {
+                Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)))
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).size(20.dp).background(Color.White, RoundedCornerShape(10.dp))
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun RemoteFileGridTile(
+    entry: WebDavEntry,
+    columns: Int,
+    selected: Boolean,
+    thumbInfo: Pair<String, String?>?,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surface
+    val dense = columns >= 5
+    val thumbSize = when (columns) {
+        2 -> 96.dp
+        3 -> 72.dp
+        4 -> 56.dp
+        5 -> 44.dp
+        else -> 36.dp
+    }
+    Card(
+        shape = RoundedCornerShape(if (dense) 10.dp else 14.dp),
+        colors = CardDefaults.cardColors(containerColor = bg),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(if (dense) 10.dp else 14.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(if (dense) 6.dp else 10.dp)
+        ) {
+            if (thumbInfo != null && entry.isImage) {
+                val ctx = LocalContext.current
+                val (url, authHeader) = thumbInfo
+                val keyStr = "remote_grid_${url}_${entry.sizeBytes}"
+                val req = remember(keyStr) {
+                    ImageRequest.Builder(ctx)
+                        .data(url)
+                        .apply { if (!authHeader.isNullOrBlank()) addHeader("Authorization", authHeader) }
+                        .memoryCacheKey(keyStr)
+                        .diskCacheKey(keyStr)
+                        .size(256)
+                        .allowRgb565(true)
+                        .crossfade(120)
+                        .build()
+                }
+                AsyncImage(
+                    model = req,
+                    contentDescription = entry.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(thumbSize).clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
+                )
+            } else {
+                RemoteFileIcon(isDirectory = entry.isDirectory, extension = entry.extension, size = thumbSize)
+            }
+            Spacer(Modifier.height(if (dense) 4.dp else 6.dp))
+            Text(
+                text = entry.name,
+                fontSize = if (dense) 10.sp else 12.sp,
+                maxLines = if (dense) 1 else 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!dense) {
+                Text(
+                    text = if (entry.isDirectory) "文件夹" else formatFileSize(entry.sizeBytes),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

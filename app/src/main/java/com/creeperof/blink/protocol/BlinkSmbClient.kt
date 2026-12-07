@@ -43,7 +43,8 @@ class BlinkSmbClient {
                         name = info.fileName,
                         remotePath = childPath,
                         isDirectory = isDir,
-                        sizeBytes = if (isDir) 0L else info.endOfFile.coerceAtLeast(0L)
+                        sizeBytes = if (isDir) 0L else info.endOfFile.coerceAtLeast(0L),
+                        lastModified = runCatching { info.lastWriteTime.toEpochMillis() }.getOrDefault(0L)
                     )
                 }
                 .sortedWith(

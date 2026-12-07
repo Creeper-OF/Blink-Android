@@ -34,7 +34,8 @@ class BlinkSftpClient {
                         name = entry.filename,
                         remotePath = childPath,
                         isDirectory = isDir,
-                        sizeBytes = if (isDir) 0L else entry.attrs.size.coerceAtLeast(0L)
+                        sizeBytes = if (isDir) 0L else entry.attrs.size.coerceAtLeast(0L),
+                        lastModified = entry.attrs.mTime.toLong() * 1000L
                     )
                 }
                 .sortedWith(
