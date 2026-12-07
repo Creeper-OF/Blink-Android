@@ -21,8 +21,13 @@ data class LocalFileItem(
     val isDirectory: Boolean = file.isDirectory,
     val sizeBytes: Long = if (file.isDirectory) 0L else file.length(),
     val lastModified: Long = file.lastModified(),
-    val childCount: Int = 0
+    val childCount: Int = 0,
+    val contentUri: String? = null
 ) {
+    /** Prefer MediaStore content:// URI for fast thumbnail decoding when available. */
+    val thumbnailModel: Any
+        get() = contentUri ?: file
+
     val extension: String
         get() = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
 

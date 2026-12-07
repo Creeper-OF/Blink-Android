@@ -1,15 +1,21 @@
 package com.creeperof.blink.ui.workspace
 
 import android.app.Application
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.BookmarkStore
+import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
+import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.SavedPeerStore
 import com.creeperof.blink.data.SortField
@@ -35,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
     private val localRepo = LocalFileRepository(application)
@@ -64,8 +71,54 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
 
+    private val mediaBucketCache = ConcurrentHashMap<FileCategory, List<CategoryFolderGroup>>()
+    private val mediaFlatCache = ConcurrentHashMap<FileCategory, List<LocalFileItem>>()
+
+    private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean, uri: Uri?) {
+            invalidateMediaCaches()
+            prewarmMediaCategories()
+        }
+    }
+
     init {
+        registerMediaObservers()
+        prewarmMediaCategories()
         scanLanPeers()
+    }
+
+    private fun registerMediaObservers() {
+        val resolver = getApplication<Application>().contentResolver
+        runCatching {
+            resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+            resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+            resolver.registerContentObserver(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+        }
+    }
+
+    private fun invalidateMediaCaches() {
+        mediaBucketCache.clear()
+        mediaFlatCache.clear()
+    }
+
+    private fun prewarmMediaCategories() {
+        viewModelScope.launch(Dispatchers.IO) {
+            listOf(FileCategory.IMAGE, FileCategory.VIDEO, FileCategory.AUDIO).forEach { cat ->
+                runCatching {
+                    val buckets = localRepo.scanMediaCategoryBuckets(cat)
+                    if (buckets.isNotEmpty()) {
+                        mediaBucketCache[cat] = buckets
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        runCatching {
+            getApplication<Application>().contentResolver.unregisterContentObserver(mediaObserver)
+        }
+        super.onCleared()
     }
 
     fun setActivePane(id: PaneId) {
@@ -237,13 +290,56 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openCategoryFolder(folderPath: String, paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
-        updatePane(paneId) { pane ->
-            val group = pane.categoryGroups.firstOrNull { it.folderPath == folderPath }
-            pane.copy(
+        val state = _uiState.value
+        val pane = state.pane(paneId)
+        val group = pane.categoryGroups.firstOrNull { it.folderPath == folderPath }
+        val category = (pane.mode as? PaneMode.LocalCategory)?.category
+
+        if (group != null && group.items.isNotEmpty()) {
+            updatePane(paneId) {
+                it.copy(
+                    openedCategoryFolderPath = folderPath,
+                    localItems = LocalFileRepository.sortItems(group.items, state.sortSpec),
+                    isLoading = false,
+                    selectedKeys = emptySet()
+                )
+            }
+            return
+        }
+
+        // Fast on-demand MediaStore single-bucket query
+        updatePane(paneId) {
+            it.copy(
                 openedCategoryFolderPath = folderPath,
-                localItems = LocalFileRepository.sortItems(group?.items.orEmpty(), _uiState.value.sortSpec),
-                selectedKeys = emptySet()
+                localItems = emptyList(),
+                isLoading = true,
+                selectedKeys = emptySet(),
+                error = null
             )
+        }
+        if (category != null) {
+            viewModelScope.launch {
+                val res = runCatching {
+                    localRepo.scanMediaBucketItems(
+                        category = category,
+                        bucketId = group?.bucketId,
+                        folderPath = folderPath,
+                        sortSpec = state.sortSpec
+                    )
+                }
+                res.fold(
+                    onSuccess = { items ->
+                        updatePane(paneId) {
+                            if (it.openedCategoryFolderPath == folderPath) {
+                                it.copy(localItems = items, isLoading = false, selectedKeys = emptySet())
+                            } else it
+                        }
+                    },
+                    onFailure = { err ->
+                        updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "无法读取相册") }
+                    }
+                )
+            }
         }
     }
 
@@ -347,8 +443,104 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             is PaneMode.LocalCategory -> {
-                viewModelScope.launch {
+                val isFastMedia = !state.showHiddenFiles &&
+                    (mode.category == FileCategory.IMAGE || mode.category == FileCategory.VIDEO || mode.category == FileCategory.AUDIO)
+                val openedFolder = pane.openedCategoryFolderPath
+
+                if (isFastMedia && state.categoryGrouped && openedFolder == null) {
+                    val cachedBuckets = mediaBucketCache[mode.category]
+                    if (!cachedBuckets.isNullOrEmpty()) {
+                        updatePane(paneId) {
+                            it.copy(
+                                categoryGroups = cachedBuckets,
+                                isLoading = false,
+                                error = null,
+                                selectedKeys = emptySet()
+                            )
+                        }
+                    } else {
+                        updatePane(paneId) { it.copy(isLoading = true, error = null) }
+                    }
+                    viewModelScope.launch {
+                        val res = runCatching {
+                            val buckets = localRepo.scanMediaCategoryBuckets(mode.category)
+                            if (buckets.isNotEmpty()) {
+                                mediaBucketCache[mode.category] = buckets
+                                buckets
+                            } else {
+                                val fallback = localRepo.scanByCategory(
+                                    rootDir = File(internalStoragePath),
+                                    category = mode.category,
+                                    showHidden = false,
+                                    sortSpec = state.sortSpec
+                                )
+                                LocalFileRepository.groupByParentFolder(fallback)
+                            }
+                        }
+                        res.fold(
+                            onSuccess = { groups ->
+                                updatePane(paneId) {
+                                    if (it.mode == mode && it.openedCategoryFolderPath == null) {
+                                        it.copy(categoryGroups = groups, isLoading = false, selectedKeys = emptySet())
+                                    } else it
+                                }
+                            },
+                            onFailure = { err ->
+                                if (cachedBuckets.isNullOrEmpty()) {
+                                    updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "扫描失败") }
+                                }
+                            }
+                        )
+                    }
+                    return
+                }
+
+                if (isFastMedia && openedFolder != null) {
+                    val group = pane.categoryGroups.firstOrNull { it.folderPath == openedFolder }
+                        ?: mediaBucketCache[mode.category]?.firstOrNull { it.folderPath == openedFolder }
+                    viewModelScope.launch {
+                        if (pane.localItems.isEmpty()) {
+                            updatePane(paneId) { it.copy(isLoading = true, error = null) }
+                        }
+                        val res = runCatching {
+                            localRepo.scanMediaBucketItems(
+                                category = mode.category,
+                                bucketId = group?.bucketId,
+                                folderPath = openedFolder,
+                                sortSpec = state.sortSpec
+                            )
+                        }
+                        res.fold(
+                            onSuccess = { items ->
+                                updatePane(paneId) {
+                                    if (it.mode == mode && it.openedCategoryFolderPath == openedFolder) {
+                                        it.copy(localItems = items, isLoading = false, selectedKeys = emptySet())
+                                    } else it
+                                }
+                            },
+                            onFailure = { err ->
+                                updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "扫描失败") }
+                            }
+                        )
+                    }
+                    return
+                }
+
+                val cachedFlat = if (isFastMedia && !state.categoryGrouped) mediaFlatCache[mode.category] else null
+                if (!cachedFlat.isNullOrEmpty()) {
+                    updatePane(paneId) {
+                        it.copy(
+                            localItems = LocalFileRepository.sortItems(cachedFlat, state.sortSpec),
+                            isLoading = false,
+                            error = null,
+                            selectedKeys = emptySet()
+                        )
+                    }
+                } else {
                     updatePane(paneId) { it.copy(isLoading = true, error = null) }
+                }
+
+                viewModelScope.launch {
                     val effectiveSort = if (!state.categoryGrouped && mode.category == FileCategory.RECENT) {
                         SortSpec(SortField.TIME, ascending = false)
                     } else {
@@ -364,27 +556,34 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     res.fold(
                         onSuccess = { list ->
+                            if (isFastMedia) {
+                                mediaFlatCache[mode.category] = list
+                            }
                             val groups = LocalFileRepository.groupByParentFolder(list)
-                            val openedFolder = _uiState.value.pane(paneId).openedCategoryFolderPath
-                            val visibleList = if (openedFolder != null) {
+                            val curOpened = _uiState.value.pane(paneId).openedCategoryFolderPath
+                            val visibleList = if (curOpened != null) {
                                 LocalFileRepository.sortItems(
-                                    groups.firstOrNull { it.folderPath == openedFolder }?.items.orEmpty(),
+                                    groups.firstOrNull { it.folderPath == curOpened }?.items.orEmpty(),
                                     state.sortSpec
                                 )
                             } else {
                                 list
                             }
                             updatePane(paneId) {
-                                it.copy(
-                                    localItems = visibleList,
-                                    categoryGroups = groups,
-                                    isLoading = false,
-                                    selectedKeys = emptySet()
-                                )
+                                if (it.mode == mode) {
+                                    it.copy(
+                                        localItems = visibleList,
+                                        categoryGroups = groups,
+                                        isLoading = false,
+                                        selectedKeys = emptySet()
+                                    )
+                                } else it
                             }
                         },
                         onFailure = { err ->
-                            updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "扫描失败") }
+                            if (cachedFlat.isNullOrEmpty()) {
+                                updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "扫描失败") }
+                            }
                         }
                     )
                 }
@@ -548,6 +747,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             runCatching { localRepo.renameFile(target, newName) }.fold(
                 onSuccess = {
+                    invalidateMediaCaches()
                     showMessage("已重命名为 $newName")
                     refreshPane(paneId)
                 },
@@ -566,7 +766,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 viewModelScope.launch {
                     runCatching { localRepo.deleteFiles(targets) }.fold(
                         onSuccess = {
-                            showMessage("已删除 ${targets.size} 项")
+                            invalidateMediaCaches()
+                    showMessage("已删除 ${targets.size} 项")
                             refreshPane(paneId)
                         },
                         onFailure = { showMessage(it.message ?: "删除失败") }
@@ -620,6 +821,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             runCatching { localRepo.unzipFile(zipFile, destDir) }.fold(
                 onSuccess = {
+                    invalidateMediaCaches()
                     showMessage("已解压到 ${destDir.name}")
                     refreshPane(paneId)
                 },
@@ -659,6 +861,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }.fold(
                 onSuccess = {
+                    invalidateMediaCaches()
                     _uiState.update { it.copy(clipboard = null, message = if (clip.op == ClipboardOp.COPY) "复制完成" else "移动完成") }
                     refreshPane(paneId)
                 },
@@ -689,7 +892,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     else localRepo.copyFiles(files, File(dstMode.path))
                 }.fold(
                     onSuccess = {
-                        showMessage(if (move) "已移动 ${files.size} 项到另一侧" else "已复制 ${files.size} 项到另一侧")
+                        invalidateMediaCaches()
+                    showMessage(if (move) "已移动 ${files.size} 项到另一侧" else "已复制 ${files.size} 项到另一侧")
                         refreshPane(srcId)
                         refreshPane(dstId)
                     },

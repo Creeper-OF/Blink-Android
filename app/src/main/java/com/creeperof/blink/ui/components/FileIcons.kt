@@ -59,6 +59,7 @@ fun LocalFileThumbnail(
 ) {
     val shape = RoundedCornerShape(10.dp)
     if (item.isImage || item.isVideo) {
+        val cacheKey = "${item.path}_${item.lastModified}_256"
         Box(
             modifier = modifier
                 .size(size)
@@ -68,9 +69,12 @@ fun LocalFileThumbnail(
         ) {
             AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current)
-                    .data(item.file)
+                    .data(item.thumbnailModel)
+                    .memoryCacheKey(cacheKey)
+                    .diskCacheKey(cacheKey)
                     .size(256)
-                    .crossfade(true)
+                    .allowRgb565(true)
+                    .crossfade(120)
                     .build(),
                 contentDescription = item.name,
                 contentScale = ContentScale.Crop,

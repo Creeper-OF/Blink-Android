@@ -546,11 +546,15 @@ private fun CategoryFolderGridCard(
                     .background(MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 if (cover != null && (cover.isImage || cover.isVideo)) {
+                    val coverKey = "${cover.path}_${cover.lastModified}_320"
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
-                            .data(cover.file)
+                            .data(cover.thumbnailModel)
+                            .memoryCacheKey(coverKey)
+                            .diskCacheKey(coverKey)
                             .size(320)
-                            .crossfade(true)
+                            .allowRgb565(true)
+                            .crossfade(120)
                             .build(),
                         contentDescription = group.folderName,
                         contentScale = ContentScale.Crop,
@@ -610,11 +614,15 @@ private fun LocalWaterfallCard(
                         .aspectRatio(ratio)
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                 ) {
+                    val wfKey = "${item.path}_${item.lastModified}_480"
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
-                            .data(item.file)
+                            .data(item.thumbnailModel)
+                            .memoryCacheKey(wfKey)
+                            .diskCacheKey(wfKey)
                             .size(480)
-                            .crossfade(true)
+                            .allowRgb565(true)
+                            .crossfade(120)
                             .build(),
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,

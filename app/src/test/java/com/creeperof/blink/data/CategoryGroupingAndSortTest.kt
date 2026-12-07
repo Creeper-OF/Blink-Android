@@ -69,4 +69,34 @@ class CategoryGroupingAndSortTest {
         assertTrue(groups.any { it.folderName == "Pictures" })
         assertTrue(groups.any { it.folderName == "Camera" })
     }
+
+    @Test
+    fun lightweightBucketGroupPreservesCountCoverAndThumbnailUri() {
+        val coverFile = File(tempFolder.root, "cover.jpg").apply { writeBytes(byteArrayOf(7)) }
+        val uri = "content://media/external/images/media/42"
+        val cover = LocalFileItem(
+            file = coverFile,
+            name = "cover.jpg",
+            path = coverFile.absolutePath,
+            isDirectory = false,
+            sizeBytes = 1L,
+            lastModified = 123456789L,
+            contentUri = uri
+        )
+        val group = CategoryFolderGroup(
+            folderPath = tempFolder.root.absolutePath,
+            folderName = "Pictures",
+            items = emptyList(),
+            bucketId = "1001",
+            itemCount = 342,
+            latestModifiedMs = 123456789L,
+            cover = cover
+        )
+
+        assertEquals(342, group.count)
+        assertEquals(123456789L, group.latestModified)
+        assertEquals(cover, group.coverItem)
+        assertEquals(uri, cover.thumbnailModel)
+        assertEquals(coverFile, LocalFileItem.fromFile(coverFile).thumbnailModel)
+    }
 }
