@@ -49,6 +49,12 @@ data class CategoryFolderGroup(
     val coverItem: LocalFileItem? get() = cover ?: items.firstOrNull()
 }
 
+enum class ConflictPolicy {
+    AUTO_RENAME,
+    OVERWRITE,
+    SKIP
+}
+
 class LocalFileRepository(
     private val context: Context? = null
 ) {
@@ -623,6 +629,14 @@ class LocalFileRepository(
         target
     }
 
+    suspend fun createFile(parent: File, name: String): File = withContext(Dispatchers.IO) {
+        val clean = sanitizeName(name)
+        val target = File(parent, clean)
+        if (target.exists()) throw IOException("同名文件或文件夹已存在：$clean")
+        if (!target.createNewFile()) throw IOException("无法创建文件：$clean")
+        target
+    }
+
     suspend fun renameFile(target: File, newName: String): File = withContext(Dispatchers.IO) {
         val clean = sanitizeName(newName)
         val dest = File(target.parentFile, clean)
@@ -639,37 +653,63 @@ class LocalFileRepository(
         }
     }
 
-    suspend fun copyFiles(sources: List<File>, destDir: File) = withContext(Dispatchers.IO) {
+    suspend fun copyFiles(
+        sources: List<File>,
+        destDir: File,
+        conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME
+    ) = withContext(Dispatchers.IO) {
         require(destDir.exists() && destDir.isDirectory) { "目标目录不存在" }
         for (src in sources) {
             if (!src.exists()) continue
-            val target = resolveUniqueDestination(destDir, src.name)
+            val direct = File(destDir, src.name)
+            val target = when {
+                !direct.exists() -> direct
+                conflictPolicy == ConflictPolicy.SKIP -> continue
+                conflictPolicy == ConflictPolicy.OVERWRITE -> direct
+                else -> resolveUniqueDestination(destDir, src.name)
+            }
+            if (src.canonicalPath == target.canonicalPath && conflictPolicy == ConflictPolicy.OVERWRITE) {
+                continue
+            }
             if (src.isDirectory) {
                 if (target.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
                     throw IOException("不能将文件夹复制到其自身子目录中")
                 }
-                src.copyRecursively(target, overwrite = false)
+                src.copyRecursively(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
             } else {
-                src.copyTo(target, overwrite = false)
+                src.copyTo(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
             }
         }
     }
 
-    suspend fun moveFiles(sources: List<File>, destDir: File) = withContext(Dispatchers.IO) {
+    suspend fun moveFiles(
+        sources: List<File>,
+        destDir: File,
+        conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME
+    ) = withContext(Dispatchers.IO) {
         require(destDir.exists() && destDir.isDirectory) { "目标目录不存在" }
         for (src in sources) {
             if (!src.exists()) continue
             if (src.parentFile?.canonicalPath == destDir.canonicalPath) continue
-            val target = resolveUniqueDestination(destDir, src.name)
+            val direct = File(destDir, src.name)
+            val target = when {
+                !direct.exists() -> direct
+                conflictPolicy == ConflictPolicy.SKIP -> continue
+                conflictPolicy == ConflictPolicy.OVERWRITE -> {
+                    if (direct.isDirectory) direct.deleteRecursively() else direct.delete()
+                    direct
+                }
+                else -> resolveUniqueDestination(destDir, src.name)
+            }
             if (src.isDirectory && target.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
                 throw IOException("不能将文件夹移动到其自身子目录中")
             }
             if (!src.renameTo(target)) {
                 if (src.isDirectory) {
-                    src.copyRecursively(target, overwrite = false)
+                    src.copyRecursively(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
                     src.deleteRecursively()
                 } else {
-                    src.copyTo(target, overwrite = false)
+                    src.copyTo(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
                     src.delete()
                 }
             }
@@ -692,10 +732,13 @@ class LocalFileRepository(
         require(zipFile.exists() && zipFile.isFile) { "压缩包不存在" }
         destDir.mkdirs()
         val destCanonical = destDir.canonicalPath + File.separator
-        ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                val outFile = File(destDir, entry.name)
+        ZipArchiveBrowser.openZipWithCharsetFallback(zipFile).use { zf ->
+            val entries = zf.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                val safeName = entry.name.replace('\\', '/').trimStart('/')
+                if (safeName.isEmpty()) continue
+                val outFile = File(destDir, safeName)
                 if (!outFile.canonicalPath.startsWith(destCanonical) && outFile.canonicalPath != destDir.canonicalPath) {
                     throw IOException("压缩包包含不安全路径：${entry.name}")
                 }
@@ -703,10 +746,10 @@ class LocalFileRepository(
                     outFile.mkdirs()
                 } else {
                     outFile.parentFile?.mkdirs()
-                    FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                    zf.getInputStream(entry).use { input ->
+                        FileOutputStream(outFile).use { fos -> input.copyTo(fos) }
+                    }
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
         }
         destDir

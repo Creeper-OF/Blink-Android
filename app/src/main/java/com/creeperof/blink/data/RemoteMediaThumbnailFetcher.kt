@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
+import android.os.Build
 import coil.ImageLoader
 import coil.decode.DataSource
 import coil.fetch.DrawableResult
@@ -19,6 +21,7 @@ import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
+import com.creeperof.blink.protocol.RemoteStreamProxyServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -42,13 +45,13 @@ data class RemoteThumbRequest(
 }
 
 /**
- * All-protocol remote image thumbnail fetcher (WebDAV / SFTP / SMB / NFS):
+ * All-protocol remote image & video thumbnail fetcher (WebDAV / SFTP / SMB / NFS):
  * 1. Persistent JPEG disk cache under cacheDir/blink_remote_thumbs (~1ms hit on revisit/restart).
- * 2. Concurrency capped at 3 simultaneous network fetches so browsing large NAS photo folders
- *    never floods the NAS or stalls directory navigation.
- * 3. For JPEG photos, reads only the first 64 KB to extract the embedded EXIF thumbnail first
- *    (avoids downloading multi-MB originals over Wi-Fi!).
- * 4. Falls back to downsampled full decode (up to 12 MB) when no EXIF thumbnail is present.
+ * 2. Concurrency capped at 3 simultaneous image fetches (and 2 simultaneous video frame decodes)
+ *    so browsing large NAS media folders never floods the NAS or stalls directory navigation.
+ * 3. For JPEG photos, reads only the first 64 KB to extract the embedded EXIF thumbnail first.
+ * 4. For videos, extracts a single keyframe over HTTP Range streaming (direct WebDAV or localhost
+ *    RemoteStreamProxyServer for SFTP/SMB/NFS) without downloading the full video file.
  */
 class RemoteMediaThumbnailFetcher(
     private val context: Context,
@@ -78,13 +81,31 @@ class RemoteMediaThumbnailFetcher(
             }
         }
 
-        // 2. Network fetch under 3-permit semaphore
+        val ext = request.remotePath.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val isVideo = ext in LocalFileItem.VIDEO_EXTS
+
+        // 2a. Remote video thumbnail via HTTP Range stream + MediaMetadataRetriever (2-permit cap)
+        if (isVideo) {
+            val videoBmp = remoteVideoThumbSemaphore.withPermit {
+                if (cacheFile.exists() && cacheFile.length() > 0L) {
+                    return@withPermit runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
+                }
+                decodeRemoteVideoFrame(request, targetPx)?.also { persistJpeg(it, cacheFile) }
+            } ?: throw IOException("无法生成远端视频缩略图：${request.remotePath}")
+
+            return@withContext DrawableResult(
+                drawable = BitmapDrawable(context.resources, videoBmp),
+                isSampled = true,
+                dataSource = DataSource.NETWORK
+            )
+        }
+
+        // 2b. Network image fetch under 3-permit semaphore
         val bitmap = remoteThumbSemaphore.withPermit {
             if (cacheFile.exists() && cacheFile.length() > 0L) {
                 return@withPermit runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
             }
 
-            val ext = request.remotePath.substringAfterLast('.', "").lowercase(Locale.ROOT)
             val isJpeg = ext == "jpg" || ext == "jpeg"
 
             // Fast EXIF path: read only first 64 KB for embedded JPEG thumbnail
@@ -131,6 +152,50 @@ class RemoteMediaThumbnailFetcher(
             isSampled = true,
             dataSource = DataSource.NETWORK
         )
+    }
+
+    private fun decodeRemoteVideoFrame(req: RemoteThumbRequest, targetPx: Int): Bitmap? {
+        val fileName = req.remotePath.substringAfterLast('/').ifEmpty { "video.mp4" }
+        val (url, headers) = if (req.peer.protocol == RemoteProtocol.WEBDAV) {
+            val u = webDavClient.buildDavUrl(req.peer, req.remotePath, isDirectory = false)
+            val auth = webDavClient.buildAuthHeader(req.credentials)
+            val h = if (auth != null) mapOf("Authorization" to auth) else emptyMap()
+            u to h
+        } else {
+            val proxyUrl = RemoteStreamProxyServer.registerStream(
+                peer = req.peer,
+                remotePath = req.remotePath,
+                fileName = fileName,
+                sizeBytes = req.sizeBytes,
+                credentials = req.credentials
+            )
+            proxyUrl to emptyMap()
+        }
+
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(url, headers)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    1_000_000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetPx,
+                    targetPx
+                ) ?: retriever.getScaledFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    targetPx,
+                    targetPx
+                )
+            } else {
+                retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     private suspend fun readHeadBytes(req: RemoteThumbRequest, maxBytes: Int): ByteArray? {
@@ -205,6 +270,7 @@ class RemoteMediaThumbnailFetcher(
         private const val MAX_FALLBACK_DOWNLOAD_BYTES = 12L * 1024L * 1024L
 
         private val remoteThumbSemaphore = Semaphore(permits = 3)
+        private val remoteVideoThumbSemaphore = Semaphore(permits = 2)
         private val webDavClient = BlinkWebDavClient()
         private val sftpClient = BlinkSftpClient()
         private val smbClient = BlinkSmbClient()

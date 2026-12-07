@@ -134,6 +134,63 @@ class BlinkWebDavClient(
         newRemotePath
     }
 
+    suspend fun moveEntry(
+        peer: LanPeer,
+        srcRemotePath: String,
+        destDirPath: String,
+        destName: String,
+        isDirectory: Boolean,
+        overwrite: Boolean = false,
+        credentials: PeerCredentials? = null
+    ): String = withContext(Dispatchers.IO) {
+        val clean = destName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val normalizedSrc = WebDavXmlParser.normalizeDavPath(srcRemotePath)
+        val newRemotePath = joinRemotePath(destDirPath, clean)
+        val srcUrl = buildDavUrl(peer, normalizedSrc, isDirectory = isDirectory)
+        val dstUrl = buildDavUrl(peer, newRemotePath, isDirectory = isDirectory)
+        val reqBuilder = Request.Builder()
+            .url(srcUrl)
+            .method("MOVE", null)
+            .header("Destination", dstUrl)
+            .header("Overwrite", if (overwrite) "T" else "F")
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+        }
+        newRemotePath
+    }
+
+    suspend fun copyEntry(
+        peer: LanPeer,
+        srcRemotePath: String,
+        destDirPath: String,
+        destName: String,
+        isDirectory: Boolean,
+        overwrite: Boolean = false,
+        credentials: PeerCredentials? = null
+    ): String = withContext(Dispatchers.IO) {
+        val clean = destName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val normalizedSrc = WebDavXmlParser.normalizeDavPath(srcRemotePath)
+        val newRemotePath = joinRemotePath(destDirPath, clean)
+        val srcUrl = buildDavUrl(peer, normalizedSrc, isDirectory = isDirectory)
+        val dstUrl = buildDavUrl(peer, newRemotePath, isDirectory = isDirectory)
+        val reqBuilder = Request.Builder()
+            .url(srcUrl)
+            .method("COPY", null)
+            .header("Destination", dstUrl)
+            .header("Overwrite", if (overwrite) "T" else "F")
+            .header("Depth", "infinity")
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+        }
+        newRemotePath
+    }
+
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,

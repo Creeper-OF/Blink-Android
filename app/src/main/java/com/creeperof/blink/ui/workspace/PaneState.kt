@@ -4,6 +4,7 @@ import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.FolderBookmark
+import com.creeperof.blink.data.RemoteBookmark
 import com.creeperof.blink.data.FolderViewPrefs
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortSpec
@@ -38,9 +39,21 @@ enum class ClipboardOp {
 }
 
 data class PendingClipboard(
-    val files: List<File>,
-    val op: ClipboardOp
-)
+    val files: List<File> = emptyList(),
+    val op: ClipboardOp,
+    val remotePeer: LanPeer? = null,
+    val remoteEntries: List<WebDavEntry> = emptyList(),
+    val remoteCredentials: PeerCredentials? = null
+) {
+    val isRemote: Boolean get() = remotePeer != null && remoteEntries.isNotEmpty()
+    val itemCount: Int get() = if (isRemote) remoteEntries.size else files.size
+    val summaryLabel: String
+        get() = if (isRemote) {
+            "远端(${remotePeer?.deviceName ?: "远端"}) ${remoteEntries.size} 项"
+        } else {
+            "${files.size} 项"
+        }
+}
 
 data class PaneState(
     val mode: PaneMode = PaneMode.Home,
@@ -117,6 +130,7 @@ data class WorkspaceUiState(
     val searchRecursive: Boolean = false,
     val recursiveSearchResults: List<LocalFileItem>? = null,
     val bookmarks: List<FolderBookmark> = emptyList(),
+    val remoteBookmarks: List<RemoteBookmark> = emptyList(),
     val storageSpace: StorageSpaceInfo = StorageSpaceInfo(0L, 0L),
     val savedPeers: List<LanPeer> = emptyList(),
     val discoveredPeers: List<LanPeer> = emptyList(),

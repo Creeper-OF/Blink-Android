@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.charset.Charset
 import java.util.Locale
 import java.util.zip.ZipFile
 
@@ -25,13 +26,43 @@ data class ZipVirtualEntry(
 
 object ZipArchiveBrowser {
 
+    private val GBK_CHARSET: Charset = runCatching { Charset.forName("GBK") }.getOrDefault(Charsets.UTF_8)
+
+    /**
+     * Opens a ZIP file with UTF-8 first, automatically falling back to GBK when Windows-created
+     * archives contain GBK-encoded CJK entry names (which throw IllegalArgumentException: MALFORMED
+     * or produce replacement chars under strict UTF-8).
+     */
+    internal fun openZipWithCharsetFallback(zipFile: File): ZipFile {
+        val utf8Attempt = runCatching {
+            val zf = ZipFile(zipFile, Charsets.UTF_8)
+            val entries = zf.entries()
+            var hasReplacement = false
+            while (entries.hasMoreElements()) {
+                val e = entries.nextElement()
+                if (e.name.indexOf('\uFFFD') >= 0) {
+                    hasReplacement = true
+                    break
+                }
+            }
+            if (hasReplacement) {
+                zf.close()
+                null
+            } else {
+                zf
+            }
+        }.getOrNull()
+        if (utf8Attempt != null) return utf8Attempt
+        return ZipFile(zipFile, GBK_CHARSET)
+    }
+
     suspend fun listZipDirectory(zipFile: File, innerDir: String = ""): List<ZipVirtualEntry> = withContext(Dispatchers.IO) {
         if (!zipFile.exists() || !zipFile.isFile) throw IOException("压缩包不存在")
         val prefix = normalizeInnerDir(innerDir)
         val dirs = LinkedHashMap<String, ZipVirtualEntry>()
         val files = mutableListOf<ZipVirtualEntry>()
 
-        ZipFile(zipFile).use { zf ->
+        openZipWithCharsetFallback(zipFile).use { zf ->
             val entries = zf.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
@@ -76,7 +107,7 @@ object ZipArchiveBrowser {
     }
 
     suspend fun extractEntryToFile(zipFile: File, entryPath: String, destFile: File): File = withContext(Dispatchers.IO) {
-        ZipFile(zipFile).use { zf ->
+        openZipWithCharsetFallback(zipFile).use { zf ->
             val target = zf.getEntry(entryPath) ?: throw IOException("压缩包内未找到：$entryPath")
             destFile.parentFile?.mkdirs()
             zf.getInputStream(target).use { input ->
@@ -92,7 +123,7 @@ object ZipArchiveBrowser {
         destDir.mkdirs()
         val destCanonical = destDir.canonicalPath + File.separator
         var count = 0
-        ZipFile(zipFile).use { zf ->
+        openZipWithCharsetFallback(zipFile).use { zf ->
             val entries = zf.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()

@@ -128,6 +128,47 @@ class BlinkSmbClient {
         newNorm
     }
 
+    suspend fun moveEntry(
+        peer: LanPeer,
+        srcRemotePath: String,
+        destDirPath: String,
+        destName: String,
+        isDirectory: Boolean,
+        overwrite: Boolean = false,
+        credentials: PeerCredentials?
+    ): String = withContext(Dispatchers.IO) {
+        val clean = destName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val oldNorm = BlinkSftpClient.normalizeSftpPath(srcRemotePath)
+        val parent = BlinkSftpClient.normalizeSftpPath(destDirPath)
+        val newNorm = if (parent == "/") "/$clean" else "$parent/$clean"
+        val oldSmb = toSmbPath(oldNorm)
+        val newSmb = toSmbPath(newNorm)
+        withDiskShare(peer, credentials) { share ->
+            val entry = if (isDirectory) {
+                share.openDirectory(
+                    oldSmb,
+                    EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                )
+            } else {
+                share.openFile(
+                    oldSmb,
+                    EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                )
+            }
+            entry.use { it.rename(newSmb, overwrite) }
+        }
+        newNorm
+    }
+
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,

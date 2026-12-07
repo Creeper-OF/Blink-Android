@@ -124,6 +124,15 @@ import com.creeperof.blink.service.TransferManager
 import com.creeperof.blink.ui.components.AddManualPeerDialog
 import com.creeperof.blink.ui.components.ClipboardSyncDialog
 import com.creeperof.blink.ui.components.ConfirmDeleteDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.NoteAdd
+import com.creeperof.blink.data.CacheManager
+import com.creeperof.blink.data.ConflictPolicy
+import com.creeperof.blink.data.formatFileSize
+import com.creeperof.blink.ui.components.RemoteFilePropertiesDialog
 import com.creeperof.blink.ui.components.FilePropertiesDialog
 import com.creeperof.blink.ui.components.PeerAuthDialog
 import com.creeperof.blink.ui.components.PeerReorderDialog
@@ -180,6 +189,10 @@ fun BlinkApp(
     var batchRenameFiles by remember { mutableStateOf<List<File>?>(null) }
     var reorderHomeTileId by remember { mutableStateOf<String?>(null) }
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
+    var remotePropertiesTarget by remember { mutableStateOf<Pair<LanPeer, WebDavEntry>?>(null) }
+    var showPathJumpDialog by remember { mutableStateOf(false) }
+    var showNewFileDialog by remember { mutableStateOf(false) }
+    var pasteConflicts by remember { mutableStateOf<List<String>?>(null) }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showViewDialog by remember { mutableStateOf(false) }
@@ -263,6 +276,7 @@ fun BlinkApp(
                 },
                 activeMode = activePaneState.mode,
                 bookmarks = state.bookmarks,
+                remoteBookmarks = state.remoteBookmarks,
                 savedPeers = state.savedPeers,
                 clipboardSyncRunning = clipboardState.isRunning,
                 clipboardPeerCount = clipboardState.onlinePeers.size,
@@ -285,6 +299,11 @@ fun BlinkApp(
                     viewModel.openLocalDir(path, state.activePane)
                 },
                 onRemoveBookmark = { path -> viewModel.removeBookmark(path) },
+                onOpenRemoteBookmark = { rbm ->
+                    scope.launch { drawerState.close() }
+                    viewModel.openRemoteBookmark(rbm, state.activePane)
+                },
+                onRemoveRemoteBookmark = { rbm -> viewModel.removeRemoteBookmark(rbm.peerId, rbm.remotePath) },
                 onOpenRemotePeer = { peer ->
                     scope.launch { drawerState.close() }
                     viewModel.openRemotePeer(peer, "/", state.activePane)
@@ -333,7 +352,10 @@ fun BlinkApp(
                                         Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "移动到另一侧")
                                     }
                                 }
-                            } else if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.LocalCategory) {
+                            } else if (activePaneState.mode is PaneMode.LocalDir ||
+                                activePaneState.mode is PaneMode.LocalCategory ||
+                                activePaneState.mode is PaneMode.RemoteDir
+                            ) {
                                 IconButton(onClick = { viewModel.startClipboard(ClipboardOp.COPY) }) {
                                     Icon(Icons.Rounded.ContentCopy, contentDescription = "复制")
                                 }
@@ -386,6 +408,46 @@ fun BlinkApp(
                                             Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
                                         }
                                     }
+                                } else if (activePaneState.mode is PaneMode.RemoteDir) {
+                                    val rMode = activePaneState.mode
+                                    if (activePaneState.selectedKeys.size == 1) {
+                                        val singleEntry = activePaneState.remoteEntries
+                                            .firstOrNull { it.remotePath in activePaneState.selectedKeys }
+                                        if (singleEntry != null) {
+                                            IconButton(onClick = { remotePropertiesTarget = rMode.peer to singleEntry }) {
+                                                Icon(Icons.Rounded.Info, contentDescription = "远端属性")
+                                            }
+                                            IconButton(onClick = { renameRemoteTarget = singleEntry }) {
+                                                Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
+                                            }
+                                            if (!singleEntry.isDirectory) {
+                                                IconButton(onClick = {
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("正在缓冲以用其他应用打开：${singleEntry.name}...")
+                                                        val res = viewModel.cacheRemoteFileForExternal(rMode.peer, singleEntry, activePaneState.credentials)
+                                                        res.fold(
+                                                            onSuccess = { cached -> openLocalFileWithExternalApp(context, cached) },
+                                                            onFailure = { snackbarHostState.showSnackbar("打开失败：${it.message}") }
+                                                        )
+                                                    }
+                                                }) {
+                                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "用其他应用打开")
+                                                }
+                                                IconButton(onClick = {
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("正在准备分享：${singleEntry.name}...")
+                                                        val res = viewModel.cacheRemoteFileForExternal(rMode.peer, singleEntry, activePaneState.credentials)
+                                                        res.fold(
+                                                            onSuccess = { cached -> shareLocalFiles(context, listOf(cached)) },
+                                                            onFailure = { snackbarHostState.showSnackbar("分享失败：${it.message}") }
+                                                        )
+                                                    }
+                                                }) {
+                                                    Icon(Icons.Rounded.Share, contentDescription = "分享")
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 IconButton(onClick = { showDeleteConfirm = true }) {
                                     Icon(Icons.Rounded.Delete, contentDescription = "删除")
@@ -401,11 +463,17 @@ fun BlinkApp(
                             }
                         },
                         title = {
+                            val canJumpPath = !state.isDualPane && (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir)
                             Text(
                                 text = if (state.isDualPane) "Blink · 双窗口" else activePaneState.headerTitle,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = if (canJumpPath) {
+                                    Modifier.clickable { showPathJumpDialog = true }
+                                } else {
+                                    Modifier
+                                }
                             )
                         },
                         actions = {
@@ -459,7 +527,15 @@ fun BlinkApp(
                                             }
                                         )
                                     }
-                                    if (activePaneState.mode is PaneMode.LocalDir) {
+                                    if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir) {
+                                        DropdownMenuItem(
+                                            text = { Text("复制或跳转路径") },
+                                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                showPathJumpDialog = true
+                                            }
+                                        )
                                         DropdownMenuItem(
                                             text = { Text("收藏当前目录") },
                                             leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
@@ -468,14 +544,20 @@ fun BlinkApp(
                                                 viewModel.bookmarkActiveDir()
                                             }
                                         )
-                                    }
-                                    if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir) {
                                         DropdownMenuItem(
                                             text = { Text("新建文件夹") },
                                             leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
                                             onClick = {
                                                 showOverflowMenu = false
                                                 showNewFolderDialog = true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("新建文件") },
+                                            leadingIcon = { Icon(Icons.Rounded.NoteAdd, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                showNewFileDialog = true
                                             }
                                         )
                                     }
@@ -607,7 +689,9 @@ fun BlinkApp(
                     }
                 }
 
-                if (!state.isDualPane && state.clipboard != null && activePaneState.mode is PaneMode.LocalDir) {
+                if (!state.isDualPane && state.clipboard != null &&
+                    (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir)
+                ) {
                     val clip = state.clipboard!!
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer,
@@ -621,10 +705,24 @@ fun BlinkApp(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text("${if (clip.op == ClipboardOp.COPY) "复制" else "移动"} ${clip.files.size} 项")
+                            Text(
+                                text = "${if (clip.op == ClipboardOp.COPY) "复制" else "移动"} ${clip.summaryLabel}",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                             Row {
                                 TextButton(onClick = { viewModel.cancelClipboard() }) { Text("取消") }
-                                Button(onClick = { viewModel.pasteClipboardToActivePane() }) {
+                                Button(
+                                    onClick = {
+                                        val conflicts = viewModel.findClipboardConflictsInActivePane()
+                                        if (conflicts.isNotEmpty()) {
+                                            pasteConflicts = conflicts
+                                        } else {
+                                            viewModel.pasteClipboardToActivePane(ConflictPolicy.AUTO_RENAME)
+                                        }
+                                    }
+                                ) {
                                     Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.size(4.dp))
                                     Text("粘贴")
@@ -797,6 +895,82 @@ fun BlinkApp(
             file = target,
             onDismiss = { propertiesTarget = null },
             onCopiedPath = { scope.launch { snackbarHostState.showSnackbar("已复制路径") } }
+        )
+    }
+
+    remotePropertiesTarget?.let { (peer, entry) ->
+        RemoteFilePropertiesDialog(
+            peer = peer,
+            entry = entry,
+            onDismiss = { remotePropertiesTarget = null },
+            onCopiedPath = { scope.launch { snackbarHostState.showSnackbar("已复制远端路径") } }
+        )
+    }
+
+    if (showNewFileDialog) {
+        TextInputDialog(
+            title = "新建文件",
+            label = "文件名（如 note.txt）",
+            initialValue = "",
+            confirmLabel = "创建",
+            onDismiss = { showNewFileDialog = false },
+            onConfirm = { name ->
+                showNewFileDialog = false
+                viewModel.createFileInActivePane(name)
+            }
+        )
+    }
+
+    if (showPathJumpDialog) {
+        val currentPath = when (val m = activePaneState.mode) {
+            is PaneMode.LocalDir -> m.path
+            is PaneMode.RemoteDir -> m.remotePath
+            else -> ""
+        }
+        val isRemote = activePaneState.mode is PaneMode.RemoteDir
+        PathJumpDialog(
+            currentPath = currentPath,
+            isRemote = isRemote,
+            onDismiss = { showPathJumpDialog = false },
+            onCopy = { pathText ->
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Path", pathText))
+                scope.launch { snackbarHostState.showSnackbar("已复制路径：$pathText") }
+            },
+            onJump = { newPath ->
+                showPathJumpDialog = false
+                viewModel.jumpToPath(newPath, state.activePane)
+            }
+        )
+    }
+
+    pasteConflicts?.let { conflicts ->
+        AlertDialog(
+            onDismissRequest = { pasteConflicts = null },
+            title = { Text("发现 ${conflicts.size} 个同名文件") },
+            text = {
+                val preview = conflicts.take(3).joinToString("、") + if (conflicts.size > 3) " 等" else ""
+                Text("目标目录已存在：$preview。请选择处理方式：")
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = {
+                        pasteConflicts = null
+                        viewModel.pasteClipboardToActivePane(ConflictPolicy.SKIP)
+                    }) { Text("跳过") }
+                    TextButton(onClick = {
+                        pasteConflicts = null
+                        viewModel.pasteClipboardToActivePane(ConflictPolicy.OVERWRITE)
+                    }) { Text("覆盖") }
+                    TextButton(onClick = {
+                        pasteConflicts = null
+                        viewModel.pasteClipboardToActivePane(ConflictPolicy.AUTO_RENAME)
+                    }) { Text("自动改名") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pasteConflicts = null }) { Text("取消") }
+            }
         )
     }
 
@@ -1239,7 +1413,7 @@ private fun PaneSlot(
         onZipEntryLongClick = { entry -> viewModel.toggleSelection(paneId, entry.entryPath) },
         remoteThumbProvider = { entry ->
             val remoteMode = pane.mode as? PaneMode.RemoteDir
-            if (remoteMode != null && entry.isImage) {
+            if (remoteMode != null && (entry.isImage || entry.isVideo)) {
                 RemoteThumbRequest(
                     peer = remoteMode.peer,
                     remotePath = entry.remotePath,
@@ -1311,6 +1485,8 @@ private fun SettingsDialog(
                         }
                     }
                 }
+                HorizontalDivider()
+                CacheManagementSection()
                 HorizontalDivider()
                 InAppUpdateSection()
             }
@@ -1533,5 +1709,102 @@ private fun checkStoragePermission(context: Context): Boolean {
             context,
             Manifest.permission.READ_EXTERNAL_STORAGE
         ) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
+
+@Composable
+private fun PathJumpDialog(
+    currentPath: String,
+    isRemote: Boolean,
+    onDismiss: () -> Unit,
+    onCopy: (String) -> Unit,
+    onJump: (String) -> Unit
+) {
+    var input by remember(currentPath) { mutableStateOf(currentPath) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isRemote) "远端路径" else "当前路径") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    label = { Text("输入或粘贴路径直接跳转") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = input.isNotBlank(),
+                onClick = { onJump(input) }
+            ) { Text("跳转") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = { onCopy(input.ifBlank { currentPath }) }) { Text("复制路径") }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        }
+    )
+}
+
+@Composable
+private fun CacheManagementSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var cacheBytes by remember { mutableLongStateOf(-1L) }
+    var clearing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        cacheBytes = CacheManager.computeTotalCacheBytes(context)
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("缩略图与预览缓存", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                text = when {
+                    clearing -> "正在清理..."
+                    cacheBytes < 0L -> "正在统计..."
+                    else -> "当前占用：${formatFileSize(cacheBytes)}（自动上限 256 MB）"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        TextButton(
+            enabled = !clearing && cacheBytes > 0L,
+            onClick = {
+                clearing = true
+                scope.launch {
+                    CacheManager.clearAllCaches(context)
+                    cacheBytes = CacheManager.computeTotalCacheBytes(context)
+                    clearing = false
+                }
+            }
+        ) {
+            Text("清理")
+        }
+    }
+}
+
+private fun openLocalFileWithExternalApp(context: Context, file: File) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "打开方式"))
+    }.onFailure {
+        Toast.makeText(context, "未找到可打开该文件的应用", Toast.LENGTH_SHORT).show()
     }
 }

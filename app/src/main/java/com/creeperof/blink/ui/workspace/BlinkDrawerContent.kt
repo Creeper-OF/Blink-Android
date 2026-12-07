@@ -39,6 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.creeperof.blink.data.FolderBookmark
+import com.creeperof.blink.data.RemoteBookmark
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
 
@@ -48,6 +49,7 @@ fun BlinkDrawerContent(
     activePaneLabel: String,
     activeMode: PaneMode,
     bookmarks: List<FolderBookmark>,
+    remoteBookmarks: List<RemoteBookmark> = emptyList(),
     savedPeers: List<LanPeer>,
     clipboardSyncRunning: Boolean,
     clipboardPeerCount: Int,
@@ -58,6 +60,8 @@ fun BlinkDrawerContent(
     onOpenInternalStorage: () -> Unit,
     onOpenBookmark: (String) -> Unit,
     onRemoveBookmark: (String) -> Unit,
+    onOpenRemoteBookmark: (RemoteBookmark) -> Unit = {},
+    onRemoveRemoteBookmark: (RemoteBookmark) -> Unit = {},
     onOpenRemotePeer: (LanPeer) -> Unit,
     onLongPressSavedPeer: (LanPeer) -> Unit,
     onOpenRemoteHub: () -> Unit,
@@ -146,6 +150,40 @@ fun BlinkDrawerContent(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(bm.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(bm.path, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+            remoteBookmarks.forEach { rbm ->
+                val selected = (activeMode as? PaneMode.RemoteDir)?.let {
+                    it.peer.id == rbm.peerId && it.remotePath.trimEnd('/').ifEmpty { "/" } == rbm.remotePath.trimEnd('/').ifEmpty { "/" }
+                } == true
+                Surface(
+                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .combinedClickable(
+                            onClick = { onOpenRemoteBookmark(rbm) },
+                            onLongClick = { onRemoveRemoteBookmark(rbm) }
+                        )
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bookmark,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(rbm.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${rbm.protocol.label} · ${rbm.remotePath}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

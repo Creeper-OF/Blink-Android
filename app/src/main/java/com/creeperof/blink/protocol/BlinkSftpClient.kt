@@ -95,6 +95,24 @@ class BlinkSftpClient {
         newTarget
     }
 
+    suspend fun moveEntry(
+        peer: LanPeer,
+        srcRemotePath: String,
+        destDirPath: String,
+        destName: String,
+        credentials: PeerCredentials?
+    ): String = withContext(Dispatchers.IO) {
+        val clean = destName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val oldTarget = normalizeSftpPath(srcRemotePath)
+        val parent = normalizeSftpPath(destDirPath)
+        val newTarget = if (parent == "/") "/$clean" else "$parent/$clean"
+        withSftpChannel(peer, credentials) { sftp ->
+            sftp.rename(oldTarget, newTarget)
+        }
+        newTarget
+    }
+
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,

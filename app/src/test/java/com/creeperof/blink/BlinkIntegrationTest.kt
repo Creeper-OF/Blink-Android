@@ -1,0 +1,192 @@
+package com.creeperof.blink
+
+import com.creeperof.blink.data.ConflictPolicy
+import com.creeperof.blink.data.LocalFileRepository
+import com.creeperof.blink.data.ZipArchiveBrowser
+import com.creeperof.blink.protocol.BlinkWebDavClient
+import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.RemoteProtocol
+import com.creeperof.blink.protocol.RemoteStreamProxyServer
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URL
+import java.nio.charset.Charset
+import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.concurrent.thread
+
+/**
+ * VM-executable loopback integration tests covering:
+ * 1. Real HTTP/1.1 206 Partial Content Range streaming via RemoteStreamProxyServer.
+ * 2. Real TCP loopback WebDAV PROPFIND / MOVE / COPY requests via BlinkWebDavClient.
+ * 3. Windows GBK-encoded CJK ZIP browsing & extraction via ZipArchiveBrowser & LocalFileRepository.
+ * 4. Local file creation and conflict policies (AUTO_RENAME, OVERWRITE, SKIP).
+ */
+class BlinkIntegrationTest {
+
+    @Test
+    fun remoteStreamProxyServesFullAnd206RangeAnd416() {
+        val payload = ByteArray(1024) { i -> (i % 251).toByte() }
+        val url = RemoteStreamProxyServer.registerLocalBytesForTest("测试视频.mp4", payload)
+
+        // 1. Full GET -> 200 OK
+        val fullConn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 5000
+            readTimeout = 5000
+        }
+        assertEquals(200, fullConn.responseCode)
+        val fullBody = fullConn.inputStream.use { it.readBytes() }
+        assertArrayEquals(payload, fullBody)
+        fullConn.disconnect()
+
+        // 2. Partial Range GET -> 206 Partial Content
+        val rangeConn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Range", "bytes=100-299")
+            connectTimeout = 5000
+            readTimeout = 5000
+        }
+        assertEquals(206, rangeConn.responseCode)
+        assertEquals("bytes 100-299/1024", rangeConn.getHeaderField("Content-Range"))
+        val slice = rangeConn.inputStream.use { it.readBytes() }
+        assertArrayEquals(payload.copyOfRange(100, 300), slice)
+        rangeConn.disconnect()
+
+        // 3. Out-of-bounds Range -> 416
+        val badRangeConn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Range", "bytes=2048-4096")
+            connectTimeout = 5000
+            readTimeout = 5000
+        }
+        assertEquals(416, badRangeConn.responseCode)
+        badRangeConn.disconnect()
+    }
+
+    @Test
+    fun webDavClientMoveAndCopyOverLoopback() = runBlocking {
+        val receivedMethods = mutableListOf<String>()
+        val receivedDestinations = mutableListOf<String>()
+
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { ss ->
+            val port = ss.localPort
+            val serverThread = thread(start = true) {
+                repeat(2) {
+                    val sock = ss.accept()
+                    sock.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                        val reqLine = reader.readLine().orEmpty()
+                        receivedMethods += reqLine.substringBefore(' ')
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Destination:", ignoreCase = true)) {
+                                receivedDestinations += line.substringAfter(':').trim()
+                            }
+                        }
+                        val resp = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        s.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
+                        s.getOutputStream().flush()
+                    }
+                }
+            }
+
+            val peer = LanPeer(
+                deviceName = "TestDAV",
+                ip = "127.0.0.1",
+                port = port,
+                protocol = RemoteProtocol.WEBDAV
+            )
+            val client = BlinkWebDavClient()
+            val movedPath = client.moveEntry(peer, "/docs/报告.txt", "/archive", "报告.txt", isDirectory = false)
+            assertEquals("/archive/报告.txt", movedPath)
+
+            val copiedPath = client.copyEntry(peer, "/archive/报告.txt", "/backup", "副本.txt", isDirectory = false)
+            assertEquals("/backup/副本.txt", copiedPath)
+
+            serverThread.join(5000)
+        }
+
+        assertEquals(listOf("MOVE", "COPY"), receivedMethods)
+        assertEquals(2, receivedDestinations.size)
+        assertTrue(receivedDestinations[0].contains("/dav/archive/"))
+        assertTrue(receivedDestinations[1].contains("/dav/backup/"))
+    }
+
+    @Test
+    fun gbkZipArchiveBrowsingAndExtraction() = runBlocking {
+        val tempRoot = Files.createTempDirectory("blink_gbk_zip_test").toFile()
+        try {
+            val zipFile = File(tempRoot, "windows_gbk.zip")
+            val gbk = Charset.forName("GBK")
+            ZipOutputStream(FileOutputStream(zipFile), gbk).use { zos ->
+                zos.putNextEntry(ZipEntry("中文目录/测试文档.txt"))
+                zos.write("你好 Blink Android".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+
+            val rootEntries = ZipArchiveBrowser.listZipDirectory(zipFile, "")
+            assertEquals(1, rootEntries.size)
+            assertEquals("中文目录", rootEntries[0].name)
+            assertTrue(rootEntries[0].isDirectory)
+
+            val innerEntries = ZipArchiveBrowser.listZipDirectory(zipFile, "中文目录")
+            assertEquals(1, innerEntries.size)
+            assertEquals("测试文档.txt", innerEntries[0].name)
+
+            val outDir = File(tempRoot, "unzipped")
+            val repo = LocalFileRepository()
+            repo.unzipFile(zipFile, outDir)
+            val extracted = File(outDir, "中文目录/测试文档.txt")
+            assertTrue(extracted.exists())
+            assertEquals("你好 Blink Android", extracted.readText(Charsets.UTF_8))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localCreateFileAndConflictPolicies() = runBlocking {
+        val tempRoot = Files.createTempDirectory("blink_conflict_test").toFile()
+        try {
+            val srcDir = File(tempRoot, "src").apply { mkdirs() }
+            val dstDir = File(tempRoot, "dst").apply { mkdirs() }
+            val repo = LocalFileRepository()
+
+            val created = repo.createFile(srcDir, "hello.txt")
+            assertTrue(created.exists() && created.isFile)
+            created.writeText("NEW")
+
+            val existing = File(dstDir, "hello.txt").apply { writeText("OLD") }
+
+            // 1. SKIP preserves OLD
+            repo.copyFiles(listOf(created), dstDir, ConflictPolicy.SKIP)
+            assertEquals("OLD", existing.readText())
+
+            // 2. AUTO_RENAME creates hello (1).txt while keeping OLD
+            repo.copyFiles(listOf(created), dstDir, ConflictPolicy.AUTO_RENAME)
+            assertEquals("OLD", existing.readText())
+            val renamed = File(dstDir, "hello (1).txt")
+            assertTrue(renamed.exists())
+            assertEquals("NEW", renamed.readText())
+
+            // 3. OVERWRITE replaces OLD with NEW
+            repo.copyFiles(listOf(created), dstDir, ConflictPolicy.OVERWRITE)
+            assertEquals("NEW", existing.readText())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+}

@@ -92,6 +92,24 @@ class BlinkNfsClient {
         newNorm
     }
 
+    suspend fun moveEntry(
+        peer: LanPeer,
+        srcRemotePath: String,
+        destDirPath: String,
+        destName: String
+    ): String = withContext(Dispatchers.IO) {
+        val clean = destName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val nfs = openNfs3(peer)
+        val oldNorm = BlinkSftpClient.normalizeSftpPath(srcRemotePath)
+        val parent = BlinkSftpClient.normalizeSftpPath(destDirPath)
+        val newNorm = if (parent == "/") "/$clean" else "$parent/$clean"
+        val srcFile = Nfs3File(nfs, oldNorm)
+        val dstFile = Nfs3File(nfs, newNorm)
+        srcFile.rename(dstFile)
+        newNorm
+    }
+
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,

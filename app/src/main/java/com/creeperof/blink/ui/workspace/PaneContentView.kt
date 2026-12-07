@@ -749,7 +749,7 @@ fun PaneContentView(
                                         RemoteWaterfallCard(
                                             entry = entry,
                                             selected = entry.remotePath in pane.selectedKeys,
-                                            thumbInfo = if (entry.isImage) remoteThumbProvider(entry) else null,
+                                            thumbInfo = if (entry.isImage || entry.isVideo) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
                                         )
@@ -789,7 +789,7 @@ fun PaneContentView(
                                             entry = entry,
                                             columns = gridColumns,
                                             selected = entry.remotePath in pane.selectedKeys,
-                                            thumbInfo = if (entry.isImage) remoteThumbProvider(entry) else null,
+                                            thumbInfo = if (entry.isImage || entry.isVideo) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
                                         )
@@ -830,7 +830,7 @@ fun PaneContentView(
                                             selected = entry.remotePath in pane.selectedKeys,
                                             diffBadge = diffBadges[entry.remotePath],
                                             canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
-                                            thumbInfo = if (entry.isImage) remoteThumbProvider(entry) else null,
+                                            thumbInfo = if (entry.isImage || entry.isVideo) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
                                             onDownload = { runIfActive { onRemoteDownload(entry) } },
@@ -1744,7 +1744,7 @@ private fun RemoteWaterfallCard(
     onLongClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(4.dp)
-    if (thumbInfo != null && entry.isImage) {
+    if (thumbInfo != null && (entry.isImage || entry.isVideo)) {
         val ctx = LocalContext.current
         val keyStr = "${thumbInfo.cacheKey}_480"
         val req = remember(keyStr) {
@@ -1870,7 +1870,7 @@ private fun RemoteFileGridTile(
         ) {
             Box(contentAlignment = Alignment.Center) {
                 RemoteFileIcon(isDirectory = entry.isDirectory, extension = entry.extension, size = thumbSize)
-                if (thumbInfo != null && entry.isImage) {
+                if (thumbInfo != null && (entry.isImage || entry.isVideo)) {
                     val ctx = LocalContext.current
                     val keyStr = "${thumbInfo.cacheKey}_256"
                     val req = remember(keyStr) {

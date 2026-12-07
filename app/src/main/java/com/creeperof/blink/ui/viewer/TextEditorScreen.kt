@@ -8,7 +8,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -94,7 +96,69 @@ fun TextEditorScreen(
         )
     }
 
-    BackHandler(enabled = true) { onBack() }
+    var showUnsavedDialog by remember { mutableStateOf(false) }
+
+    val requestExit: () -> Unit = {
+        if (isDirty && !isSaving) {
+            showUnsavedDialog = true
+        } else {
+            onBack()
+        }
+    }
+
+    BackHandler(enabled = true) { requestExit() }
+
+    if (showUnsavedDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedDialog = false },
+            title = { Text("有未保存的修改") },
+            text = { Text("确定要放弃对「$titleText」的更改并返回吗？") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUnsavedDialog = false
+                        scope.launch {
+                            isSaving = true
+                            val localRes = withContext(Dispatchers.IO) {
+                                runCatching { file.writeText(content, Charsets.UTF_8) }
+                            }
+                            localRes.fold(
+                                onSuccess = {
+                                    if (onAfterSave != null) {
+                                        val syncRes = onAfterSave()
+                                        if (syncRes.isSuccess) {
+                                            original = content
+                                            isSaving = false
+                                            onBack()
+                                        } else {
+                                            isSaving = false
+                                            snackbar.showSnackbar("回传远端失败：${syncRes.exceptionOrNull()?.message}")
+                                        }
+                                    } else {
+                                        original = content
+                                        isSaving = false
+                                        onBack()
+                                    }
+                                },
+                                onFailure = {
+                                    isSaving = false
+                                    snackbar.showSnackbar("保存失败：${it.message}")
+                                }
+                            )
+                        }
+                    }
+                ) { Text("保存并退出") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showUnsavedDialog = false
+                        onBack()
+                    }
+                ) { Text("放弃修改") }
+            }
+        )
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -108,7 +172,7 @@ fun TextEditorScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = requestExit) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
                     }
                 },

@@ -42,7 +42,8 @@ object RemoteStreamProxyServer {
         val remotePath: String,
         val fileName: String,
         val sizeBytes: Long,
-        val credentials: PeerCredentials?
+        val credentials: PeerCredentials?,
+        val localTestBytes: ByteArray? = null
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -62,6 +63,27 @@ object RemoteStreamProxyServer {
         // Keep last 12 registered stream tokens bounded
         if (targets.size > 256) targets.clear()
         targets[token] = StreamTarget(peer, remotePath, fileName, sizeBytes, credentials)
+        val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+        return "http://127.0.0.1:$boundPort/stream/$token/$encodedName"
+    }
+
+    internal fun registerLocalBytesForTest(fileName: String, bytes: ByteArray): String {
+        ensureStarted()
+        val token = UUID.randomUUID().toString().replace("-", "").take(16)
+        val dummyPeer = LanPeer(
+            deviceName = "Loopback",
+            ip = "127.0.0.1",
+            port = 0,
+            protocol = RemoteProtocol.SFTP
+        )
+        targets[token] = StreamTarget(
+            peer = dummyPeer,
+            remotePath = "/$fileName",
+            fileName = fileName,
+            sizeBytes = bytes.size.toLong(),
+            credentials = null,
+            localTestBytes = bytes
+        )
         val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
         return "http://127.0.0.1:$boundPort/stream/$token/$encodedName"
     }
@@ -156,6 +178,18 @@ object RemoteStreamProxyServer {
     }
 
     private fun streamRange(target: StreamTarget, startOffset: Long, bytesToSend: Long, out: OutputStream) {
+        val localBytes = target.localTestBytes
+        if (localBytes != null) {
+            val safeStart = startOffset.coerceIn(0L, localBytes.size.toLong()).toInt()
+            val safeLen = if (bytesToSend >= 0L) {
+                bytesToSend.coerceIn(0L, (localBytes.size - safeStart).toLong()).toInt()
+            } else {
+                localBytes.size - safeStart
+            }
+            out.write(localBytes, safeStart, safeLen)
+            out.flush()
+            return
+        }
         when (target.peer.protocol) {
             RemoteProtocol.SMB -> streamSmbRange(target, startOffset, bytesToSend, out)
             RemoteProtocol.SFTP -> streamSftpRange(target, startOffset, bytesToSend, out)

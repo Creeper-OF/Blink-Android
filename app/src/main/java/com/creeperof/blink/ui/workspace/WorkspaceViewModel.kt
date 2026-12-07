@@ -13,6 +13,9 @@ import androidx.lifecycle.viewModelScope
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.BookmarkStore
+import com.creeperof.blink.data.CacheManager
+import com.creeperof.blink.data.ConflictPolicy
+import com.creeperof.blink.data.RemoteBookmark
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.FolderViewPrefs
@@ -79,7 +82,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             sortSpec = settingsStore.sortSpec,
             storageSpace = AppSettingsStore.queryStorageSpace(Environment.getExternalStorageDirectory()),
             savedPeers = peerStore.loadSavedPeers(),
-            bookmarks = bookmarkStore.loadBookmarks()
+            bookmarks = bookmarkStore.loadBookmarks(),
+            remoteBookmarks = bookmarkStore.loadRemoteBookmarks()
         )
     )
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
@@ -386,14 +390,70 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun bookmarkActiveDir() {
-        val dirPath = (_uiState.value.activePaneState.mode as? PaneMode.LocalDir)?.path ?: return
-        val updated = bookmarkStore.addBookmark(dirPath)
-        _uiState.update { it.copy(bookmarks = updated, message = "已收藏目录：${File(dirPath).name.ifEmpty { dirPath }}") }
+        when (val mode = _uiState.value.activePaneState.mode) {
+            is PaneMode.LocalDir -> {
+                val updated = bookmarkStore.addBookmark(mode.path)
+                _uiState.update { it.copy(bookmarks = updated, message = "已收藏目录：${File(mode.path).name.ifEmpty { mode.path }}") }
+            }
+            is PaneMode.RemoteDir -> {
+                val updated = bookmarkStore.addRemoteBookmark(
+                    peerId = mode.peer.id,
+                    peerName = mode.peer.deviceName,
+                    protocol = mode.peer.protocol,
+                    remotePath = mode.remotePath
+                )
+                _uiState.update { it.copy(remoteBookmarks = updated, message = "已收藏远端目录：${mode.remotePath}") }
+            }
+            else -> showMessage("当前页面不支持收藏")
+        }
     }
 
     fun removeBookmark(path: String) {
         val updated = bookmarkStore.removeBookmark(path)
         _uiState.update { it.copy(bookmarks = updated, message = "已移除书签") }
+    }
+
+    fun removeRemoteBookmark(peerId: String, remotePath: String) {
+        val updated = bookmarkStore.removeRemoteBookmark(peerId, remotePath)
+        _uiState.update { it.copy(remoteBookmarks = updated, message = "已移除远端书签") }
+    }
+
+    fun openRemoteBookmark(bm: RemoteBookmark, paneId: PaneId = _uiState.value.activePane) {
+        val peer = _uiState.value.savedPeers.firstOrNull { it.id == bm.peerId }
+            ?: _uiState.value.discoveredPeers.firstOrNull { it.id == bm.peerId }
+        if (peer == null) {
+            showMessage("未找到已保存的远端设备：${bm.peerName}")
+            return
+        }
+        openRemotePeer(peer, bm.remotePath, paneId = paneId, fromHub = false)
+    }
+
+    fun jumpToPath(rawInput: String, paneId: PaneId = _uiState.value.activePane) {
+        val input = rawInput.trim()
+        if (input.isEmpty()) return
+        val mode = _uiState.value.pane(paneId).mode
+        when (mode) {
+            is PaneMode.RemoteDir -> {
+                val normalized = if (input.startsWith("/")) input else "/$input"
+                openRemotePeer(mode.peer, normalized, paneId = paneId, fromHub = mode.fromHub)
+            }
+            else -> {
+                val target = File(input)
+                when {
+                    target.exists() && target.isDirectory -> openLocalDir(target.absolutePath, paneId)
+                    target.exists() && target.isFile -> {
+                        val parent = target.parentFile
+                        if (parent != null && parent.isDirectory) {
+                            openLocalDir(parent.absolutePath, paneId)
+                            showMessage("已跳转到文件所在目录：${parent.absolutePath}")
+                        } else {
+                            showMessage("目标不是有效目录")
+                        }
+                    }
+                    else -> showMessage("目录不存在：$input")
+                }
+            }
+        }
     }
 
     fun updateSavedPeer(oldPeerId: String, updatedPeer: LanPeer, creds: PeerCredentials?) {
@@ -931,6 +991,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     discoveredPeers = found,
                     savedPeers = peerStore.loadSavedPeers(),
             bookmarks = bookmarkStore.loadBookmarks(),
+            remoteBookmarks = bookmarkStore.loadRemoteBookmarks(),
                     isScanningPeers = false
                 )
             }
@@ -1097,6 +1158,60 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             else -> showMessage("当前页面不支持新建文件夹")
+        }
+    }
+
+    fun createFileInActivePane(name: String) {
+        val paneId = _uiState.value.activePane
+        val pane = _uiState.value.pane(paneId)
+        val clean = name.trim().replace('/', '_').replace('\\', '_')
+        if (clean.isEmpty() || clean == "." || clean == "..") {
+            showMessage("文件名称不合法")
+            return
+        }
+        when (val mode = pane.mode) {
+            is PaneMode.LocalDir -> {
+                viewModelScope.launch {
+                    runCatching { localRepo.createFile(File(mode.path), clean) }.fold(
+                        onSuccess = {
+                            showMessage("已创建文件：$clean")
+                            refreshPane(paneId, silent = true)
+                        },
+                        onFailure = { showMessage(it.message ?: "创建文件失败") }
+                    )
+                }
+            }
+            is PaneMode.RemoteDir -> {
+                if (mode.peer.protocol == RemoteProtocol.WEBDAV && mode.peer.basePath.isBlank() && mode.remotePath == "/") {
+                    showMessage("请先进入电脑端具体共享目录再新建文件")
+                    return
+                }
+                viewModelScope.launch {
+                    runCatching {
+                        val tmpDir = File(getApplication<Application>().cacheDir, "blink_new_file").apply { mkdirs() }
+                        val tmpFile = File(tmpDir, clean)
+                        try {
+                            tmpFile.writeBytes(ByteArray(0))
+                            when (mode.peer.protocol) {
+                                RemoteProtocol.WEBDAV -> webDavClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials)
+                                RemoteProtocol.SFTP -> sftpClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials)
+                                RemoteProtocol.SMB -> smbClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials)
+                                RemoteProtocol.NFS -> nfsClient.uploadFile(mode.peer, mode.remotePath, tmpFile)
+                            }
+                        } finally {
+                            tmpFile.delete()
+                        }
+                    }.fold(
+                        onSuccess = {
+                            invalidateRemoteCache(mode.peer.id)
+                            showMessage("已在远端创建文件：$clean")
+                            refreshPane(paneId, silent = true)
+                        },
+                        onFailure = { showMessage(it.message ?: "创建远端文件失败") }
+                    )
+                }
+            }
+            else -> showMessage("当前页面不支持新建文件")
         }
     }
 
@@ -1293,43 +1408,241 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // ---- Single-pane clipboard ----
+    // ---- Unified Local & Remote Clipboard ----
 
     fun startClipboard(op: ClipboardOp) {
-        val pane = _uiState.value.activePaneState
-        val files = pane.localItems.filter { it.path in pane.selectedKeys }.map { it.file }
-        if (files.isEmpty()) return
-        _uiState.update {
-            it.copy(
-                clipboard = PendingClipboard(files, op),
-                message = "已选择 ${files.size} 项，请进入目标目录粘贴"
-            )
+        val paneId = _uiState.value.activePane
+        val pane = _uiState.value.pane(paneId)
+        when (val mode = pane.mode) {
+            is PaneMode.LocalDir, is PaneMode.LocalCategory -> {
+                val files = pane.localItems.filter { it.path in pane.selectedKeys }.map { it.file }
+                if (files.isEmpty()) return
+                _uiState.update {
+                    it.copy(
+                        clipboard = PendingClipboard(files = files, op = op),
+                        message = "已${if (op == ClipboardOp.COPY) "复制" else "剪切"} ${files.size} 项，可粘贴到本地或远端目录"
+                    )
+                }
+                clearSelection(paneId)
+            }
+            is PaneMode.RemoteDir -> {
+                val entries = pane.remoteEntries.filter { it.remotePath in pane.selectedKeys }
+                if (entries.isEmpty()) return
+                _uiState.update {
+                    it.copy(
+                        clipboard = PendingClipboard(
+                            op = op,
+                            remotePeer = mode.peer,
+                            remoteEntries = entries,
+                            remoteCredentials = pane.credentials
+                        ),
+                        message = "已${if (op == ClipboardOp.COPY) "复制" else "剪切"}远端 ${entries.size} 项，可粘贴到本地或远端目录"
+                    )
+                }
+                clearSelection(paneId)
+            }
+            else -> Unit
         }
-        clearSelection(_uiState.value.activePane)
     }
 
     fun cancelClipboard() {
         _uiState.update { it.copy(clipboard = null) }
     }
 
-    fun pasteClipboardToActivePane() {
+    fun findClipboardConflictsInActivePane(): List<String> {
+        val clip = _uiState.value.clipboard ?: return emptyList()
+        val pane = _uiState.value.activePaneState
+        val srcNames = if (clip.isRemote) {
+            clip.remoteEntries.map { it.name }
+        } else {
+            clip.files.map { it.name }
+        }
+        return when (val mode = pane.mode) {
+            is PaneMode.LocalDir -> {
+                val destDir = File(mode.path)
+                srcNames.filter { File(destDir, it).exists() }
+            }
+            is PaneMode.RemoteDir -> {
+                val existing = pane.remoteEntries.map { it.name }.toSet()
+                srcNames.filter { it in existing }
+            }
+            else -> emptyList()
+        }
+    }
+
+    fun pasteClipboardToActivePane(conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME) {
         val clip = _uiState.value.clipboard ?: return
         val paneId = _uiState.value.activePane
-        val destPath = (_uiState.value.pane(paneId).mode as? PaneMode.LocalDir)?.path ?: return
-        viewModelScope.launch {
-            runCatching {
-                when (clip.op) {
-                    ClipboardOp.COPY -> localRepo.copyFiles(clip.files, File(destPath))
-                    ClipboardOp.MOVE -> localRepo.moveFiles(clip.files, File(destPath))
+        val pane = _uiState.value.pane(paneId)
+        val app = getApplication<Application>()
+
+        when (val destMode = pane.mode) {
+            is PaneMode.LocalDir -> {
+                val destDir = File(destMode.path)
+                if (!clip.isRemote) {
+                    // Local -> Local
+                    viewModelScope.launch {
+                        runCatching {
+                            when (clip.op) {
+                                ClipboardOp.COPY -> localRepo.copyFiles(clip.files, destDir, conflictPolicy)
+                                ClipboardOp.MOVE -> localRepo.moveFiles(clip.files, destDir, conflictPolicy)
+                            }
+                        }.fold(
+                            onSuccess = {
+                                invalidateMediaCaches()
+                                _uiState.update { it.copy(clipboard = null, message = if (clip.op == ClipboardOp.COPY) "复制完成" else "移动完成") }
+                                refreshPane(paneId, silent = true)
+                            },
+                            onFailure = { showMessage(it.message ?: "粘贴失败") }
+                        )
+                    }
+                } else {
+                    // Remote -> Local
+                    val srcPeer = clip.remotePeer ?: return
+                    val srcCreds = clip.remoteCredentials
+                    _uiState.update { it.copy(clipboard = null, message = "开始从远端${if (clip.op == ClipboardOp.MOVE) "移动" else "复制"} ${clip.remoteEntries.size} 项到本地") }
+                    for (entry in clip.remoteEntries) {
+                        val onDone: (Result<File>) -> Unit = { res ->
+                            if (res.isSuccess) {
+                                invalidateMediaCaches()
+                                if (clip.op == ClipboardOp.MOVE) {
+                                    viewModelScope.launch {
+                                        runCatching {
+                                            when (srcPeer.protocol) {
+                                                RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(srcPeer, entry.remotePath, srcCreds)
+                                                RemoteProtocol.SFTP -> sftpClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
+                                                RemoteProtocol.SMB -> smbClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
+                                                RemoteProtocol.NFS -> nfsClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory)
+                                            }
+                                        }
+                                        invalidateRemoteCache(srcPeer.id)
+                                    }
+                                }
+                                refreshPane(paneId, silent = true)
+                            }
+                        }
+                        if (entry.isDirectory) {
+                            TransferManager.enqueueDownloadDirectory(
+                                context = app,
+                                peer = srcPeer,
+                                remoteDirPath = entry.remotePath,
+                                folderName = entry.name,
+                                destParentDir = destDir,
+                                credentials = srcCreds,
+                                conflictPolicy = conflictPolicy,
+                                onFinished = onDone
+                            )
+                        } else {
+                            TransferManager.enqueueDownload(
+                                context = app,
+                                peer = srcPeer,
+                                remotePath = entry.remotePath,
+                                fileName = entry.name,
+                                destFile = File(destDir, entry.name),
+                                credentials = srcCreds,
+                                conflictPolicy = conflictPolicy,
+                                onFinished = onDone
+                            )
+                        }
+                    }
                 }
-            }.fold(
-                onSuccess = {
-                    invalidateMediaCaches()
-                    _uiState.update { it.copy(clipboard = null, message = if (clip.op == ClipboardOp.COPY) "复制完成" else "移动完成") }
-                    refreshPane(paneId, silent = true)
-                },
-                onFailure = { showMessage(it.message ?: "粘贴失败") }
-            )
+            }
+
+            is PaneMode.RemoteDir -> {
+                if (destMode.peer.protocol == RemoteProtocol.WEBDAV && destMode.peer.basePath.isBlank() && destMode.remotePath == "/") {
+                    showMessage("请先进入电脑端具体共享目录再粘贴")
+                    return
+                }
+                if (!clip.isRemote) {
+                    // Local -> Remote
+                    _uiState.update { it.copy(clipboard = null, message = "开始${if (clip.op == ClipboardOp.MOVE) "移动" else "上传"} ${clip.files.size} 项到远端") }
+                    for (file in clip.files) {
+                        val onDone: (Result<Unit>) -> Unit = { res ->
+                            if (res.isSuccess) {
+                                if (clip.op == ClipboardOp.MOVE) {
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        runCatching {
+                                            if (file.isDirectory) file.deleteRecursively() else file.delete()
+                                        }
+                                        invalidateMediaCaches()
+                                    }
+                                }
+                                invalidateRemoteCache(destMode.peer.id)
+                                refreshPane(paneId, silent = true)
+                            }
+                        }
+                        if (file.isDirectory) {
+                            TransferManager.enqueueUploadDirectory(
+                                context = app,
+                                peer = destMode.peer,
+                                remoteParentDirPath = destMode.remotePath,
+                                localDir = file,
+                                credentials = pane.credentials,
+                                conflictPolicy = conflictPolicy,
+                                onFinished = onDone
+                            )
+                        } else {
+                            TransferManager.enqueueUpload(
+                                context = app,
+                                peer = destMode.peer,
+                                remoteDirPath = destMode.remotePath,
+                                localFile = file,
+                                credentials = pane.credentials,
+                                conflictPolicy = conflictPolicy,
+                                onFinished = onDone
+                            )
+                        }
+                    }
+                } else {
+                    // Remote -> Remote
+                    val srcPeer = clip.remotePeer ?: return
+                    val isMove = clip.op == ClipboardOp.MOVE
+                    _uiState.update { it.copy(clipboard = null, message = "正在远端${if (isMove) "移动" else "复制"} ${clip.remoteEntries.size} 项...") }
+                    TransferManager.enqueueRemoteToRemote(
+                        context = app,
+                        srcPeer = srcPeer,
+                        srcCreds = clip.remoteCredentials,
+                        entries = clip.remoteEntries,
+                        destPeer = destMode.peer,
+                        destDirPath = destMode.remotePath,
+                        destCreds = pane.credentials,
+                        isMove = isMove,
+                        conflictPolicy = conflictPolicy,
+                        onFinished = { res ->
+                            invalidateRemoteCache(srcPeer.id)
+                            invalidateRemoteCache(destMode.peer.id)
+                            refreshPane(paneId, silent = true)
+                            res.fold(
+                                onSuccess = { count -> showMessage("远端${if (isMove) "移动" else "复制"}完成（$count 项）") },
+                                onFailure = { showMessage(it.message ?: "远端粘贴失败") }
+                            )
+                        }
+                    )
+                }
+            }
+
+            else -> showMessage("请先进入本地或远端目录再粘贴")
+        }
+    }
+
+    suspend fun cacheRemoteFileForExternal(
+        peer: LanPeer,
+        entry: WebDavEntry,
+        credentials: PeerCredentials?
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cacheRoot = File(getApplication<Application>().cacheDir, "blink_remote_preview").apply { mkdirs() }
+            val safeKey = "${peer.id}_${entry.remotePath}_${entry.lastModified}".hashCode().toUInt().toString(16)
+            val dest = File(cacheRoot, "${safeKey}_${entry.name}")
+            if (!dest.exists() || (entry.sizeBytes > 0L && dest.length() != entry.sizeBytes)) {
+                when (peer.protocol) {
+                    RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, entry.remotePath, dest, credentials)
+                    RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, entry.remotePath, dest, credentials)
+                    RemoteProtocol.SMB -> smbClient.downloadFile(peer, entry.remotePath, dest, credentials)
+                    RemoteProtocol.NFS -> nfsClient.downloadFile(peer, entry.remotePath, dest)
+                }
+            }
+            dest
         }
     }
 
