@@ -86,6 +86,7 @@ import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.RemoteThumbRequest
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.ViewLayoutMode
+import com.creeperof.blink.data.ZipVirtualEntry
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
@@ -147,6 +148,11 @@ fun PaneContentView(
     onRemoteRename: (WebDavEntry) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
     onSelectKeys: (Set<String>) -> Unit,
+    homeTileOrder: List<String> = emptyList(),
+    onLongPressHomeTile: (String) -> Unit = {},
+    onZipEntryClick: (ZipVirtualEntry) -> Unit = {},
+    onZipEntryLongClick: (ZipVirtualEntry) -> Unit = {},
+    diffBadges: Map<String, DiffBadge> = emptyMap(),
     remoteThumbProvider: (WebDavEntry) -> RemoteThumbRequest? = { null },
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
@@ -240,6 +246,8 @@ fun PaneContentView(
                         showSystemStorage = showSystemStorage,
                         storageSpace = storageSpace,
                         remotePeerCount = savedPeers.size,
+                        tileOrder = homeTileOrder,
+                        onLongPressTile = { runIfActive { onLongPressHomeTile(it) } },
                         onOpenMainStorage = { runIfActive { onOpenMainStorage() } },
                         onOpenSystemRoot = { runIfActive { onOpenSystemRoot() } },
                         onOpenDownload = { runIfActive { onOpenDownload() } },
@@ -495,6 +503,7 @@ fun PaneContentView(
                                                     item = item,
                                                     compact = isDualPane,
                                                     selected = item.path in pane.selectedKeys,
+                                                    diffBadge = diffBadges[item.path],
                                                     onClick = { runIfActive { onLocalItemClick(item) } },
                                                     onLongClick = { runIfActive { onLocalItemLongClick(item) } },
                                                     onRename = { runIfActive { onLocalRename(item.file) } },
@@ -506,6 +515,68 @@ fun PaneContentView(
                                                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                is PaneMode.LocalZip -> {
+                    val entries = if (searchQuery.isBlank() || !isActive) {
+                        pane.zipEntries
+                    } else {
+                        val q = searchQuery.trim().lowercase()
+                        pane.zipEntries.filter { it.name.lowercase().contains(q) }
+                    }
+                    when {
+                        pane.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                        pane.error != null -> PaneErrorState(pane.error, onRetry, Modifier.align(Alignment.Center))
+                        entries.isEmpty() -> Text(
+                            text = "压缩包内为空",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                        else -> {
+                            val scrollKey = "zip|${mode.zipPath}|${mode.innerPath}"
+                            key(scrollKey) {
+                                val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                val listState = rememberLazyListState(saved.first, saved.second)
+                                DisposableEffect(scrollKey) {
+                                    onDispose {
+                                        scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                                    }
+                                }
+                                LazyColumn(
+                                    state = listState,
+                                    contentPadding = PaddingValues(
+                                        start = if (isDualPane) 4.dp else 10.dp,
+                                        end = if (isDualPane) 4.dp else 10.dp,
+                                        top = 4.dp,
+                                        bottom = 84.dp
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .dragRangeSelect(
+                                            listState = listState,
+                                            itemKeys = entries.map { it.entryPath },
+                                            selectedKeys = pane.selectedKeys,
+                                            enabled = !isDualPane || isActive,
+                                            onSelectionChange = onSelectKeys
+                                        )
+                                ) {
+                                    items(entries, key = { it.entryPath }) { entry ->
+                                        ZipEntryRow(
+                                            entry = entry,
+                                            compact = isDualPane,
+                                            selected = entry.entryPath in pane.selectedKeys,
+                                            onClick = { runIfActive { onZipEntryClick(entry) } },
+                                            onLongClick = { runIfActive { onZipEntryLongClick(entry) } }
+                                        )
+                                        if (isDualPane) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                                         }
                                     }
                                 }
@@ -640,6 +711,7 @@ fun PaneContentView(
                                             entry = entry,
                                             compact = isDualPane,
                                             selected = entry.remotePath in pane.selectedKeys,
+                                            diffBadge = diffBadges[entry.remotePath],
                                             canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
                                             thumbInfo = if (entry.isImage) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
@@ -1271,6 +1343,7 @@ private fun LocalFileListRow(
     item: LocalFileItem,
     compact: Boolean,
     selected: Boolean,
+    diffBadge: DiffBadge? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onRename: () -> Unit,
@@ -1320,12 +1393,16 @@ private fun LocalFileListRow(
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.name,
-                    fontSize = if (compact) 13.sp else 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = item.name,
+                        fontSize = if (compact) 13.sp else 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (diffBadge != null) DiffBadgePill(diffBadge)
+                }
                 val meta = if (item.isDirectory) {
                     "${item.childCount} 项 · ${dateFmt.format(Date(item.lastModified))}"
                 } else {
@@ -1419,6 +1496,7 @@ private fun RemoteEntryRow(
     entry: WebDavEntry,
     compact: Boolean,
     selected: Boolean,
+    diffBadge: DiffBadge? = null,
     canStream: Boolean,
     thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
@@ -1494,12 +1572,16 @@ private fun RemoteEntryRow(
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = entry.name,
-                    fontSize = if (compact) 13.sp else 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = entry.name,
+                        fontSize = if (compact) 13.sp else 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (diffBadge != null) DiffBadgePill(diffBadge)
+                }
                 Text(
                     text = if (entry.isDirectory) "文件夹" else formatFileSize(entry.sizeBytes),
                     fontSize = if (compact) 10.sp else 12.sp,
@@ -1700,6 +1782,96 @@ private fun RemoteFileGridTile(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiffBadgePill(badge: DiffBadge) {
+    val bg = when (badge) {
+        DiffBadge.ONLY_HERE -> Color(0xFF10B981).copy(alpha = 0.16f)
+        DiffBadge.NEWER -> Color(0xFF0EA5E9).copy(alpha = 0.16f)
+    }
+    val fg = when (badge) {
+        DiffBadge.ONLY_HERE -> Color(0xFF059669)
+        DiffBadge.NEWER -> Color(0xFF0284C7)
+    }
+    Text(
+        text = badge.label,
+        color = fg,
+        fontSize = 10.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(bg)
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ZipEntryRow(
+    entry: ZipVirtualEntry,
+    compact: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val bg = if (selected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+    } else if (compact) {
+        MaterialTheme.colorScheme.background
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    Surface(
+        shape = RoundedCornerShape(if (compact) 6.dp else 12.dp),
+        color = bg,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = if (compact) 1.dp else 3.dp)
+            .clip(RoundedCornerShape(if (compact) 6.dp else 12.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+            modifier = Modifier.padding(
+                horizontal = if (compact) 6.dp else 12.dp,
+                vertical = if (compact) 6.dp else 9.dp
+            )
+        ) {
+            Box {
+                RemoteFileIcon(
+                    isDirectory = entry.isDirectory,
+                    extension = entry.extension,
+                    size = if (compact) 32.dp else 42.dp
+                )
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(15.dp)
+                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.name,
+                    fontSize = if (compact) 13.sp else 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (entry.isDirectory) "压缩包文件夹" else formatFileSize(entry.sizeBytes),
+                    fontSize = if (compact) 10.sp else 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
                 )
             }
         }

@@ -1,7 +1,8 @@
 package com.creeperof.blink.ui.workspace
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,6 +72,8 @@ fun HomeGridView(
     showSystemStorage: Boolean,
     storageSpace: StorageSpaceInfo,
     remotePeerCount: Int,
+    tileOrder: List<String> = emptyList(),
+    onLongPressTile: (String) -> Unit = {},
     onOpenMainStorage: () -> Unit,
     onOpenSystemRoot: () -> Unit,
     onOpenDownload: () -> Unit,
@@ -85,7 +88,7 @@ fun HomeGridView(
         "内部存储"
     }
 
-    val tiles = buildList {
+    val rawTiles = buildList {
         add(
             HomeTileItem(
                 id = "main_storage",
@@ -194,6 +197,13 @@ fun HomeGridView(
         )
     }
 
+    val tiles = if (tileOrder.isEmpty()) {
+        rawTiles
+    } else {
+        val rank = tileOrder.withIndex().associate { it.value to it.index }
+        rawTiles.sortedBy { rank[it.id] ?: Int.MAX_VALUE }
+    }
+
     val columns = if (compact) 2 else 3
     val spacing = if (compact) 8.dp else 12.dp
 
@@ -205,13 +215,14 @@ fun HomeGridView(
         modifier = modifier.fillMaxSize()
     ) {
         items(tiles, key = { it.id }) { tile ->
-            HomeTileCard(tile = tile, compact = compact)
+            HomeTileCard(tile = tile, compact = compact, onLongClick = { onLongPressTile(tile.id) })
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun HomeTileCard(tile: HomeTileItem, compact: Boolean) {
+private fun HomeTileCard(tile: HomeTileItem, compact: Boolean, onLongClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(if (compact) 14.dp else 18.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
@@ -220,7 +231,7 @@ private fun HomeTileCard(tile: HomeTileItem, compact: Boolean) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(if (compact) 14.dp else 18.dp))
-            .clickable(onClick = tile.onClick)
+            .combinedClickable(onClick = tile.onClick, onLongClick = onLongClick)
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,

@@ -9,6 +9,7 @@ import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.ViewLayoutMode
+import com.creeperof.blink.data.ZipVirtualEntry
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.WebDavEntry
@@ -25,6 +26,7 @@ sealed interface PaneMode {
     data object Home : PaneMode
     data class LocalDir(val path: String) : PaneMode
     data class LocalCategory(val category: FileCategory) : PaneMode
+    data class LocalZip(val zipPath: String, val innerPath: String = "") : PaneMode
     data object RemoteHub : PaneMode
     data class RemoteDir(val peer: LanPeer, val remotePath: String, val fromHub: Boolean = false) : PaneMode
     data object CloudPlaceholder : PaneMode
@@ -46,6 +48,7 @@ data class PaneState(
     val categoryGroups: List<CategoryFolderGroup> = emptyList(),
     val openedCategoryFolderPath: String? = null,
     val remoteEntries: List<WebDavEntry> = emptyList(),
+    val zipEntries: List<ZipVirtualEntry> = emptyList(),
     val selectedKeys: Set<String> = emptySet(),
     val isLoading: Boolean = false,
     val error: String? = null,
@@ -77,6 +80,10 @@ data class PaneState(
                     m.category.label
                 }
             }
+            is PaneMode.LocalZip -> {
+                val zipName = File(m.zipPath).name
+                if (m.innerPath.isBlank()) "ZIP · $zipName" else "$zipName · /${m.innerPath}"
+            }
             PaneMode.RemoteHub -> "远端存储"
             is PaneMode.RemoteDir -> "${m.peer.deviceName} · ${m.remotePath}"
             PaneMode.CloudPlaceholder -> "云服务"
@@ -93,6 +100,8 @@ data class PaneState(
 
 data class WorkspaceUiState(
     val isDualPane: Boolean = false,
+    val isDiffMode: Boolean = false,
+    val homeTileOrder: List<String> = emptyList(),
     val activePane: PaneId = PaneId.LEFT,
     val leftPane: PaneState = PaneState(),
     val rightPane: PaneState = PaneState(),
@@ -138,4 +147,44 @@ fun stepUpLocalPath(path: String): String? {
     if (normalized == "/") return null
     val idx = normalized.lastIndexOf('/')
     return if (idx <= 0) "/" else normalized.substring(0, idx)
+}
+
+enum class DiffBadge(val label: String) {
+    ONLY_HERE("独有"),
+    NEWER("较新")
+}
+
+fun computePaneDiffBadges(thisPane: PaneState, otherPane: PaneState): Map<String, DiffBadge> {
+    val otherMap: Map<String, Pair<Long, Long>> = when (otherPane.mode) {
+        is PaneMode.LocalDir, is PaneMode.LocalCategory ->
+            otherPane.localItems.associate { it.name.lowercase() to (it.lastModified to it.sizeBytes) }
+        is PaneMode.RemoteDir ->
+            otherPane.remoteEntries.associate { it.name.lowercase() to (it.lastModified to it.sizeBytes) }
+        else -> return emptyMap()
+    }
+    val result = HashMap<String, DiffBadge>()
+    when (thisPane.mode) {
+        is PaneMode.LocalDir, is PaneMode.LocalCategory -> {
+            for (item in thisPane.localItems) {
+                val peer = otherMap[item.name.lowercase()]
+                if (peer == null) {
+                    result[item.path] = DiffBadge.ONLY_HERE
+                } else if (!item.isDirectory && item.lastModified > peer.first + 2000L && peer.first > 0L) {
+                    result[item.path] = DiffBadge.NEWER
+                }
+            }
+        }
+        is PaneMode.RemoteDir -> {
+            for (entry in thisPane.remoteEntries) {
+                val peer = otherMap[entry.name.lowercase()]
+                if (peer == null) {
+                    result[entry.remotePath] = DiffBadge.ONLY_HERE
+                } else if (!entry.isDirectory && entry.lastModified > peer.first + 2000L && peer.first > 0L) {
+                    result[entry.remotePath] = DiffBadge.NEWER
+                }
+            }
+        }
+        else -> Unit
+    }
+    return result
 }

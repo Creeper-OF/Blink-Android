@@ -237,6 +237,16 @@ class AppSettingsStore(context: Context) {
         get() = prefs.getString(KEY_CLIPBOARD_ROOM, "").orEmpty()
         set(value) { prefs.edit().putString(KEY_CLIPBOARD_ROOM, value).apply() }
 
+    var homeTileOrder: List<String>
+        get() = prefs.getString(KEY_HOME_TILE_ORDER, "")
+            .orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        set(value) {
+            prefs.edit().putString(KEY_HOME_TILE_ORDER, value.joinToString(",")).apply()
+        }
+
     var phoneSharePort: Int
         get() = prefs.getInt(KEY_PHONE_SHARE_PORT, 52440).takeIf { it in 1..65535 } ?: 52440
         set(value) {
@@ -257,6 +267,7 @@ class AppSettingsStore(context: Context) {
         private const val KEY_CLIPBOARD_PORT = "clipboard_port"
         private const val KEY_CLIPBOARD_ROOM = "clipboard_room_key"
         private const val KEY_PHONE_SHARE_PORT = "phone_share_port"
+        private const val KEY_HOME_TILE_ORDER = "home_tile_order_v1"
 
         fun queryStorageSpace(dir: File): StorageSpaceInfo {
             return runCatching {

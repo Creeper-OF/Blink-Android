@@ -23,6 +23,9 @@ import com.creeperof.blink.data.SavedPeerStore
 import com.creeperof.blink.data.SortField
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.ViewLayoutMode
+import com.creeperof.blink.data.ZipArchiveBrowser
+import com.creeperof.blink.data.ZipVirtualEntry
+import com.creeperof.blink.ui.components.BatchRenameEntry
 import com.creeperof.blink.protocol.BlinkNfsClient
 import com.creeperof.blink.protocol.BlinkRemoteException
 import com.creeperof.blink.protocol.BlinkSftpClient
@@ -64,6 +67,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         WorkspaceUiState(
             leftPane = PaneState(mode = PaneMode.Home, viewPrefs = settingsStore.globalViewPrefs()),
             rightPane = PaneState(mode = PaneMode.Home, viewPrefs = settingsStore.globalViewPrefs()),
+            homeTileOrder = settingsStore.homeTileOrder,
             showSystemStorage = settingsStore.showSystemStorage,
             showHiddenFiles = settingsStore.showHiddenFiles,
             themeMode = settingsStore.themeMode,
@@ -182,6 +186,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             } else {
                 state.copy(
                     isDualPane = false,
+                    isDiffMode = false,
                     activePane = PaneId.LEFT,
                     searchQuery = ""
                 )
@@ -270,6 +275,48 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         prewarmMediaCategories()
         refreshPane(PaneId.LEFT, silent = true)
         if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
+    }
+
+    fun toggleDiffMode() {
+        _uiState.update { st ->
+            if (!st.isDualPane) st.copy(isDiffMode = false)
+            else st.copy(
+                isDiffMode = !st.isDiffMode,
+                message = if (!st.isDiffMode) "已开启双窗口差异对比（高亮独有/较新文件）" else "已关闭差异对比"
+            )
+        }
+    }
+
+    private fun currentEffectiveHomeOrder(): List<String> {
+        val defaultOrder = listOf("main_storage", "system_root", "download", "image", "audio", "video", "document", "apk", "recent", "cloud", "remote")
+        val saved = _uiState.value.homeTileOrder
+        if (saved.isEmpty()) return defaultOrder
+        return (saved + defaultOrder).distinct()
+    }
+
+    fun moveHomeTile(tileId: String, delta: Int) {
+        val list = currentEffectiveHomeOrder().toMutableList()
+        val idx = list.indexOf(tileId)
+        val target = (idx + delta).coerceIn(0, list.lastIndex)
+        if (idx < 0 || idx == target) return
+        list.removeAt(idx)
+        list.add(target, tileId)
+        settingsStore.homeTileOrder = list
+        _uiState.update { it.copy(homeTileOrder = list) }
+    }
+
+    fun pinHomeTileToTop(tileId: String) {
+        val list = currentEffectiveHomeOrder().toMutableList()
+        if (list.remove(tileId)) {
+            list.add(0, tileId)
+            settingsStore.homeTileOrder = list
+            _uiState.update { it.copy(homeTileOrder = list, message = "已置顶该主页卡片") }
+        }
+    }
+
+    fun resetHomeTileOrder() {
+        settingsStore.homeTileOrder = emptyList()
+        _uiState.update { it.copy(homeTileOrder = emptyList(), message = "已恢复主页卡片默认顺序") }
     }
 
     fun swapPanes() {
@@ -371,6 +418,47 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         refreshPane(paneId)
+    }
+
+    fun openZipArchive(zipPath: String, innerPath: String = "", paneId: PaneId = _uiState.value.activePane) {
+        setActivePane(paneId)
+        updatePane(paneId) {
+            it.copy(
+                mode = PaneMode.LocalZip(zipPath, innerPath),
+                openedCategoryFolderPath = null,
+                selectedKeys = emptySet(),
+                error = null,
+                needsAuth = false
+            )
+        }
+        refreshPane(paneId)
+    }
+
+    suspend fun extractZipEntryToCache(zipPath: String, entry: ZipVirtualEntry): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cacheRoot = File(getApplication<Application>().cacheDir, "blink_zip_preview").apply { mkdirs() }
+            val safeKey = "${zipPath}_${entry.entryPath}".hashCode().toUInt().toString(16)
+            val dest = File(cacheRoot, "${safeKey}_${entry.name}")
+            ZipArchiveBrowser.extractEntryToFile(File(zipPath), entry.entryPath, dest)
+        }
+    }
+
+    fun extractSelectedZipEntries(paneId: PaneId = _uiState.value.activePane) {
+        val pane = _uiState.value.pane(paneId)
+        val mode = pane.mode as? PaneMode.LocalZip ?: return
+        val selected = pane.selectedKeys
+        if (selected.isEmpty()) return
+        val zipFile = File(mode.zipPath)
+        val destDir = File(zipFile.parentFile ?: File(internalStoragePath), zipFile.nameWithoutExtension)
+        viewModelScope.launch {
+            runCatching { ZipArchiveBrowser.extractSelectedEntries(zipFile, selected, destDir) }.fold(
+                onSuccess = { count ->
+                    clearSelection(paneId)
+                    showMessage("已提取 $count 个文件到 ${destDir.name}/")
+                },
+                onFailure = { showMessage(it.message ?: "提取失败") }
+            )
+        }
     }
 
     fun openCategory(category: FileCategory, paneId: PaneId = _uiState.value.activePane) {
@@ -502,6 +590,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 } else {
                     val parent = mode.remotePath.substringBeforeLast('/', "").ifEmpty { "/" }
                     openRemotePeer(mode.peer, parent, paneId, fromHub = mode.fromHub)
+                }
+                true
+            }
+            is PaneMode.LocalZip -> {
+                val up = ZipArchiveBrowser.stepUpInnerDir(mode.innerPath)
+                if (up != null) {
+                    openZipArchive(mode.zipPath, up, paneId)
+                } else {
+                    val parentDir = File(mode.zipPath).parentFile?.absolutePath ?: internalStoragePath
+                    openLocalDir(parentDir, paneId)
                 }
                 true
             }
@@ -707,6 +805,26 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
             }
+            is PaneMode.LocalZip -> {
+                viewModelScope.launch {
+                    if (!silent || pane.zipEntries.isEmpty()) {
+                        updatePane(paneId) { it.copy(isLoading = true, error = null) }
+                    }
+                    val res = runCatching { ZipArchiveBrowser.listZipDirectory(File(mode.zipPath), mode.innerPath) }
+                    res.fold(
+                        onSuccess = { list ->
+                            updatePane(paneId) {
+                                if (it.mode == mode) {
+                                    it.copy(zipEntries = list, isLoading = false, error = null, selectedKeys = emptySet())
+                                } else it
+                            }
+                        },
+                        onFailure = { err ->
+                            updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "无法读取压缩包") }
+                        }
+                    )
+                }
+            }
             is PaneMode.RemoteDir -> {
                 val cacheKey = remoteCacheKey(mode.peer.id, mode.remotePath)
                 val cached = remoteDirCache[cacheKey]
@@ -864,6 +982,66 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearSelection(paneId: PaneId = _uiState.value.activePane) {
         updatePane(paneId) { it.copy(selectedKeys = emptySet()) }
+    }
+
+    fun selectAllInActivePane() {
+        val paneId = _uiState.value.activePane
+        val pane = _uiState.value.pane(paneId)
+        val allKeys: Set<String> = when (pane.mode) {
+            is PaneMode.LocalDir, is PaneMode.LocalCategory -> pane.localItems.map { it.path }.toSet()
+            is PaneMode.LocalZip -> pane.zipEntries.map { it.entryPath }.toSet()
+            is PaneMode.RemoteDir -> pane.remoteEntries.map { it.remotePath }.toSet()
+            else -> emptySet()
+        }
+        if (allKeys.isNotEmpty()) {
+            updatePane(paneId) { it.copy(selectedKeys = allKeys) }
+        }
+    }
+
+    fun invertSelectionInActivePane() {
+        val paneId = _uiState.value.activePane
+        val pane = _uiState.value.pane(paneId)
+        val allKeys: Set<String> = when (pane.mode) {
+            is PaneMode.LocalDir, is PaneMode.LocalCategory -> pane.localItems.map { it.path }.toSet()
+            is PaneMode.LocalZip -> pane.zipEntries.map { it.entryPath }.toSet()
+            is PaneMode.RemoteDir -> pane.remoteEntries.map { it.remotePath }.toSet()
+            else -> emptySet()
+        }
+        if (allKeys.isNotEmpty()) {
+            updatePane(paneId) { it.copy(selectedKeys = allKeys - it.selectedKeys) }
+        }
+    }
+
+    fun batchRenameLocalFiles(plan: List<BatchRenameEntry>, paneId: PaneId = _uiState.value.activePane) {
+        viewModelScope.launch {
+            var renamedCount = 0
+            val renamedMap = HashMap<String, LocalFileItem>()
+            runCatching {
+                for (entry in plan) {
+                    if (entry.newName == entry.source.name) continue
+                    val renamed = localRepo.renameFile(entry.source, entry.newName)
+                    renamedMap[entry.source.absolutePath] = LocalFileItem.fromFile(renamed)
+                    renamedCount++
+                }
+            }.fold(
+                onSuccess = {
+                    invalidateMediaCaches()
+                    updatePane(paneId) { pane ->
+                        val replaced = pane.localItems.map { renamedMap[it.path] ?: it }
+                        pane.copy(
+                            localItems = LocalFileRepository.sortItems(replaced, pane.viewPrefs.sortSpec),
+                            selectedKeys = emptySet()
+                        )
+                    }
+                    showMessage("已批量重命名 $renamedCount 项")
+                    refreshPane(paneId, silent = true)
+                },
+                onFailure = { err ->
+                    showMessage("批量重命名中断（已完成 $renamedCount 项）：${err.message}")
+                    refreshPane(paneId, silent = true)
+                }
+            )
+        }
     }
 
     fun createFolderInActivePane(name: String) {

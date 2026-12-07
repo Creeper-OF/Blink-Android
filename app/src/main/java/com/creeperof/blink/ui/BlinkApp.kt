@@ -49,6 +49,10 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.CompareArrows
+import androidx.compose.material.icons.rounded.Flip
+import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
@@ -125,7 +129,9 @@ import com.creeperof.blink.ui.components.PeerReorderDialog
 import com.creeperof.blink.ui.components.PhoneShareDialog
 import com.creeperof.blink.ui.components.TextInputDialog
 import com.creeperof.blink.ui.components.TransferBanner
+import com.creeperof.blink.ui.components.BatchRenameDialog
 import com.creeperof.blink.ui.components.ViewOptionsDialog
+import com.creeperof.blink.ui.workspace.computePaneDiffBadges
 import com.creeperof.blink.ui.viewer.MediaViewerPayload
 import com.creeperof.blink.ui.viewer.MediaViewerScreen
 import com.creeperof.blink.ui.viewer.TextEditorScreen
@@ -170,6 +176,8 @@ fun BlinkApp(
     var textEditorFile by remember { mutableStateOf<File?>(null) }
     var remoteEditSession by remember { mutableStateOf<RemoteEditSession?>(null) }
     var renameRemoteTarget by remember { mutableStateOf<WebDavEntry?>(null) }
+    var batchRenameFiles by remember { mutableStateOf<List<File>?>(null) }
+    var reorderHomeTileId by remember { mutableStateOf<String?>(null) }
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -333,33 +341,54 @@ fun BlinkApp(
                                 }
                             }
 
-                            if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.LocalCategory) {
-                                if (activePaneState.selectedKeys.size == 1) {
-                                    val singleFile = activePaneState.localItems
-                                        .firstOrNull { it.path in activePaneState.selectedKeys }?.file
-                                    IconButton(onClick = { propertiesTarget = singleFile }) {
-                                        Icon(Icons.Rounded.Info, contentDescription = "属性")
-                                    }
-                                    IconButton(onClick = { renameTarget = singleFile }) {
-                                        Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
-                                    }
-                                }
-                                IconButton(onClick = {
-                                    val files = activePaneState.localItems
-                                        .filter { it.path in activePaneState.selectedKeys && !it.isDirectory }
-                                        .map { it.file }
-                                    if (files.isNotEmpty()) shareLocalFiles(context, files)
-                                }) {
-                                    Icon(Icons.Rounded.Share, contentDescription = "分享")
-                                }
-                                if (activePaneState.mode is PaneMode.LocalDir) {
-                                    IconButton(onClick = { showZipDialog = true }) {
-                                        Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
-                                    }
-                                }
+                            IconButton(onClick = { viewModel.selectAllInActivePane() }) {
+                                Icon(Icons.Rounded.SelectAll, contentDescription = "全选")
                             }
-                            IconButton(onClick = { showDeleteConfirm = true }) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "删除")
+                            IconButton(onClick = { viewModel.invertSelectionInActivePane() }) {
+                                Icon(Icons.Rounded.Flip, contentDescription = "反选")
+                            }
+                            if (activePaneState.mode is PaneMode.LocalZip) {
+                                IconButton(onClick = { viewModel.extractSelectedZipEntries(state.activePane) }) {
+                                    Icon(Icons.Rounded.Unarchive, contentDescription = "提取选中")
+                                }
+                            } else {
+                                if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.LocalCategory) {
+                                    if (activePaneState.selectedKeys.size == 1) {
+                                        val singleFile = activePaneState.localItems
+                                            .firstOrNull { it.path in activePaneState.selectedKeys }?.file
+                                        IconButton(onClick = { propertiesTarget = singleFile }) {
+                                            Icon(Icons.Rounded.Info, contentDescription = "属性")
+                                        }
+                                        IconButton(onClick = { renameTarget = singleFile }) {
+                                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
+                                        }
+                                    } else if (activePaneState.selectedKeys.size >= 2) {
+                                        IconButton(onClick = {
+                                            val targets = activePaneState.localItems
+                                                .filter { it.path in activePaneState.selectedKeys }
+                                                .map { it.file }
+                                            if (targets.isNotEmpty()) batchRenameFiles = targets
+                                        }) {
+                                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "批量重命名")
+                                        }
+                                    }
+                                    IconButton(onClick = {
+                                        val files = activePaneState.localItems
+                                            .filter { it.path in activePaneState.selectedKeys && !it.isDirectory }
+                                            .map { it.file }
+                                        if (files.isNotEmpty()) shareLocalFiles(context, files)
+                                    }) {
+                                        Icon(Icons.Rounded.Share, contentDescription = "分享")
+                                    }
+                                    if (activePaneState.mode is PaneMode.LocalDir) {
+                                        IconButton(onClick = { showZipDialog = true }) {
+                                            Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
+                                        }
+                                    }
+                                }
+                                IconButton(onClick = { showDeleteConfirm = true }) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "删除")
+                                }
                             }
                         }
                     )
@@ -419,6 +448,16 @@ fun BlinkApp(
                                             viewModel.toggleDualPane()
                                         }
                                     )
+                                    if (state.isDualPane) {
+                                        DropdownMenuItem(
+                                            text = { Text(if (state.isDiffMode) "关闭差异对比" else "双窗口差异对比") },
+                                            leadingIcon = { Icon(Icons.Rounded.CompareArrows, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.toggleDiffMode()
+                                            }
+                                        )
+                                    }
                                     if (activePaneState.mode is PaneMode.LocalDir) {
                                         DropdownMenuItem(
                                             text = { Text("收藏当前目录") },
@@ -619,6 +658,7 @@ fun BlinkApp(
                                 onRemoteRename = { renameRemoteTarget = it },
                                 onRemoteDelete = { singleDeleteRemote = it },
                                 onOpenRemoteTextEditor = { remoteEditSession = it },
+                                onLongPressHomeTile = { reorderHomeTileId = it },
                                 modifier = Modifier.weight(1f).fillMaxHeight()
                             )
                             VerticalDivider(thickness = 1.dp)
@@ -636,6 +676,7 @@ fun BlinkApp(
                                 onRemoteRename = { renameRemoteTarget = it },
                                 onRemoteDelete = { singleDeleteRemote = it },
                                 onOpenRemoteTextEditor = { remoteEditSession = it },
+                                onLongPressHomeTile = { reorderHomeTileId = it },
                                 modifier = Modifier.weight(1f).fillMaxHeight()
                             )
                         }
@@ -654,6 +695,7 @@ fun BlinkApp(
                             onRemoteRename = { renameRemoteTarget = it },
                                 onRemoteDelete = { singleDeleteRemote = it },
                                 onOpenRemoteTextEditor = { remoteEditSession = it },
+                                onLongPressHomeTile = { reorderHomeTileId = it },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -824,6 +866,35 @@ fun BlinkApp(
         )
     }
 
+    batchRenameFiles?.let { files ->
+        BatchRenameDialog(
+            files = files,
+            onDismiss = { batchRenameFiles = null },
+            onConfirm = { plan ->
+                batchRenameFiles = null
+                viewModel.batchRenameLocalFiles(plan, state.activePane)
+            }
+        )
+    }
+
+    reorderHomeTileId?.let { tileId ->
+        AlertDialog(
+            onDismissRequest = { reorderHomeTileId = null },
+            title = { Text("调整主页卡片顺序") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = { viewModel.moveHomeTile(tileId, -1); reorderHomeTileId = null }) { Text("向前移动一位") }
+                    TextButton(onClick = { viewModel.moveHomeTile(tileId, +1); reorderHomeTileId = null }) { Text("向后移动一位") }
+                    TextButton(onClick = { viewModel.pinHomeTileToTop(tileId); reorderHomeTileId = null }) { Text("置顶到首位") }
+                    TextButton(onClick = { viewModel.resetHomeTileOrder(); reorderHomeTileId = null }) { Text("恢复默认顺序") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { reorderHomeTileId = null }) { Text("关闭") }
+            }
+        )
+    }
+
     if (showZipDialog) {
         TextInputDialog(
             title = "压缩为 ZIP",
@@ -910,6 +981,7 @@ private fun PaneSlot(
     onRemoteRename: (WebDavEntry) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
     onOpenRemoteTextEditor: (RemoteEditSession) -> Unit,
+    onLongPressHomeTile: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -1088,6 +1160,53 @@ private fun PaneSlot(
         onRemoteRename = onRemoteRename,
         onRemoteDelete = onRemoteDelete,
         onSelectKeys = { keys -> viewModel.setSelectedKeys(paneId, keys) },
+        homeTileOrder = state.homeTileOrder,
+        onLongPressHomeTile = onLongPressHomeTile,
+        diffBadges = if (state.isDualPane && state.isDiffMode) {
+            computePaneDiffBadges(pane, state.pane(paneId.opposite()))
+        } else emptyMap(),
+        onZipEntryClick = { entry ->
+            if (pane.isSelectionMode) {
+                viewModel.toggleSelection(paneId, entry.entryPath)
+            } else {
+                val zipMode = pane.mode as? PaneMode.LocalZip ?: return@PaneContentView
+                if (entry.isDirectory) {
+                    viewModel.openZipArchive(zipMode.zipPath, entry.entryPath, paneId)
+                } else {
+                    paneScope.launch {
+                        val res = viewModel.extractZipEntryToCache(zipMode.zipPath, entry)
+                        res.fold(
+                            onSuccess = { extracted ->
+                                when {
+                                    isEditableTextFile(extracted) -> onOpenTextEditor(extracted)
+                                    entry.isImage || entry.isVideo || entry.isAudio -> onOpenMedia(
+                                        MediaViewerPayload(
+                                            title = entry.name,
+                                            localFile = extracted,
+                                            isVideo = entry.isVideo,
+                                            isAudio = entry.isAudio
+                                        )
+                                    )
+                                    else -> {
+                                        runCatching {
+                                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", extracted)
+                                            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(entry.extension) ?: "*/*"
+                                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(uri, mime)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "打开方式"))
+                                        }
+                                    }
+                                }
+                            },
+                            onFailure = { err -> Toast.makeText(context, "提取预览失败：${err.message}", Toast.LENGTH_SHORT).show() }
+                        )
+                    }
+                }
+            }
+        },
+        onZipEntryLongClick = { entry -> viewModel.toggleSelection(paneId, entry.entryPath) },
         remoteThumbProvider = { entry ->
             val remoteMode = pane.mode as? PaneMode.RemoteDir
             if (remoteMode != null && entry.isImage) {
@@ -1317,6 +1436,7 @@ private fun handleLocalOpen(
 ) {
     when {
         item.isDirectory -> viewModel.openLocalDir(item.path, paneId)
+        item.isZip -> viewModel.openZipArchive(item.path, "", paneId)
         isEditableTextFile(item.file) -> onOpenTextEditor(item.file)
         item.isImage || item.isVideo || item.isAudio -> {
             if (item.isImage) {
