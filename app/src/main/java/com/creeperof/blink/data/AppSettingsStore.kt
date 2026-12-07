@@ -122,30 +122,42 @@ class AppSettingsStore(context: Context) {
         showHiddenFiles = showHiddenFiles
     )
 
+    @Volatile private var cachedExactOverrides: Map<String, FolderViewPrefs>? = null
+    @Volatile private var cachedSubtreeOverrides: Map<String, FolderViewPrefs>? = null
+
+    private fun getExactOverrides(): Map<String, FolderViewPrefs> =
+        cachedExactOverrides ?: loadPrefsMap(KEY_EXACT_VIEW_OVERRIDES).also { cachedExactOverrides = it }
+
+    private fun getSubtreeOverrides(): Map<String, FolderViewPrefs> =
+        cachedSubtreeOverrides ?: loadPrefsMap(KEY_SUBTREE_VIEW_OVERRIDES).also { cachedSubtreeOverrides = it }
+
     fun resolveViewPrefs(scopeKey: String): FolderViewPrefs {
         return ViewPrefsResolver.resolve(
             scopeKey = scopeKey,
             globalDefault = globalViewPrefs(),
-            exactOverrides = loadPrefsMap(KEY_EXACT_VIEW_OVERRIDES),
-            subtreeOverrides = loadPrefsMap(KEY_SUBTREE_VIEW_OVERRIDES)
+            exactOverrides = getExactOverrides(),
+            subtreeOverrides = getSubtreeOverrides()
         )
     }
 
     fun applyViewPrefs(scopeKey: String, folderPrefs: FolderViewPrefs, scope: ViewApplyScope) {
         when (scope) {
             ViewApplyScope.CURRENT_ONLY -> {
-                val exact = loadPrefsMap(KEY_EXACT_VIEW_OVERRIDES).toMutableMap()
+                val exact = getExactOverrides().toMutableMap()
                 exact[scopeKey] = folderPrefs
+                cachedExactOverrides = exact
                 savePrefsMap(KEY_EXACT_VIEW_OVERRIDES, exact)
             }
             ViewApplyScope.CURRENT_AND_SUBFOLDERS -> {
-                val exact = loadPrefsMap(KEY_EXACT_VIEW_OVERRIDES).toMutableMap()
+                val exact = getExactOverrides().toMutableMap()
                 exact.keys.removeIf { ViewPrefsResolver.isUnderPrefix(it, scopeKey) }
+                cachedExactOverrides = exact
                 savePrefsMap(KEY_EXACT_VIEW_OVERRIDES, exact)
 
-                val subtree = loadPrefsMap(KEY_SUBTREE_VIEW_OVERRIDES).toMutableMap()
+                val subtree = getSubtreeOverrides().toMutableMap()
                 subtree.keys.removeIf { ViewPrefsResolver.isUnderPrefix(it, scopeKey) }
                 subtree[scopeKey] = folderPrefs
+                cachedSubtreeOverrides = subtree
                 savePrefsMap(KEY_SUBTREE_VIEW_OVERRIDES, subtree)
             }
             ViewApplyScope.GLOBAL -> {
@@ -153,7 +165,8 @@ class AppSettingsStore(context: Context) {
                 gridColumns = folderPrefs.gridColumns
                 categoryGrouped = folderPrefs.categoryGrouped
                 sortSpec = folderPrefs.sortSpec
-                showHiddenFiles = folderPrefs.showHiddenFiles
+                cachedExactOverrides = emptyMap()
+                cachedSubtreeOverrides = emptyMap()
                 prefs.edit()
                     .remove(KEY_EXACT_VIEW_OVERRIDES)
                     .remove(KEY_SUBTREE_VIEW_OVERRIDES)

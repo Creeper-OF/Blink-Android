@@ -77,11 +77,11 @@ class LocalFileRepository(
      * - DOCUMENT / APK / ARCHIVE: MediaStore.Files SQL extension index + parent folder grouping
      */
     @Suppress("DEPRECATION")
-    suspend fun scanMediaCategoryBuckets(category: FileCategory): List<CategoryFolderGroup> = withContext(Dispatchers.IO) {
+    suspend fun scanMediaCategoryBuckets(category: FileCategory, showHidden: Boolean = false): List<CategoryFolderGroup> = withContext(Dispatchers.IO) {
         val ctx = context ?: return@withContext emptyList()
         val extSet = extensionsForFileCategory(category)
         if (extSet != null) {
-            val items = queryMediaStoreFilesByExtensions(ctx, extSet)
+            val items = queryMediaStoreFilesByExtensions(ctx, extSet, showHidden)
             return@withContext groupByParentFolder(items)
         }
         val uri = mediaUriForCategory(category) ?: return@withContext emptyList()
@@ -124,7 +124,7 @@ class LocalFileRepository(
 
                 while (cursor.moveToNext()) {
                     val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
-                    if (path.isNullOrBlank() || path.contains("/.")) continue
+                    if (path.isNullOrBlank() || (!showHidden && path.contains("/."))) continue
 
                     val rawBucketId = if (bucketIdIdx >= 0) cursor.getString(bucketIdIdx) else null
                     val parentPath = path.substringBeforeLast('/', "/")
@@ -190,7 +190,8 @@ class LocalFileRepository(
         category: FileCategory,
         bucketId: String?,
         folderPath: String,
-        sortSpec: SortSpec = SortSpec(SortField.TIME, ascending = false)
+        sortSpec: SortSpec = SortSpec(SortField.TIME, ascending = false),
+        showHidden: Boolean = false
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
         val ctx = context ?: return@withContext emptyList()
         val uri = mediaUriForCategory(category) ?: return@withContext emptyList()
@@ -239,7 +240,7 @@ class LocalFileRepository(
 
                 while (cursor.moveToNext()) {
                     val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
-                    if (path.isNullOrBlank() || path.contains("/.")) continue
+                    if (path.isNullOrBlank() || (!showHidden && path.contains("/."))) continue
                     if (bucketId.isNullOrBlank() && path.substringBeforeLast('/', "/") != folderPath) continue
 
                     val id = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
@@ -285,18 +286,18 @@ class LocalFileRepository(
             return@withContext scanRecentFiles(rootDir, showHidden = showHidden, maxResults = 150)
         }
 
-        // Unified Android MediaStore index for Images / Videos / Audio / Documents / APKs / Archives
-        if (context != null && !showHidden) {
+        // Unified Android MediaStore index for ALL categories regardless of showHidden (never fall back to slow FUSE disk walk!)
+        if (context != null) {
             val mediaUri = mediaUriForCategory(category)
             if (mediaUri != null) {
-                val fromMediaStore = queryMediaStoreCategory(context, mediaUri)
+                val fromMediaStore = queryMediaStoreCategory(context, mediaUri, showHidden)
                 if (fromMediaStore.isNotEmpty()) {
                     return@withContext sortItems(fromMediaStore, sortSpec)
                 }
             } else {
                 val extSet = extensionsForFileCategory(category)
                 if (extSet != null) {
-                    val fromMediaStore = queryMediaStoreFilesByExtensions(context, extSet)
+                    val fromMediaStore = queryMediaStoreFilesByExtensions(context, extSet, showHidden)
                     if (fromMediaStore.isNotEmpty()) {
                         return@withContext sortItems(fromMediaStore, sortSpec)
                     }
@@ -341,8 +342,8 @@ class LocalFileRepository(
         showHidden: Boolean = false,
         maxResults: Int = 150
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
-        if (context != null && !showHidden) {
-            val fromMediaStore = queryMediaStoreRecent(context, maxResults)
+        if (context != null) {
+            val fromMediaStore = queryMediaStoreRecent(context, maxResults, showHidden)
             if (fromMediaStore.isNotEmpty()) return@withContext fromMediaStore
         }
 
@@ -389,7 +390,7 @@ class LocalFileRepository(
     }
 
     @Suppress("DEPRECATION")
-    private fun queryMediaStoreFilesByExtensions(ctx: Context, extensions: Set<String>): List<LocalFileItem> {
+    private fun queryMediaStoreFilesByExtensions(ctx: Context, extensions: Set<String>, showHidden: Boolean = false): List<LocalFileItem> {
         if (extensions.isEmpty()) return emptyList()
         val uri = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(
@@ -420,14 +421,14 @@ class LocalFileRepository(
 
                 while (cursor.moveToNext()) {
                     val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
-                    if (path.isNullOrBlank() || path.contains("/.")) continue
+                    if (path.isNullOrBlank() || (!showHidden && path.contains("/."))) continue
                     if (path.contains("/Android/data/") || path.contains("/Android/obb/")) continue
 
                     val id = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
                     val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
                         ?.takeIf { it.isNotBlank() }
                         ?: path.substringAfterLast('/')
-                    if (name.startsWith(".")) continue
+                    if (!showHidden && name.startsWith(".")) continue
                     val ext = name.substringAfterLast('.', "").lowercase()
                     if (ext !in extensions) continue
 
@@ -451,7 +452,7 @@ class LocalFileRepository(
     }
 
     @Suppress("DEPRECATION")
-    private fun queryMediaStoreCategory(ctx: Context, uri: Uri): List<LocalFileItem> {
+    private fun queryMediaStoreCategory(ctx: Context, uri: Uri, showHidden: Boolean = false): List<LocalFileItem> {
         val isImageUri = uri == MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val isVisualUri = isImageUri || uri == MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         val projection = buildList {
@@ -487,7 +488,7 @@ class LocalFileRepository(
                 val orientIdx = if (isImageUri) cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION) else -1
                 while (cursor.moveToNext()) {
                     val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
-                    if (path.isNullOrBlank() || path.contains("/.")) continue
+                    if (path.isNullOrBlank() || (!showHidden && path.contains("/."))) continue
                     val id = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
                     val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
                         ?.takeIf { it.isNotBlank() }
@@ -517,7 +518,7 @@ class LocalFileRepository(
     }
 
     @Suppress("DEPRECATION")
-    private fun queryMediaStoreRecent(ctx: Context, maxResults: Int): List<LocalFileItem> {
+    private fun queryMediaStoreRecent(ctx: Context, maxResults: Int, showHidden: Boolean = false): List<LocalFileItem> {
         val uri = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
@@ -545,12 +546,12 @@ class LocalFileRepository(
                 val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
                 while (cursor.moveToNext() && result.size < maxResults) {
                     val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
-                    if (path.isNullOrBlank() || path.contains("/.")) continue
+                    if (path.isNullOrBlank() || (!showHidden && path.contains("/."))) continue
                     val id = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
                     val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null)
                         ?.takeIf { it.isNotBlank() }
                         ?: path.substringAfterLast('/')
-                    if (name.startsWith(".")) continue
+                    if (!showHidden && name.startsWith(".")) continue
                     val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
                     val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
                     val mediaType = if (typeIdx >= 0) cursor.getInt(typeIdx) else MediaStore.Files.FileColumns.MEDIA_TYPE_NONE
