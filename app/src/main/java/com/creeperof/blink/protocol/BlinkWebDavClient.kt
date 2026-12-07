@@ -107,6 +107,33 @@ class BlinkWebDavClient(
         }
     }
 
+    suspend fun renameEntry(
+        peer: LanPeer,
+        remotePath: String,
+        newName: String,
+        isDirectory: Boolean,
+        credentials: PeerCredentials? = null
+    ): String = withContext(Dispatchers.IO) {
+        val clean = newName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val normalized = WebDavXmlParser.normalizeDavPath(remotePath)
+        val parent = normalized.substringBeforeLast('/', "").ifEmpty { "/" }
+        val newRemotePath = joinRemotePath(parent, clean)
+        val srcUrl = buildDavUrl(peer, normalized, isDirectory = isDirectory)
+        val dstUrl = buildDavUrl(peer, newRemotePath, isDirectory = isDirectory)
+        val reqBuilder = Request.Builder()
+            .url(srcUrl)
+            .method("MOVE", null)
+            .header("Destination", dstUrl)
+            .header("Overwrite", "F")
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+        }
+        newRemotePath
+    }
+
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,
@@ -209,7 +236,7 @@ class BlinkWebDavClient(
         }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()

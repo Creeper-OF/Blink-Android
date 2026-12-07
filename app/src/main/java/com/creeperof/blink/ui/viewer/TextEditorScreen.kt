@@ -46,16 +46,22 @@ val EDITABLE_TEXT_EXTENSIONS = setOf(
     "html", "htm", "css", "sh", "bat", "ps1", "csv", "properties", "gradle", "toml"
 )
 
+fun isEditableTextName(name: String, sizeBytes: Long): Boolean {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return ext in EDITABLE_TEXT_EXTENSIONS && sizeBytes in 0L..MAX_INLINE_TEXT_BYTES
+}
+
 fun isEditableTextFile(file: File): Boolean {
     if (!file.isFile) return false
-    val ext = file.extension.lowercase()
-    return ext in EDITABLE_TEXT_EXTENSIONS && file.length() <= MAX_INLINE_TEXT_BYTES
+    return isEditableTextName(file.name, file.length())
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TextEditorScreen(
     file: File,
+    displayTitle: String? = null,
+    onAfterSave: (suspend () -> Result<Unit>)? = null,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -63,9 +69,11 @@ fun TextEditorScreen(
     var content by remember(file) { mutableStateOf("") }
     var original by remember(file) { mutableStateOf("") }
     var isLoading by remember(file) { mutableStateOf(true) }
+    var isSaving by remember(file) { mutableStateOf(false) }
     var loadError by remember(file) { mutableStateOf<String?>(null) }
 
     val isDirty = content != original
+    val titleText = displayTitle ?: file.name
 
     LaunchedEffect(file) {
         isLoading = true
@@ -94,7 +102,7 @@ fun TextEditorScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = if (isDirty) "${file.name} *" else file.name,
+                        text = if (isDirty) "$titleText *" else titleText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -106,21 +114,36 @@ fun TextEditorScreen(
                 },
                 actions = {
                     IconButton(
-                        enabled = !isLoading && loadError == null && isDirty,
+                        enabled = !isLoading && !isSaving && loadError == null && isDirty,
                         onClick = {
                             scope.launch {
-                                val res = withContext(Dispatchers.IO) {
+                                isSaving = true
+                                val localRes = withContext(Dispatchers.IO) {
                                     runCatching { file.writeText(content, Charsets.UTF_8) }
                                 }
-                                res.fold(
+                                localRes.fold(
                                     onSuccess = {
-                                        original = content
-                                        snackbar.showSnackbar("已保存")
+                                        if (onAfterSave != null) {
+                                            val syncRes = onAfterSave()
+                                            syncRes.fold(
+                                                onSuccess = {
+                                                    original = content
+                                                    snackbar.showSnackbar("已保存并同步到远端")
+                                                },
+                                                onFailure = { err ->
+                                                    snackbar.showSnackbar("本地已写，但同步远端失败：${err.message}")
+                                                }
+                                            )
+                                        } else {
+                                            original = content
+                                            snackbar.showSnackbar("已保存")
+                                        }
                                     },
                                     onFailure = {
                                         snackbar.showSnackbar("保存失败：${it.message}")
                                     }
                                 )
+                                isSaving = false
                             }
                         }
                     ) {

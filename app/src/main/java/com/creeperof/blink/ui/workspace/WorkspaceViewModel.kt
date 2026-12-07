@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -75,6 +76,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val mediaBucketCache = ConcurrentHashMap<FileCategory, List<CategoryFolderGroup>>()
     private val mediaFlatCache = ConcurrentHashMap<FileCategory, List<LocalFileItem>>()
+    private val remoteDirCache = ConcurrentHashMap<String, Pair<Long, List<WebDavEntry>>>()
+
+    private fun remoteCacheKey(peerId: String, remotePath: String): String = "$peerId|$remotePath"
+
+    private fun invalidateRemoteCache(peerId: String) {
+        val prefix = "$peerId|"
+        remoteDirCache.keys.removeIf { it.startsWith(prefix) }
+    }
 
     private var mediaObserverJob: Job? = null
 
@@ -627,29 +636,59 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             is PaneMode.RemoteDir -> {
-                viewModelScope.launch {
-                    if (!silent || pane.remoteEntries.isEmpty()) {
-                        updatePane(paneId) { it.copy(isLoading = true, error = null, needsAuth = false) }
+                val cacheKey = remoteCacheKey(mode.peer.id, mode.remotePath)
+                val cached = remoteDirCache[cacheKey]
+                val hasFreshCache = cached != null && (System.currentTimeMillis() - cached.first) <= 30_000L
+                if (hasFreshCache) {
+                    updatePane(paneId) {
+                        it.copy(
+                            remoteEntries = sortRemoteEntries(cached!!.second, state.sortSpec),
+                            isLoading = false,
+                            error = null,
+                            needsAuth = false
+                        )
                     }
+                } else if (!silent || pane.remoteEntries.isEmpty()) {
+                    updatePane(paneId) { it.copy(isLoading = true, error = null, needsAuth = false) }
+                }
+
+                viewModelScope.launch {
                     val creds = _uiState.value.pane(paneId).credentials
                     val res = runCatching {
-                        when (mode.peer.protocol) {
-                            RemoteProtocol.WEBDAV -> webDavClient.listDirectory(mode.peer, mode.remotePath, creds)
-                            RemoteProtocol.SFTP -> sftpClient.listDirectory(mode.peer, mode.remotePath, creds)
-                            RemoteProtocol.SMB -> smbClient.listDirectory(mode.peer, mode.remotePath, creds)
-                            RemoteProtocol.NFS -> nfsClient.listDirectory(mode.peer, mode.remotePath)
+                        withTimeout(15_000L) {
+                            when (mode.peer.protocol) {
+                                RemoteProtocol.WEBDAV -> webDavClient.listDirectory(mode.peer, mode.remotePath, creds)
+                                RemoteProtocol.SFTP -> sftpClient.listDirectory(mode.peer, mode.remotePath, creds)
+                                RemoteProtocol.SMB -> smbClient.listDirectory(mode.peer, mode.remotePath, creds)
+                                RemoteProtocol.NFS -> nfsClient.listDirectory(mode.peer, mode.remotePath)
+                            }
                         }
                     }
                     res.fold(
                         onSuccess = { list ->
                             if (creds != null) peerStore.saveCredentials(mode.peer.id, creds)
-                            updatePane(paneId) { it.copy(remoteEntries = sortRemoteEntries(list, state.sortSpec), isLoading = false, selectedKeys = emptySet()) }
+                            remoteDirCache[cacheKey] = System.currentTimeMillis() to list
+                            updatePane(paneId) {
+                                if (it.mode == mode) {
+                                    it.copy(
+                                        remoteEntries = sortRemoteEntries(list, _uiState.value.sortSpec),
+                                        isLoading = false,
+                                        error = null,
+                                        selectedKeys = emptySet()
+                                    )
+                                } else it
+                            }
                         },
                         onFailure = { err ->
                             if (err is BlinkRemoteException.AuthRequired) {
                                 updatePane(paneId) { it.copy(isLoading = false, needsAuth = true) }
-                            } else {
-                                updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "无法连接远端存储") }
+                            } else if (!hasFreshCache) {
+                                val friendly = if (err is kotlinx.coroutines.TimeoutCancellationException) {
+                                    "远端主机响应超时（15 秒），请检查局域网或主机状态"
+                                } else {
+                                    err.message ?: "无法连接远端存储"
+                                }
+                                updatePane(paneId) { it.copy(isLoading = false, error = friendly) }
                             }
                         }
                     )
@@ -772,6 +811,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }.fold(
                         onSuccess = {
+                            invalidateRemoteCache(mode.peer.id)
                             showMessage("已在远端创建文件夹：$name")
                             refreshPane(paneId, silent = true)
                         },
@@ -802,6 +842,86 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 },
                 onFailure = { showMessage(it.message ?: "重命名失败") }
             )
+        }
+    }
+
+    fun renameRemoteEntry(entry: WebDavEntry, newName: String, paneId: PaneId = _uiState.value.activePane) {
+        val pane = _uiState.value.pane(paneId)
+        val mode = pane.mode as? PaneMode.RemoteDir ?: return
+        viewModelScope.launch {
+            runCatching {
+                when (mode.peer.protocol) {
+                    RemoteProtocol.WEBDAV -> webDavClient.renameEntry(mode.peer, entry.remotePath, newName, entry.isDirectory, pane.credentials)
+                    RemoteProtocol.SFTP -> sftpClient.renameEntry(mode.peer, entry.remotePath, newName, pane.credentials)
+                    RemoteProtocol.SMB -> smbClient.renameEntry(mode.peer, entry.remotePath, newName, entry.isDirectory, pane.credentials)
+                    RemoteProtocol.NFS -> nfsClient.renameEntry(mode.peer, entry.remotePath, newName)
+                }
+            }.fold(
+                onSuccess = { newRemotePath ->
+                    invalidateRemoteCache(mode.peer.id)
+                    val cleanName = newName.trim().replace('/', '_').replace('\\', '_')
+                    updatePane(paneId) { cur ->
+                        val updated = cur.remoteEntries.map {
+                            if (it.remotePath == entry.remotePath) it.copy(name = cleanName, remotePath = newRemotePath) else it
+                        }
+                        cur.copy(
+                            remoteEntries = sortRemoteEntries(updated, _uiState.value.sortSpec),
+                            selectedKeys = cur.selectedKeys - entry.remotePath
+                        )
+                    }
+                    showMessage("已重命名为 $cleanName")
+                    refreshPane(paneId, silent = true)
+                },
+                onFailure = { showMessage(it.message ?: "远端重命名失败") }
+            )
+        }
+    }
+
+    suspend fun downloadRemoteToCache(
+        peer: LanPeer,
+        entry: WebDavEntry,
+        credentials: PeerCredentials?,
+        subDir: String = "blink_remote_preview"
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cacheRoot = File(getApplication<Application>().cacheDir, subDir).apply { mkdirs() }
+            val safeKey = "${peer.id}_${entry.remotePath}".hashCode().toUInt().toString(16)
+            val destFile = File(cacheRoot, "${safeKey}_${entry.name}")
+            if (subDir == "blink_remote_preview" && destFile.exists() && entry.sizeBytes > 0L && destFile.length() == entry.sizeBytes) {
+                return@runCatching destFile
+            }
+            when (peer.protocol) {
+                RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, entry.remotePath, destFile, credentials)
+                RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, entry.remotePath, destFile, credentials)
+                RemoteProtocol.SMB -> smbClient.downloadFile(peer, entry.remotePath, destFile, credentials)
+                RemoteProtocol.NFS -> nfsClient.downloadFile(peer, entry.remotePath, destFile)
+            }
+            destFile
+        }
+    }
+
+    suspend fun uploadCachedFileToRemote(
+        peer: LanPeer,
+        remoteParentDir: String,
+        localFile: File,
+        remoteFileName: String,
+        credentials: PeerCredentials?
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val uploadFile = if (localFile.name == remoteFileName) {
+                localFile
+            } else {
+                val staged = File(localFile.parentFile, remoteFileName)
+                localFile.copyTo(staged, overwrite = true)
+                staged
+            }
+            when (peer.protocol) {
+                RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteParentDir, uploadFile, credentials)
+                RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteParentDir, uploadFile, credentials)
+                RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteParentDir, uploadFile, credentials)
+                RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteParentDir, uploadFile)
+            }
+            invalidateRemoteCache(peer.id)
         }
     }
 
@@ -846,6 +966,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                         }.onFailure { failed = it.message }
                     }
+                    invalidateRemoteCache(mode.peer.id)
                     if (failed == null) {
                         val removedPaths = targets.map { it.remotePath }.toSet()
                         updatePane(paneId) { cur ->
@@ -974,59 +1095,98 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 return
             }
             val files = srcPane.localItems
-                .filter { it.path in srcPane.selectedKeys && !it.isDirectory }
+                .filter { it.path in srcPane.selectedKeys }
                 .map { it.file }
             if (files.isEmpty()) {
-                showMessage("请选择本地文件进行上传")
+                showMessage("请选择本地文件或文件夹进行上传")
                 return
             }
             val app = getApplication<Application>()
             clearSelection(srcId)
             for (file in files) {
-                TransferManager.enqueueUpload(
-                    context = app,
-                    peer = dstMode.peer,
-                    remoteDirPath = dstMode.remotePath,
-                    localFile = file,
-                    credentials = dstPane.credentials
-                ) { res ->
-                    res.fold(
-                        onSuccess = {
-                            showMessage("已上传 ${file.name} 到 ${dstMode.peer.deviceName}")
-                            refreshPane(dstId, silent = true)
-                        },
-                        onFailure = { err -> showMessage(err.message ?: "上传失败") }
-                    )
+                if (file.isDirectory) {
+                    TransferManager.enqueueUploadDirectory(
+                        context = app,
+                        peer = dstMode.peer,
+                        remoteParentDirPath = dstMode.remotePath,
+                        localDir = file,
+                        credentials = dstPane.credentials
+                    ) { res ->
+                        res.fold(
+                            onSuccess = {
+                                invalidateRemoteCache(dstMode.peer.id)
+                                showMessage("已上传文件夹 ${file.name} 到 ${dstMode.peer.deviceName}")
+                                refreshPane(dstId, silent = true)
+                            },
+                            onFailure = { err -> showMessage(err.message ?: "目录上传失败") }
+                        )
+                    }
+                } else {
+                    TransferManager.enqueueUpload(
+                        context = app,
+                        peer = dstMode.peer,
+                        remoteDirPath = dstMode.remotePath,
+                        localFile = file,
+                        credentials = dstPane.credentials
+                    ) { res ->
+                        res.fold(
+                            onSuccess = {
+                                invalidateRemoteCache(dstMode.peer.id)
+                                showMessage("已上传 ${file.name} 到 ${dstMode.peer.deviceName}")
+                                refreshPane(dstId, silent = true)
+                            },
+                            onFailure = { err -> showMessage(err.message ?: "上传失败") }
+                        )
+                    }
                 }
             }
             return
         }
 
         if (srcMode is PaneMode.RemoteDir && dstMode is PaneMode.LocalDir) {
-            val entries = srcPane.remoteEntries.filter { it.remotePath in srcPane.selectedKeys && !it.isDirectory }
+            val entries = srcPane.remoteEntries.filter { it.remotePath in srcPane.selectedKeys }
             if (entries.isEmpty()) {
-                showMessage("请选择远端文件进行下载")
+                showMessage("请选择远端文件或文件夹进行下载")
                 return
             }
             val app = getApplication<Application>()
             clearSelection(srcId)
             for (entry in entries) {
-                val destFile = File(dstMode.path, entry.name)
-                TransferManager.enqueueDownload(
-                    context = app,
-                    peer = srcMode.peer,
-                    remotePath = entry.remotePath,
-                    fileName = entry.name,
-                    destFile = destFile,
-                    credentials = srcPane.credentials
-                ) { res ->
-                    res.fold(
-                        onSuccess = {
-                            showMessage("已下载 ${entry.name}")
-                            refreshPane(dstId, silent = true)
-                        },
-                        onFailure = { err -> showMessage(err.message ?: "下载失败") }
-                    )
+                if (entry.isDirectory) {
+                    TransferManager.enqueueDownloadDirectory(
+                        context = app,
+                        peer = srcMode.peer,
+                        remoteDirPath = entry.remotePath,
+                        folderName = entry.name,
+                        destParentDir = File(dstMode.path),
+                        credentials = srcPane.credentials
+                    ) { res ->
+                        res.fold(
+                            onSuccess = {
+                                showMessage("已下载文件夹 ${entry.name}")
+                                refreshPane(dstId, silent = true)
+                            },
+                            onFailure = { err -> showMessage(err.message ?: "目录下载失败") }
+                        )
+                    }
+                } else {
+                    val destFile = File(dstMode.path, entry.name)
+                    TransferManager.enqueueDownload(
+                        context = app,
+                        peer = srcMode.peer,
+                        remotePath = entry.remotePath,
+                        fileName = entry.name,
+                        destFile = destFile,
+                        credentials = srcPane.credentials
+                    ) { res ->
+                        res.fold(
+                            onSuccess = {
+                                showMessage("已下载 ${entry.name}")
+                                refreshPane(dstId, silent = true)
+                            },
+                            onFailure = { err -> showMessage(err.message ?: "下载失败") }
+                        )
+                    }
                 }
             }
             return
@@ -1043,18 +1203,34 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             "Blink"
         )
-        TransferManager.enqueueDownload(
-            context = app,
-            peer = mode.peer,
-            remotePath = entry.remotePath,
-            fileName = entry.name,
-            destFile = File(destDir, entry.name),
-            credentials = pane.credentials
-        ) { res ->
-            res.fold(
-                onSuccess = { showMessage("已下载到 Download/Blink/${entry.name}") },
-                onFailure = { err -> showMessage(err.message ?: "下载失败") }
-            )
+        if (entry.isDirectory) {
+            TransferManager.enqueueDownloadDirectory(
+                context = app,
+                peer = mode.peer,
+                remoteDirPath = entry.remotePath,
+                folderName = entry.name,
+                destParentDir = destDir,
+                credentials = pane.credentials
+            ) { res ->
+                res.fold(
+                    onSuccess = { showMessage("已下载文件夹到 Download/Blink/${entry.name}") },
+                    onFailure = { err -> showMessage(err.message ?: "目录下载失败") }
+                )
+            }
+        } else {
+            TransferManager.enqueueDownload(
+                context = app,
+                peer = mode.peer,
+                remotePath = entry.remotePath,
+                fileName = entry.name,
+                destFile = File(destDir, entry.name),
+                credentials = pane.credentials
+            ) { res ->
+                res.fold(
+                    onSuccess = { showMessage("已下载到 Download/Blink/${entry.name}") },
+                    onFailure = { err -> showMessage(err.message ?: "下载失败") }
+                )
+            }
         }
     }
 

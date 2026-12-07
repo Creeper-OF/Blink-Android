@@ -85,6 +85,45 @@ class BlinkSmbClient {
         }
     }
 
+    suspend fun renameEntry(
+        peer: LanPeer,
+        remotePath: String,
+        newName: String,
+        isDirectory: Boolean,
+        credentials: PeerCredentials?
+    ): String = withContext(Dispatchers.IO) {
+        val clean = newName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val oldNorm = BlinkSftpClient.normalizeSftpPath(remotePath)
+        val parent = oldNorm.substringBeforeLast('/', "").ifEmpty { "/" }
+        val newNorm = if (parent == "/") "/$clean" else "$parent/$clean"
+        val oldSmb = toSmbPath(oldNorm)
+        val newSmb = toSmbPath(newNorm)
+        withDiskShare(peer, credentials) { share ->
+            val entry = if (isDirectory) {
+                share.openDirectory(
+                    oldSmb,
+                    EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                )
+            } else {
+                share.openFile(
+                    oldSmb,
+                    EnumSet.of(AccessMask.DELETE, AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null
+                )
+            }
+            entry.use { it.rename(newSmb, false) }
+        }
+        newNorm
+    }
+
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,
@@ -185,8 +224,8 @@ class BlinkSmbClient {
             throw IOException("请在添加 SMB 存储时填写共享名（例如 Public 或 Movies）")
         }
         val config = SmbConfig.builder()
-            .withTimeout(15, TimeUnit.SECONDS)
-            .withSoTimeout(20, TimeUnit.SECONDS)
+            .withTimeout(10, TimeUnit.SECONDS)
+            .withSoTimeout(15, TimeUnit.SECONDS)
             .build()
 
         val auth = if (credentials == null || credentials.username.isBlank()) {

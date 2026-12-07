@@ -107,6 +107,7 @@ import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.ReleaseUpdateInfo
 import com.creeperof.blink.protocol.UpdateChecker
 import com.creeperof.blink.protocol.RemoteProtocol
@@ -128,6 +129,7 @@ import com.creeperof.blink.ui.viewer.MediaViewerPayload
 import com.creeperof.blink.ui.viewer.MediaViewerScreen
 import com.creeperof.blink.ui.viewer.TextEditorScreen
 import com.creeperof.blink.ui.viewer.isEditableTextFile
+import com.creeperof.blink.ui.viewer.isEditableTextName
 import com.creeperof.blink.ui.workspace.BlinkDrawerContent
 import com.creeperof.blink.ui.workspace.ClipboardOp
 import com.creeperof.blink.ui.workspace.PaneContentView
@@ -137,6 +139,14 @@ import com.creeperof.blink.ui.workspace.WorkspaceViewModel
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+
+private data class RemoteEditSession(
+    val localFile: File,
+    val peer: LanPeer,
+    val remoteParentDir: String,
+    val remoteFileName: String,
+    val credentials: PeerCredentials?
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -157,6 +167,8 @@ fun BlinkApp(
     var hasStoragePermission by remember { mutableStateOf(checkStoragePermission(context)) }
     var mediaPayload by remember { mutableStateOf<MediaViewerPayload?>(null) }
     var textEditorFile by remember { mutableStateOf<File?>(null) }
+    var remoteEditSession by remember { mutableStateOf<RemoteEditSession?>(null) }
+    var renameRemoteTarget by remember { mutableStateOf<WebDavEntry?>(null) }
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -213,7 +225,7 @@ fun BlinkApp(
     // 1. Close drawer if open
     // 2. Step up inside active pane (including / -> Home and Remote / -> Home)
     // 3. On Home: require 2 back swipes within 2 seconds to exit app
-    BackHandler(enabled = mediaPayload == null && textEditorFile == null) {
+    BackHandler(enabled = mediaPayload == null && textEditorFile == null && remoteEditSession == null) {
         when {
             drawerState.isOpen -> scope.launch { drawerState.close() }
             activePaneState.isSelectionMode || activePaneState.canStepUp -> viewModel.stepUp(state.activePane)
@@ -603,7 +615,9 @@ fun BlinkApp(
                                 onLocalRename = { renameTarget = it },
                                 onLocalDelete = { singleDeleteLocal = it },
                                 onLocalProperties = { propertiesTarget = it },
+                                onRemoteRename = { renameRemoteTarget = it },
                                 onRemoteDelete = { singleDeleteRemote = it },
+                                onOpenRemoteTextEditor = { remoteEditSession = it },
                                 modifier = Modifier.weight(1f).fillMaxHeight()
                             )
                             VerticalDivider(thickness = 1.dp)
@@ -618,7 +632,9 @@ fun BlinkApp(
                                 onLocalRename = { renameTarget = it },
                                 onLocalDelete = { singleDeleteLocal = it },
                                 onLocalProperties = { propertiesTarget = it },
+                                onRemoteRename = { renameRemoteTarget = it },
                                 onRemoteDelete = { singleDeleteRemote = it },
+                                onOpenRemoteTextEditor = { remoteEditSession = it },
                                 modifier = Modifier.weight(1f).fillMaxHeight()
                             )
                         }
@@ -634,7 +650,9 @@ fun BlinkApp(
                             onLocalRename = { renameTarget = it },
                             onLocalDelete = { singleDeleteLocal = it },
                             onLocalProperties = { propertiesTarget = it },
-                            onRemoteDelete = { singleDeleteRemote = it },
+                            onRemoteRename = { renameRemoteTarget = it },
+                                onRemoteDelete = { singleDeleteRemote = it },
+                                onOpenRemoteTextEditor = { remoteEditSession = it },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -655,6 +673,26 @@ fun BlinkApp(
             file = editingFile,
             onBack = {
                 textEditorFile = null
+                viewModel.refreshPane(state.activePane, silent = true)
+            }
+        )
+    }
+
+    remoteEditSession?.let { session ->
+        TextEditorScreen(
+            file = session.localFile,
+            displayTitle = "${session.remoteFileName}（远端）",
+            onAfterSave = {
+                viewModel.uploadCachedFileToRemote(
+                    peer = session.peer,
+                    remoteParentDir = session.remoteParentDir,
+                    localFile = session.localFile,
+                    remoteFileName = session.remoteFileName,
+                    credentials = session.credentials
+                )
+            },
+            onBack = {
+                remoteEditSession = null
                 viewModel.refreshPane(state.activePane, silent = true)
             }
         )
@@ -769,6 +807,19 @@ fun BlinkApp(
         )
     }
 
+    renameRemoteTarget?.let { target ->
+        TextInputDialog(
+            title = "远端重命名",
+            label = "新名称",
+            initialValue = target.name,
+            onDismiss = { renameRemoteTarget = null },
+            onConfirm = { newName ->
+                renameRemoteTarget = null
+                viewModel.renameRemoteEntry(target, newName, state.activePane)
+            }
+        )
+    }
+
     if (showZipDialog) {
         TextInputDialog(
             title = "压缩为 ZIP",
@@ -852,12 +903,15 @@ private fun PaneSlot(
     onLocalRename: (File) -> Unit,
     onLocalDelete: (File) -> Unit,
     onLocalProperties: (File) -> Unit,
+    onRemoteRename: (WebDavEntry) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
+    onOpenRemoteTextEditor: (RemoteEditSession) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsState()
     val pane = state.pane(paneId)
     val isActive = state.activePane == paneId
+    val paneScope = rememberCoroutineScope()
 
     PaneContentView(
         paneId = paneId,
@@ -908,6 +962,34 @@ private fun PaneSlot(
                 val remoteMode = pane.mode as? PaneMode.RemoteDir ?: return@PaneContentView
                 when {
                     entry.isDirectory -> viewModel.openRemotePeer(remoteMode.peer, entry.remotePath, paneId, fromHub = remoteMode.fromHub)
+                    !entry.isDirectory && isEditableTextName(entry.name, entry.sizeBytes) -> {
+                        paneScope.launch {
+                            Toast.makeText(context, "正在载入远端文本…", Toast.LENGTH_SHORT).show()
+                            val res = viewModel.downloadRemoteToCache(
+                                peer = remoteMode.peer,
+                                entry = entry,
+                                credentials = pane.credentials,
+                                subDir = "blink_remote_edit"
+                            )
+                            res.fold(
+                                onSuccess = { localTemp ->
+                                    val parentDir = entry.remotePath.substringBeforeLast('/', "").ifEmpty { "/" }
+                                    onOpenRemoteTextEditor(
+                                        RemoteEditSession(
+                                            localFile = localTemp,
+                                            peer = remoteMode.peer,
+                                            remoteParentDir = parentDir,
+                                            remoteFileName = entry.name,
+                                            credentials = pane.credentials
+                                        )
+                                    )
+                                },
+                                onFailure = { err ->
+                                    Toast.makeText(context, "载入失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
+                    }
                     remoteMode.peer.protocol == RemoteProtocol.WEBDAV &&
                         (entry.isImage || entry.isVideo || entry.isAudio) -> {
                         val authHeader = viewModel.buildAuthHeader(pane.credentials)
@@ -942,13 +1024,46 @@ private fun PaneSlot(
                             )
                         }
                     }
+                    !entry.isDirectory && (entry.isImage || entry.isVideo || entry.isAudio) -> {
+                        paneScope.launch {
+                            Toast.makeText(context, "正在缓冲远端媒体…", Toast.LENGTH_SHORT).show()
+                            val res = viewModel.downloadRemoteToCache(
+                                peer = remoteMode.peer,
+                                entry = entry,
+                                credentials = pane.credentials,
+                                subDir = "blink_remote_preview"
+                            )
+                            res.fold(
+                                onSuccess = { localTemp ->
+                                    onOpenMedia(
+                                        MediaViewerPayload(
+                                            title = entry.name,
+                                            localFile = localTemp,
+                                            isVideo = entry.isVideo,
+                                            isAudio = entry.isAudio
+                                        )
+                                    )
+                                },
+                                onFailure = { err ->
+                                    Toast.makeText(context, "缓冲失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
+                    }
                     else -> viewModel.downloadRemoteEntryToDefaultDir(paneId, entry)
                 }
             }
         },
         onRemoteEntryLongClick = { entry -> viewModel.toggleSelection(paneId, entry.remotePath) },
         onRemoteDownload = { viewModel.downloadRemoteEntryToDefaultDir(paneId, it) },
+        onRemoteRename = onRemoteRename,
         onRemoteDelete = onRemoteDelete,
+        remoteThumbProvider = { entry ->
+            val remoteMode = pane.mode as? PaneMode.RemoteDir
+            if (remoteMode != null && remoteMode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) {
+                viewModel.buildRemoteMediaUrl(remoteMode.peer, entry) to viewModel.buildAuthHeader(pane.credentials)
+            } else null
+        },
         onRetry = { viewModel.refreshPane(paneId) },
         modifier = modifier
     )

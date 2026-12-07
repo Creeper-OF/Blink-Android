@@ -52,29 +52,58 @@ object TransferManager {
                 val onProgress: (Long, Long) -> Unit = { copied, total ->
                     updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
                 }
-                when (peer.protocol) {
-                    RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
-                    RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
-                    RemoteProtocol.SMB -> smbClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
-                    RemoteProtocol.NFS -> nfsClient.downloadFile(peer, remotePath, destFile, onProgress)
-                }
+                downloadSingle(peer, remotePath, destFile, credentials, onProgress)
                 destFile
             }
-            result.fold(
-                onSuccess = {
-                    updateTask(taskId) {
-                        it.copy(
-                            status = TransferStatus.COMPLETED,
-                            bytesTransferred = if (it.totalBytes > 0) it.totalBytes else it.bytesTransferred
-                        )
+            finishTask(taskId, result, "下载失败")
+            stopForegroundIfIdle(context)
+            onFinished(result)
+        }
+    }
+
+    fun enqueueDownloadDirectory(
+        context: Context,
+        peer: LanPeer,
+        remoteDirPath: String,
+        folderName: String,
+        destParentDir: File,
+        credentials: PeerCredentials?,
+        onFinished: (Result<File>) -> Unit = {}
+    ) {
+        val taskId = UUID.randomUUID().toString()
+        addTask(TransferTask(id = taskId, fileName = "$folderName/", direction = TransferDirection.DOWNLOAD))
+        startForegroundIfNeeded(context)
+
+        scope.launch {
+            val result = runCatching {
+                val targetDir = File(destParentDir, folderName).apply { mkdirs() }
+                var copiedTotal = 0L
+                suspend fun walk(curRemote: String, curLocal: File) {
+                    val entries = when (peer.protocol) {
+                        RemoteProtocol.WEBDAV -> webDavClient.listDirectory(peer, curRemote, credentials)
+                        RemoteProtocol.SFTP -> sftpClient.listDirectory(peer, curRemote, credentials)
+                        RemoteProtocol.SMB -> smbClient.listDirectory(peer, curRemote, credentials)
+                        RemoteProtocol.NFS -> nfsClient.listDirectory(peer, curRemote)
                     }
-                },
-                onFailure = { err ->
-                    updateTask(taskId) {
-                        it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: "下载失败")
+                    for (entry in entries) {
+                        if (entry.isDirectory) {
+                            val subLocal = File(curLocal, entry.name).apply { mkdirs() }
+                            walk(entry.remotePath, subLocal)
+                        } else {
+                            val destFile = File(curLocal, entry.name)
+                            val baseCopied = copiedTotal
+                            downloadSingle(peer, entry.remotePath, destFile, credentials) { copied, _ ->
+                                updateTask(taskId) { it.copy(bytesTransferred = baseCopied + copied) }
+                            }
+                            copiedTotal += destFile.length()
+                            updateTask(taskId) { it.copy(bytesTransferred = copiedTotal) }
+                        }
                     }
                 }
-            )
+                walk(remoteDirPath, targetDir)
+                targetDir
+            }
+            finishTask(taskId, result, "目录下载失败")
             stopForegroundIfIdle(context)
             onFinished(result)
         }
@@ -104,28 +133,115 @@ object TransferManager {
                 val onProgress: (Long, Long) -> Unit = { sent, total ->
                     updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
                 }
-                when (peer.protocol) {
-                    RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
-                    RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
-                    RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
-                    RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteDirPath, localFile, onProgress)
-                }
+                uploadSingle(peer, remoteDirPath, localFile, credentials, onProgress)
             }
-            result.fold(
-                onSuccess = {
-                    updateTask(taskId) {
-                        it.copy(status = TransferStatus.COMPLETED, bytesTransferred = it.totalBytes)
-                    }
-                },
-                onFailure = { err ->
-                    updateTask(taskId) {
-                        it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: "上传失败")
-                    }
-                }
-            )
+            finishTask(taskId, result, "上传失败")
             stopForegroundIfIdle(context)
             onFinished(result)
         }
+    }
+
+    fun enqueueUploadDirectory(
+        context: Context,
+        peer: LanPeer,
+        remoteParentDirPath: String,
+        localDir: File,
+        credentials: PeerCredentials?,
+        onFinished: (Result<Unit>) -> Unit = {}
+    ) {
+        val taskId = UUID.randomUUID().toString()
+        val totalSize = localDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        addTask(
+            TransferTask(
+                id = taskId,
+                fileName = "${localDir.name}/",
+                direction = TransferDirection.UPLOAD,
+                totalBytes = totalSize
+            )
+        )
+        startForegroundIfNeeded(context)
+
+        scope.launch {
+            val result = runCatching {
+                var sentTotal = 0L
+                suspend fun walk(curLocal: File, curRemoteParent: String) {
+                    runCatching {
+                        when (peer.protocol) {
+                            RemoteProtocol.WEBDAV -> webDavClient.createDirectory(peer, curRemoteParent, curLocal.name, credentials)
+                            RemoteProtocol.SFTP -> sftpClient.createDirectory(peer, curRemoteParent, curLocal.name, credentials)
+                            RemoteProtocol.SMB -> smbClient.createDirectory(peer, curRemoteParent, curLocal.name, credentials)
+                            RemoteProtocol.NFS -> nfsClient.createDirectory(peer, curRemoteParent, curLocal.name)
+                        }
+                    }
+                    val targetRemote = BlinkWebDavClient.joinRemotePath(curRemoteParent, curLocal.name)
+                    val children = curLocal.listFiles().orEmpty()
+                    for (child in children) {
+                        if (child.isDirectory) {
+                            walk(child, targetRemote)
+                        } else if (child.isFile) {
+                            val baseSent = sentTotal
+                            uploadSingle(peer, targetRemote, child, credentials) { sent, _ ->
+                                updateTask(taskId) { it.copy(bytesTransferred = baseSent + sent) }
+                            }
+                            sentTotal += child.length()
+                            updateTask(taskId) { it.copy(bytesTransferred = sentTotal) }
+                        }
+                    }
+                }
+                walk(localDir, remoteParentDirPath)
+            }
+            finishTask(taskId, result, "目录上传失败")
+            stopForegroundIfIdle(context)
+            onFinished(result)
+        }
+    }
+
+    private suspend fun downloadSingle(
+        peer: LanPeer,
+        remotePath: String,
+        destFile: File,
+        credentials: PeerCredentials?,
+        onProgress: (Long, Long) -> Unit
+    ) {
+        when (peer.protocol) {
+            RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
+            RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
+            RemoteProtocol.SMB -> smbClient.downloadFile(peer, remotePath, destFile, credentials, onProgress)
+            RemoteProtocol.NFS -> nfsClient.downloadFile(peer, remotePath, destFile, onProgress)
+        }
+    }
+
+    private suspend fun uploadSingle(
+        peer: LanPeer,
+        remoteDirPath: String,
+        localFile: File,
+        credentials: PeerCredentials?,
+        onProgress: (Long, Long) -> Unit
+    ) {
+        when (peer.protocol) {
+            RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
+            RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
+            RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
+            RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteDirPath, localFile, onProgress)
+        }
+    }
+
+    private fun <T> finishTask(taskId: String, result: Result<T>, fallbackError: String) {
+        result.fold(
+            onSuccess = {
+                updateTask(taskId) {
+                    it.copy(
+                        status = TransferStatus.COMPLETED,
+                        bytesTransferred = if (it.totalBytes > 0) it.totalBytes else it.bytesTransferred
+                    )
+                }
+            },
+            onFailure = { err ->
+                updateTask(taskId) {
+                    it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: fallbackError)
+                }
+            }
+        )
     }
 
     fun dismissCompleted() {

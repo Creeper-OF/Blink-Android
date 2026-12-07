@@ -141,7 +141,9 @@ fun PaneContentView(
     onRemoteEntryClick: (WebDavEntry) -> Unit,
     onRemoteEntryLongClick: (WebDavEntry) -> Unit,
     onRemoteDownload: (WebDavEntry) -> Unit,
+    onRemoteRename: (WebDavEntry) -> Unit,
     onRemoteDelete: (WebDavEntry) -> Unit,
+    remoteThumbProvider: (WebDavEntry) -> Pair<String, String?>? = { null },
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -522,9 +524,12 @@ fun PaneContentView(
                                             compact = isDualPane,
                                             selected = entry.remotePath in pane.selectedKeys,
                                             canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
+                                            thumbInfo = if (mode.peer.protocol == RemoteProtocol.WEBDAV && entry.isImage) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
-                                            onDownload = { runIfActive { onRemoteDownload(entry) } }
+                                            onDownload = { runIfActive { onRemoteDownload(entry) } },
+                                            onRename = { runIfActive { onRemoteRename(entry) } },
+                                            onDelete = { runIfActive { onRemoteDelete(entry) } }
                                         )
                                         if (isDualPane) {
                                             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -1292,10 +1297,14 @@ private fun RemoteEntryRow(
     compact: Boolean,
     selected: Boolean,
     canStream: Boolean,
+    thumbInfo: Pair<String, String?>?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     val bg = if (selected) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
     } else if (compact) {
@@ -1321,12 +1330,39 @@ private fun RemoteEntryRow(
                 vertical = if (compact) 6.dp else 9.dp
             )
         ) {
+            val iconSize = if (compact) 32.dp else 42.dp
             Box {
-                RemoteFileIcon(
-                    isDirectory = entry.isDirectory,
-                    extension = entry.extension,
-                    size = if (compact) 32.dp else 42.dp
-                )
+                if (thumbInfo != null) {
+                    val ctx = LocalContext.current
+                    val (url, authHeader) = thumbInfo
+                    val thumbKey = "remote_thumb_${url}_${entry.sizeBytes}"
+                    val req = remember(thumbKey) {
+                        ImageRequest.Builder(ctx)
+                            .data(url)
+                            .apply { if (!authHeader.isNullOrBlank()) addHeader("Authorization", authHeader) }
+                            .memoryCacheKey(thumbKey)
+                            .diskCacheKey(thumbKey)
+                            .size(160)
+                            .allowRgb565(true)
+                            .crossfade(120)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = req,
+                        contentDescription = entry.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(iconSize)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                    )
+                } else {
+                    RemoteFileIcon(
+                        isDirectory = entry.isDirectory,
+                        extension = entry.extension,
+                        size = iconSize
+                    )
+                }
                 if (selected) {
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
@@ -1353,14 +1389,21 @@ private fun RemoteEntryRow(
                     maxLines = 1
                 )
             }
-            if (!compact && !entry.isDirectory) {
-                if (canStream && (entry.isVideo || entry.isAudio || entry.isImage)) {
+            if (!compact) {
+                if (!entry.isDirectory && canStream && (entry.isVideo || entry.isAudio || entry.isImage)) {
                     IconButton(onClick = onClick) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = "在线播放", tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = "在线预览", tint = MaterialTheme.colorScheme.primary)
                     }
                 }
-                IconButton(onClick = onDownload) {
-                    Icon(Icons.Rounded.CloudDownload, contentDescription = "下载")
+                Box {
+                    IconButton(onClick = { menuOpen = true }) {
+                        Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
+                        DropdownMenuItem(text = { Text(if (entry.isDirectory) "下载整个文件夹" else "下载") }, onClick = { menuOpen = false; onDownload() })
+                        DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
+                    }
                 }
             }
         }

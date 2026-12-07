@@ -76,6 +76,23 @@ class BlinkSftpClient {
         }
     }
 
+    suspend fun renameEntry(
+        peer: LanPeer,
+        remotePath: String,
+        newName: String,
+        credentials: PeerCredentials?
+    ): String = withContext(Dispatchers.IO) {
+        val clean = newName.trim().replace('/', '_').replace('\\', '_')
+        require(clean.isNotEmpty() && clean != "." && clean != "..") { "名称不合法" }
+        val oldTarget = normalizeSftpPath(remotePath)
+        val parent = oldTarget.substringBeforeLast('/', "").ifEmpty { "/" }
+        val newTarget = if (parent == "/") "/$clean" else "$parent/$clean"
+        withSftpChannel(peer, credentials) { sftp ->
+            sftp.rename(oldTarget, newTarget)
+        }
+        newTarget
+    }
+
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,
@@ -176,10 +193,10 @@ class BlinkSftpClient {
                         put("PreferredAuthentications", "password,keyboard-interactive")
                     }
                 )
-                connect(10_000)
+                connect(8_000)
             }
             channel = (session.openChannel("sftp") as ChannelSftp).apply {
-                connect(10_000)
+                connect(8_000)
             }
             return block(channel)
         } catch (e: JSchException) {
