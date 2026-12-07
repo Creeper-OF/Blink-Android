@@ -93,6 +93,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
             resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
             resolver.registerContentObserver(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+            resolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, mediaObserver)
         }
     }
 
@@ -103,12 +104,25 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun prewarmMediaCategories() {
         viewModelScope.launch(Dispatchers.IO) {
-            listOf(FileCategory.IMAGE, FileCategory.VIDEO, FileCategory.AUDIO).forEach { cat ->
+            listOf(
+                FileCategory.IMAGE,
+                FileCategory.VIDEO,
+                FileCategory.AUDIO,
+                FileCategory.DOCUMENT,
+                FileCategory.APK,
+                FileCategory.ARCHIVE
+            ).forEach { cat ->
                 runCatching {
                     val buckets = localRepo.scanMediaCategoryBuckets(cat)
                     if (buckets.isNotEmpty()) {
                         mediaBucketCache[cat] = buckets
                     }
+                }
+            }
+            runCatching {
+                val recent = localRepo.scanRecentFiles(File(internalStoragePath), showHidden = false, maxResults = 150)
+                if (recent.isNotEmpty()) {
+                    mediaFlatCache[FileCategory.RECENT] = recent
                 }
             }
         }
@@ -443,11 +457,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             is PaneMode.LocalCategory -> {
-                val isFastMedia = !state.showHiddenFiles &&
-                    (mode.category == FileCategory.IMAGE || mode.category == FileCategory.VIDEO || mode.category == FileCategory.AUDIO)
+                val isFastIndexedGroupable = !state.showHiddenFiles &&
+                    mode.category != FileCategory.RECENT &&
+                    mode.category != FileCategory.DOWNLOAD
+                val isFastMedia = isFastIndexedGroupable || (!state.showHiddenFiles && mode.category == FileCategory.RECENT)
                 val openedFolder = pane.openedCategoryFolderPath
 
-                if (isFastMedia && state.categoryGrouped && openedFolder == null) {
+                if (isFastIndexedGroupable && state.categoryGrouped && openedFolder == null) {
                     val cachedBuckets = mediaBucketCache[mode.category]
                     if (!cachedBuckets.isNullOrEmpty()) {
                         updatePane(paneId) {
@@ -495,9 +511,20 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     return
                 }
 
-                if (isFastMedia && openedFolder != null) {
+                if (isFastIndexedGroupable && openedFolder != null) {
                     val group = pane.categoryGroups.firstOrNull { it.folderPath == openedFolder }
                         ?: mediaBucketCache[mode.category]?.firstOrNull { it.folderPath == openedFolder }
+                    if (group != null && group.items.isNotEmpty()) {
+                        updatePane(paneId) {
+                            it.copy(
+                                localItems = LocalFileRepository.sortItems(group.items, state.sortSpec),
+                                isLoading = false,
+                                error = null,
+                                selectedKeys = emptySet()
+                            )
+                        }
+                        return
+                    }
                     viewModelScope.launch {
                         if (pane.localItems.isEmpty()) {
                             updatePane(paneId) { it.copy(isLoading = true, error = null) }
@@ -526,7 +553,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     return
                 }
 
-                val cachedFlat = if (isFastMedia && !state.categoryGrouped) mediaFlatCache[mode.category] else null
+                val cachedFlat = if (isFastMedia && (!state.categoryGrouped || mode.category == FileCategory.RECENT)) mediaFlatCache[mode.category] else null
                 if (!cachedFlat.isNullOrEmpty()) {
                     updatePane(paneId) {
                         it.copy(

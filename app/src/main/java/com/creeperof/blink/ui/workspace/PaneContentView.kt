@@ -6,8 +6,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.calculateZoom
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -57,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +85,10 @@ import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.ui.components.LocalFileThumbnail
 import com.creeperof.blink.ui.components.RemoteFileIcon
+import com.creeperof.blink.ui.components.iconForFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import com.creeperof.blink.ui.theme.FolderAmber
 import com.creeperof.blink.ui.theme.blinkGlassBorder
 import java.io.File
@@ -296,9 +303,9 @@ fun PaneContentView(
                             } else if (!isDualPane && viewLayoutMode != ViewLayoutMode.LIST) {
                                 LazyVerticalGrid(
                                     columns = GridCells.Fixed(gridColumns.coerceAtMost(4)),
-                                    contentPadding = PaddingValues(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    contentPadding = PaddingValues(3.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                                     modifier = Modifier.fillMaxSize().then(pinchGridModifier)
                                 ) {
                                     items(groups, key = { it.folderPath }) { group ->
@@ -348,9 +355,9 @@ fun PaneContentView(
                                 !isDualPane && viewLayoutMode == ViewLayoutMode.WATERFALL -> {
                                     LazyVerticalStaggeredGrid(
                                         columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
-                                        contentPadding = PaddingValues(10.dp),
-                                        verticalItemSpacing = 10.dp,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        contentPadding = PaddingValues(3.dp),
+                                        verticalItemSpacing = 3.dp,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
                                         modifier = Modifier.fillMaxSize().then(pinchGridModifier)
                                     ) {
                                         items(items, key = { it.path }) { item ->
@@ -521,65 +528,128 @@ private fun CategoryFolderRow(
     }
 }
 
+private object WaterfallVisualCache {
+    private val ratioCache = ConcurrentHashMap<String, Float>()
+    private val folderCoverCache = ConcurrentHashMap<String, String>()
+    private const val NO_COVER = "__NONE__"
+
+    fun peekRatio(path: String): Float? = ratioCache[path]
+
+    fun resolveImageRatio(file: File): Float {
+        ratioCache[file.absolutePath]?.let { return it }
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }
+        val ratio = if (opts.outWidth > 0 && opts.outHeight > 0) {
+            (opts.outWidth.toFloat() / opts.outHeight.toFloat()).coerceIn(0.45f, 2.2f)
+        } else {
+            1f
+        }
+        ratioCache[file.absolutePath] = ratio
+        return ratio
+    }
+
+    fun peekFolderCover(folderPath: String): File? {
+        val v = folderCoverCache[folderPath] ?: return null
+        return if (v == NO_COVER) null else File(v)
+    }
+
+    fun hasFolderCoverEntry(folderPath: String): Boolean = folderCoverCache.containsKey(folderPath)
+
+    fun resolveFolderCover(dir: File): File? {
+        folderCoverCache[dir.absolutePath]?.let { cached ->
+            return if (cached == NO_COVER) null else File(cached)
+        }
+        val found = runCatching {
+            dir.listFiles()?.firstOrNull { f ->
+                !f.isDirectory && !f.name.startsWith(".") && run {
+                    val ext = f.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    ext in LocalFileItem.IMAGE_EXTS || ext in LocalFileItem.VIDEO_EXTS
+                }
+            }
+        }.getOrNull()
+        folderCoverCache[dir.absolutePath] = found?.absolutePath ?: NO_COVER
+        return found
+    }
+}
+
 @Composable
 private fun CategoryFolderGridCard(
     group: CategoryFolderGroup,
     onClick: () -> Unit
 ) {
     val cover = group.coverItem
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-        border = blinkGlassBorder(),
+    val shape = RoundedCornerShape(4.dp)
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .aspectRatio(1f)
+            .clip(shape)
+            .background(
+                if (cover != null && (cover.isImage || cover.isVideo)) {
+                    MaterialTheme.colorScheme.surfaceVariant
+                } else {
+                    FolderAmber.copy(alpha = 0.14f)
+                }
+            )
             .clickable(onClick = onClick)
     ) {
-        Column(modifier = Modifier.padding(10.dp)) {
-            Box(
-                contentAlignment = Alignment.Center,
+        val scrimHeight = (maxHeight / 8f).coerceAtLeast(20.dp)
+        if (cover != null && (cover.isImage || cover.isVideo)) {
+            val coverKey = "${cover.path}_${cover.lastModified}_320"
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(cover.thumbnailModel)
+                    .memoryCacheKey(coverKey)
+                    .diskCacheKey(coverKey)
+                    .size(320)
+                    .allowRgb565(true)
+                    .crossfade(120)
+                    .build(),
+                contentDescription = group.folderName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.Folder,
+                contentDescription = null,
+                tint = FolderAmber,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1.25f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                if (cover != null && (cover.isImage || cover.isVideo)) {
-                    val coverKey = "${cover.path}_${cover.lastModified}_320"
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(cover.thumbnailModel)
-                            .memoryCacheKey(coverKey)
-                            .diskCacheKey(coverKey)
-                            .size(320)
-                            .allowRgb565(true)
-                            .crossfade(120)
-                            .build(),
-                        contentDescription = group.folderName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Folder,
-                        contentDescription = null,
-                        tint = FolderAmber,
-                        modifier = Modifier.size(44.dp)
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = group.folderName,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                    .align(Alignment.Center)
+                    .size(44.dp)
+            )
+        }
+
+        // Bottom ~1/8 translucent scrim displaying folder name and item count
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(scrimHeight)
+                .background(Color.Black.copy(alpha = 0.56f))
+                .padding(horizontal = 6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Folder,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.9f),
+                modifier = Modifier.size(12.dp)
             )
             Text(
-                text = "${group.count} 项",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = group.folderName,
+                color = Color.White,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${group.count}",
+                color = Color.White.copy(alpha = 0.8f),
+                fontSize = 10.sp,
+                maxLines = 1
             )
         }
     }
@@ -593,34 +663,100 @@ private fun LocalWaterfallCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.surface
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = bg,
-        border = blinkGlassBorder(),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Column {
-            if (item.isImage || item.isVideo) {
-                // Vary height naturally for waterfall feel while keeping fast decoding
-                val ratio = if (item.path.hashCode() % 3 == 0) 0.78f else if (item.path.hashCode() % 2 == 0) 1.0f else 1.25f
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(ratio)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    val wfKey = "${item.path}_${item.lastModified}_480"
+    val shape = RoundedCornerShape(4.dp)
+    when {
+        // Pure image/video waterfall tile: real aspect ratio, zero text/scrim overlay
+        item.isImage || item.isVideo -> {
+            val initialRatio = item.aspectRatio ?: WaterfallVisualCache.peekRatio(item.path) ?: 1f
+            val ratio by produceState(initialValue = initialRatio, key1 = item.path) {
+                if (item.aspectRatio == null && WaterfallVisualCache.peekRatio(item.path) == null && item.isImage) {
+                    value = withContext(Dispatchers.IO) { WaterfallVisualCache.resolveImageRatio(item.file) }
+                }
+            }
+            val wfKey = "${item.path}_${item.lastModified}_480"
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(ratio)
+                    .clip(shape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            ) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(item.thumbnailModel)
+                        .memoryCacheKey(wfKey)
+                        .diskCacheKey(wfKey)
+                        .size(480)
+                        .allowRgb565(true)
+                        .crossfade(120)
+                        .build(),
+                    contentDescription = item.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (item.isVideo) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayCircleFilled,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(5.dp)
+                            .size(22.dp)
+                    )
+                }
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                            .size(20.dp)
+                            .background(Color.White, RoundedCornerShape(10.dp))
+                    )
+                }
+            }
+        }
+
+        // Mixed-directory folder tile: 1:1 square with first inner photo thumbnail + bottom ~1/8 name scrim
+        item.isDirectory -> {
+            val coverFile by produceState<File?>(
+                initialValue = WaterfallVisualCache.peekFolderCover(item.path),
+                key1 = item.path
+            ) {
+                if (!WaterfallVisualCache.hasFolderCoverEntry(item.path)) {
+                    value = withContext(Dispatchers.IO) { WaterfallVisualCache.resolveFolderCover(item.file) }
+                }
+            }
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(shape)
+                    .background(
+                        if (coverFile != null) MaterialTheme.colorScheme.surfaceVariant
+                        else FolderAmber.copy(alpha = 0.14f)
+                    )
+                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            ) {
+                val scrimHeight = (maxHeight / 8f).coerceAtLeast(18.dp)
+                val cover = coverFile
+                if (cover != null) {
+                    val coverKey = "${cover.absolutePath}_${cover.lastModified()}_320"
                     AsyncImage(
                         model = ImageRequest.Builder(LocalContext.current)
-                            .data(item.thumbnailModel)
-                            .memoryCacheKey(wfKey)
-                            .diskCacheKey(wfKey)
-                            .size(480)
+                            .data(cover)
+                            .memoryCacheKey(coverKey)
+                            .diskCacheKey(coverKey)
+                            .size(320)
                             .allowRgb565(true)
                             .crossfade(120)
                             .build(),
@@ -628,49 +764,116 @@ private fun LocalWaterfallCard(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
-                    if (item.isVideo) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayCircleFilled,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.9f),
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
-                    if (selected) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(6.dp)
-                                .size(22.dp)
-                                .background(Color.White, RoundedCornerShape(11.dp))
-                        )
-                    }
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = FolderAmber,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(40.dp)
+                    )
                 }
-            } else {
-                Box(
-                    contentAlignment = Alignment.Center,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier
+                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .padding(top = 16.dp)
+                        .height(scrimHeight)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .padding(horizontal = 6.dp)
                 ) {
-                    LocalFileThumbnail(item = item, size = 56.dp)
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.9f),
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = item.name,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                            .size(20.dp)
+                            .background(Color.White, RoundedCornerShape(10.dp))
+                    )
                 }
             }
-            Column(modifier = Modifier.padding(8.dp)) {
-                Text(
-                    text = item.name,
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+        }
+
+        // Other regular files in mixed waterfall: 1:1 icon tile + bottom ~1/8 name scrim
+        else -> {
+            val (icon, tint) = iconForFile(isDirectory = false, extension = item.extension)
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(shape)
+                    .background(tint.copy(alpha = 0.14f))
+                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            ) {
+                val scrimHeight = (maxHeight / 8f).coerceAtLeast(18.dp)
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(38.dp)
                 )
-                Text(
-                    text = if (item.isDirectory) "${item.childCount} 项" else formatFileSize(item.sizeBytes),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(scrimHeight)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .padding(horizontal = 6.dp)
+                ) {
+                    Text(
+                        text = item.name,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                            .size(20.dp)
+                            .background(Color.White, RoundedCornerShape(10.dp))
+                    )
+                }
             }
         }
     }

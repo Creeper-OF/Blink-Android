@@ -99,4 +99,29 @@ class CategoryGroupingAndSortTest {
         assertEquals(uri, cover.thumbnailModel)
         assertEquals(coverFile, LocalFileItem.fromFile(coverFile).thumbnailModel)
     }
+
+    @Test
+    fun documentCategoryExcludesXmlJsonLogNoiseAndComputesAspectRatio() = runTest {
+        val docs = tempFolder.newFolder("Documents", "ringtone", "gamefree", "jly4", "l")
+        File(docs, "tone.xml").writeText("<tone/>")
+        File(docs, "config.json").writeText("{}")
+        File(docs, "debug.log").writeText("ok")
+        val realPdf = File(tempFolder.root, "report.pdf").apply { writeBytes(byteArrayOf(1, 2)) }
+        val realTxt = File(tempFolder.root, "notes.txt").apply { writeText("hello") }
+
+        val repo = LocalFileRepository()
+        val found = repo.scanByCategory(tempFolder.root, FileCategory.DOCUMENT)
+        val names = found.map { it.name }.toSet()
+
+        assertTrue("report.pdf" in names)
+        assertTrue("notes.txt" in names)
+        assertTrue("tone.xml" !in names)
+        assertTrue("config.json" !in names)
+        assertTrue("debug.log" !in names)
+
+        val tall = LocalFileItem(file = realPdf, width = 1000, height = 5000)
+        val wide = LocalFileItem(file = realTxt, width = 4000, height = 1000)
+        assertEquals(0.45f, tall.aspectRatio!!, 0.001f)
+        assertEquals(2.2f, wide.aspectRatio!!, 0.001f)
+    }
 }

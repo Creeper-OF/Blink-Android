@@ -22,11 +22,17 @@ data class LocalFileItem(
     val sizeBytes: Long = if (file.isDirectory) 0L else file.length(),
     val lastModified: Long = file.lastModified(),
     val childCount: Int = 0,
-    val contentUri: String? = null
+    val contentUri: String? = null,
+    val width: Int = 0,
+    val height: Int = 0
 ) {
     /** Prefer MediaStore content:// URI for fast thumbnail decoding when available. */
     val thumbnailModel: Any
         get() = contentUri ?: file
+
+    /** Real aspect ratio (width/height) clamped to [0.45, 2.2] for balanced waterfall tiles. */
+    val aspectRatio: Float?
+        get() = if (width > 0 && height > 0) (width.toFloat() / height.toFloat()).coerceIn(0.45f, 2.2f) else null
 
     val extension: String
         get() = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
@@ -56,7 +62,7 @@ data class LocalFileItem(
         val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif")
         val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "flv", "3gp")
         val AUDIO_EXTS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus")
-        val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "xml", "log")
+        val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "epub", "wps", "et", "dps", "odt", "ods", "odp")
         val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz")
 
         fun fromFile(file: File): LocalFileItem {
