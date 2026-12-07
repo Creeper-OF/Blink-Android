@@ -912,15 +912,37 @@ private fun PaneSlot(
                     entry.isDirectory -> viewModel.openRemotePeer(remoteMode.peer, entry.remotePath, paneId, fromHub = remoteMode.fromHub)
                     remoteMode.peer.protocol == RemoteProtocol.WEBDAV &&
                         (entry.isImage || entry.isVideo || entry.isAudio) -> {
-                        onOpenMedia(
-                            MediaViewerPayload(
-                                title = entry.name,
-                                remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, entry),
-                                authHeader = viewModel.buildAuthHeader(pane.credentials),
-                                isVideo = entry.isVideo,
-                                isAudio = entry.isAudio
+                        val authHeader = viewModel.buildAuthHeader(pane.credentials)
+                        if (entry.isImage) {
+                            val images = pane.remoteEntries.filter { it.isImage }
+                            val idx = images.indexOfFirst { it.remotePath == entry.remotePath }.coerceAtLeast(0)
+                            val gallery = images.map { img ->
+                                MediaViewerPayload(
+                                    title = img.name,
+                                    remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, img),
+                                    authHeader = authHeader
+                                )
+                            }
+                            onOpenMedia(
+                                MediaViewerPayload(
+                                    title = entry.name,
+                                    remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, entry),
+                                    authHeader = authHeader,
+                                    galleryItems = gallery,
+                                    initialIndex = idx
+                                )
                             )
-                        )
+                        } else {
+                            onOpenMedia(
+                                MediaViewerPayload(
+                                    title = entry.name,
+                                    remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, entry),
+                                    authHeader = authHeader,
+                                    isVideo = entry.isVideo,
+                                    isAudio = entry.isAudio
+                                )
+                            )
+                        }
                     }
                     else -> viewModel.downloadRemoteEntryToDefaultDir(paneId, entry)
                 }
@@ -1148,14 +1170,33 @@ private fun handleLocalOpen(
         item.isDirectory -> viewModel.openLocalDir(item.path, paneId)
         isEditableTextFile(item.file) -> onOpenTextEditor(item.file)
         item.isImage || item.isVideo || item.isAudio -> {
-            onOpenMedia(
-                MediaViewerPayload(
-                    title = item.name,
-                    localFile = item.file,
-                    isVideo = item.isVideo,
-                    isAudio = item.isAudio
+            if (item.isImage) {
+                val images = viewModel.uiState.value.pane(paneId).localItems.filter { it.isImage }
+                val idx = images.indexOfFirst { it.path == item.path }.coerceAtLeast(0)
+                val gallery = images.map { img ->
+                    MediaViewerPayload(
+                        title = img.name,
+                        localFile = img.file
+                    )
+                }
+                onOpenMedia(
+                    MediaViewerPayload(
+                        title = item.name,
+                        localFile = item.file,
+                        galleryItems = gallery,
+                        initialIndex = idx
+                    )
                 )
-            )
+            } else {
+                onOpenMedia(
+                    MediaViewerPayload(
+                        title = item.name,
+                        localFile = item.file,
+                        isVideo = item.isVideo,
+                        isAudio = item.isAudio
+                    )
+                )
+            }
         }
         else -> {
             runCatching {
