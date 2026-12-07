@@ -133,6 +133,8 @@ import com.creeperof.blink.data.CacheManager
 import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.ui.components.RemoteFilePropertiesDialog
+import com.creeperof.blink.ui.components.FloatingSelectionDock
+import com.creeperof.blink.ui.components.SelectionMenuAction
 import com.creeperof.blink.ui.components.FilePropertiesDialog
 import com.creeperof.blink.ui.components.PeerAuthDialog
 import com.creeperof.blink.ui.components.PeerReorderDialog
@@ -348,123 +350,11 @@ fun BlinkApp(
                             }
                         },
                         actions = {
-                            if (state.isDualPane) {
-                                IconButton(onClick = { viewModel.transferToOtherPane(move = false) }) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制到另一侧")
-                                }
-                                if (activePaneState.mode is PaneMode.LocalDir && state.otherPaneState.mode is PaneMode.LocalDir) {
-                                    IconButton(onClick = { viewModel.transferToOtherPane(move = true) }) {
-                                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "移动到另一侧")
-                                    }
-                                }
-                            } else if (activePaneState.mode is PaneMode.LocalDir ||
-                                activePaneState.mode is PaneMode.LocalCategory ||
-                                activePaneState.mode is PaneMode.RemoteDir
-                            ) {
-                                IconButton(onClick = { viewModel.startClipboard(ClipboardOp.COPY) }) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制")
-                                }
-                                IconButton(onClick = { viewModel.startClipboard(ClipboardOp.MOVE) }) {
-                                    Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "移动")
-                                }
-                            }
-
                             IconButton(onClick = { viewModel.selectAllInActivePane() }) {
                                 Icon(Icons.Rounded.SelectAll, contentDescription = "全选")
                             }
                             IconButton(onClick = { viewModel.invertSelectionInActivePane() }) {
                                 Icon(Icons.Rounded.Flip, contentDescription = "反选")
-                            }
-                            if (activePaneState.mode is PaneMode.LocalZip) {
-                                IconButton(onClick = { viewModel.extractSelectedZipEntries(state.activePane) }) {
-                                    Icon(Icons.Rounded.Unarchive, contentDescription = "提取选中")
-                                }
-                            } else {
-                                if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.LocalCategory) {
-                                    if (activePaneState.selectedKeys.size == 1) {
-                                        val singleFile = activePaneState.localItems
-                                            .firstOrNull { it.path in activePaneState.selectedKeys }?.file
-                                        IconButton(onClick = { propertiesTarget = singleFile }) {
-                                            Icon(Icons.Rounded.Info, contentDescription = "属性")
-                                        }
-                                        IconButton(onClick = { renameTarget = singleFile }) {
-                                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
-                                        }
-                                    } else if (activePaneState.selectedKeys.size >= 2) {
-                                        IconButton(onClick = {
-                                            val targets = activePaneState.localItems
-                                                .filter { it.path in activePaneState.selectedKeys }
-                                                .map { it.file }
-                                            if (targets.isNotEmpty()) batchRenameFiles = targets
-                                        }) {
-                                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "批量重命名")
-                                        }
-                                    }
-                                    IconButton(onClick = {
-                                        val files = activePaneState.localItems
-                                            .filter { it.path in activePaneState.selectedKeys && !it.isDirectory }
-                                            .map { it.file }
-                                        if (files.isNotEmpty()) shareLocalFiles(context, files)
-                                    }) {
-                                        Icon(Icons.Rounded.Share, contentDescription = "分享")
-                                    }
-                                    if (activePaneState.mode is PaneMode.LocalDir) {
-                                        IconButton(onClick = { showZipDialog = true }) {
-                                            Icon(Icons.Rounded.FolderZip, contentDescription = "压缩")
-                                        }
-                                    }
-                                } else if (activePaneState.mode is PaneMode.RemoteDir) {
-                                    val rMode = activePaneState.mode
-                                    if (activePaneState.selectedKeys.size == 1) {
-                                        val singleEntry = activePaneState.remoteEntries
-                                            .firstOrNull { it.remotePath in activePaneState.selectedKeys }
-                                        if (singleEntry != null) {
-                                            IconButton(onClick = { remotePropertiesTarget = rMode.peer to singleEntry }) {
-                                                Icon(Icons.Rounded.Info, contentDescription = "远端属性")
-                                            }
-                                            IconButton(onClick = { renameRemoteTarget = singleEntry }) {
-                                                Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "重命名")
-                                            }
-                                            if (!singleEntry.isDirectory) {
-                                                IconButton(onClick = {
-                                                    scope.launch {
-                                                        snackbarHostState.showSnackbar("正在缓冲以用其他应用打开：${singleEntry.name}...")
-                                                        val res = viewModel.cacheRemoteFileForExternal(rMode.peer, singleEntry, activePaneState.credentials)
-                                                        res.fold(
-                                                            onSuccess = { cached -> openLocalFileWithExternalApp(context, cached) },
-                                                            onFailure = { snackbarHostState.showSnackbar("打开失败：${it.message}") }
-                                                        )
-                                                    }
-                                                }) {
-                                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "用其他应用打开")
-                                                }
-                                                IconButton(onClick = {
-                                                    scope.launch {
-                                                        snackbarHostState.showSnackbar("正在准备分享：${singleEntry.name}...")
-                                                        val res = viewModel.cacheRemoteFileForExternal(rMode.peer, singleEntry, activePaneState.credentials)
-                                                        res.fold(
-                                                            onSuccess = { cached -> shareLocalFiles(context, listOf(cached)) },
-                                                            onFailure = { snackbarHostState.showSnackbar("分享失败：${it.message}") }
-                                                        )
-                                                    }
-                                                }) {
-                                                    Icon(Icons.Rounded.Share, contentDescription = "分享")
-                                                }
-                                            }
-                                        }
-                                    } else if (activePaneState.selectedKeys.size >= 2) {
-                                        IconButton(onClick = {
-                                            val targets = activePaneState.remoteEntries
-                                                .filter { it.remotePath in activePaneState.selectedKeys }
-                                            if (targets.isNotEmpty()) batchRenameRemoteEntries = targets
-                                        }) {
-                                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "远端批量重命名")
-                                        }
-                                    }
-                                }
-                                IconButton(onClick = { showDeleteConfirm = true }) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = "删除")
-                                }
                             }
                         }
                     )
@@ -633,7 +523,7 @@ fun BlinkApp(
                     (remoteMode.peer.protocol != RemoteProtocol.WEBDAV ||
                         remoteMode.peer.basePath.isNotBlank() ||
                         remoteMode.remotePath != "/")
-                if (!state.isDualPane && canUploadHere) {
+                if (!state.isDualPane && canUploadHere && !activePaneState.isSelectionMode && state.clipboard == null) {
                     FloatingActionButton(onClick = { uploadPicker.launch(arrayOf("*/*")) }) {
                         Icon(Icons.Rounded.CloudUpload, contentDescription = "上传本地文件")
                     }
@@ -667,10 +557,13 @@ fun BlinkApp(
                 return@Scaffold
             }
 
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
+            ) {
+            Column(
+                modifier = Modifier.fillMaxSize()
             ) {
                 TransferBanner(
                     tasks = transferTasks,
@@ -698,49 +591,6 @@ fun BlinkApp(
                                 onClick = { viewModel.setSearchRecursive(!state.searchRecursive) },
                                 label = { Text("子目录") }
                             )
-                        }
-                    }
-                }
-
-                if (!state.isDualPane && state.clipboard != null &&
-                    (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir)
-                ) {
-                    val clip = state.clipboard!!
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = "${if (clip.op == ClipboardOp.COPY) "复制" else "移动"} ${clip.summaryLabel}",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Row {
-                                TextButton(onClick = { viewModel.cancelClipboard() }) { Text("取消") }
-                                Button(
-                                    onClick = {
-                                        val conflicts = viewModel.findClipboardConflictsInActivePane()
-                                        if (conflicts.isNotEmpty()) {
-                                            pasteConflicts = conflicts
-                                        } else {
-                                            viewModel.pasteClipboardToActivePane(ConflictPolicy.AUTO_RENAME)
-                                        }
-                                    }
-                                ) {
-                                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.size(4.dp))
-                                    Text("粘贴")
-                                }
-                            }
                         }
                     }
                 }
@@ -812,6 +662,107 @@ fun BlinkApp(
                         )
                     }
                 }
+            }
+
+                val dockMoreActions = buildList {
+                    when (val m = activePaneState.mode) {
+                        is PaneMode.LocalDir, is PaneMode.LocalCategory -> {
+                            val selectedLocal = activePaneState.localItems.filter { it.path in activePaneState.selectedKeys }
+                            if (selectedLocal.size == 1) {
+                                val single = selectedLocal.first()
+                                add(SelectionMenuAction("重命名") { renameTarget = single.file })
+                                add(SelectionMenuAction("属性") { propertiesTarget = single.file })
+                                if (!single.isDirectory) {
+                                    add(SelectionMenuAction("用其他应用打开") { openLocalFileWithExternalApp(context, single.file) })
+                                    add(SelectionMenuAction("分享") { shareLocalFiles(context, listOf(single.file)) })
+                                }
+                            } else if (selectedLocal.size >= 2) {
+                                add(SelectionMenuAction("批量重命名") { batchRenameFiles = selectedLocal.map { it.file } })
+                                val shareable = selectedLocal.filterNot { it.isDirectory }.map { it.file }
+                                if (shareable.isNotEmpty()) {
+                                    add(SelectionMenuAction("分享 (${shareable.size})") { shareLocalFiles(context, shareable) })
+                                }
+                            }
+                            if (m is PaneMode.LocalDir && selectedLocal.isNotEmpty()) {
+                                add(SelectionMenuAction("压缩为 ZIP") { showZipDialog = true })
+                            }
+                        }
+                        is PaneMode.RemoteDir -> {
+                            val selectedRemote = activePaneState.remoteEntries.filter { it.remotePath in activePaneState.selectedKeys }
+                            if (selectedRemote.size == 1) {
+                                val single = selectedRemote.first()
+                                add(SelectionMenuAction("重命名") { renameRemoteTarget = single })
+                                add(SelectionMenuAction("属性") { remotePropertiesTarget = m.peer to single })
+                                if (!single.isDirectory) {
+                                    add(SelectionMenuAction("用其他应用打开") {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("正在缓冲：${single.name}...")
+                                            val res = viewModel.cacheRemoteFileForExternal(m.peer, single, activePaneState.credentials)
+                                            res.fold(
+                                                onSuccess = { cached -> openLocalFileWithExternalApp(context, cached) },
+                                                onFailure = { snackbarHostState.showSnackbar("打开失败：${it.message}") }
+                                            )
+                                        }
+                                    })
+                                    add(SelectionMenuAction("分享") {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("正在准备分享：${single.name}...")
+                                            val res = viewModel.cacheRemoteFileForExternal(m.peer, single, activePaneState.credentials)
+                                            res.fold(
+                                                onSuccess = { cached -> shareLocalFiles(context, listOf(cached)) },
+                                                onFailure = { snackbarHostState.showSnackbar("分享失败：${it.message}") }
+                                            )
+                                        }
+                                    })
+                                }
+                            } else if (selectedRemote.size >= 2) {
+                                add(SelectionMenuAction("批量重命名") { batchRenameRemoteEntries = selectedRemote })
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+
+                val canPasteHere = !state.isDualPane && state.clipboard != null &&
+                    (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir)
+                val pasteBtnLabel = if (canPasteHere) {
+                    val clip = state.clipboard!!
+                    val verb = if (clip.op == ClipboardOp.COPY) "粘贴" else "移至此处"
+                    "$verb (${clip.itemCount}项)"
+                } else null
+
+                FloatingSelectionDock(
+                    isSelectionMode = activePaneState.isSelectionMode,
+                    selectedCount = activePaneState.selectedKeys.size,
+                    isDualPane = state.isDualPane,
+                    isZipMode = activePaneState.mode is PaneMode.LocalZip,
+                    canCopyOrMove = state.isDualPane ||
+                        activePaneState.mode is PaneMode.LocalDir ||
+                        activePaneState.mode is PaneMode.LocalCategory ||
+                        activePaneState.mode is PaneMode.RemoteDir,
+                    onCopy = {
+                        if (state.isDualPane) viewModel.transferToOtherPane(move = false)
+                        else viewModel.startClipboard(ClipboardOp.COPY)
+                    },
+                    onCutOrMove = {
+                        if (state.isDualPane) viewModel.transferToOtherPane(move = true)
+                        else viewModel.startClipboard(ClipboardOp.MOVE)
+                    },
+                    onDelete = { showDeleteConfirm = true },
+                    onExtractZip = { viewModel.extractSelectedZipEntries(state.activePane) },
+                    moreActions = dockMoreActions,
+                    pasteLabel = pasteBtnLabel,
+                    onPaste = {
+                        val conflicts = viewModel.findClipboardConflictsInActivePane()
+                        if (conflicts.isNotEmpty()) {
+                            pasteConflicts = conflicts
+                        } else {
+                            viewModel.pasteClipboardToActivePane(ConflictPolicy.AUTO_RENAME)
+                        }
+                    },
+                    onCancelPaste = { viewModel.cancelClipboard() },
+                    modifier = Modifier.align(Alignment.BottomEnd)
+                )
             }
         }
     }

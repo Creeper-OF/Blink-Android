@@ -1781,8 +1781,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     ) { res ->
                         res.fold(
                             onSuccess = {
+                                if (move) {
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        runCatching { file.deleteRecursively() }
+                                        invalidateMediaCaches()
+                                        refreshPane(srcId, silent = true)
+                                    }
+                                }
                                 invalidateRemoteCache(dstMode.peer.id)
-                                showMessage("已上传文件夹 ${file.name} 到 ${dstMode.peer.deviceName}")
+                                showMessage(if (move) "已移动文件夹 ${file.name} 到 ${dstMode.peer.deviceName}" else "已上传文件夹 ${file.name} 到 ${dstMode.peer.deviceName}")
                                 refreshPane(dstId, silent = true)
                             },
                             onFailure = { err -> showMessage(err.message ?: "目录上传失败") }
@@ -1798,8 +1805,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     ) { res ->
                         res.fold(
                             onSuccess = {
+                                if (move) {
+                                    viewModelScope.launch(Dispatchers.IO) {
+                                        runCatching { file.delete() }
+                                        invalidateMediaCaches()
+                                        refreshPane(srcId, silent = true)
+                                    }
+                                }
                                 invalidateRemoteCache(dstMode.peer.id)
-                                showMessage("已上传 ${file.name} 到 ${dstMode.peer.deviceName}")
+                                showMessage(if (move) "已移动 ${file.name} 到 ${dstMode.peer.deviceName}" else "已上传 ${file.name} 到 ${dstMode.peer.deviceName}")
                                 refreshPane(dstId, silent = true)
                             },
                             onFailure = { err -> showMessage(err.message ?: "上传失败") }
@@ -1830,7 +1844,21 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     ) { res ->
                         res.fold(
                             onSuccess = {
-                                showMessage("已下载文件夹 ${entry.name}")
+                                if (move) {
+                                    viewModelScope.launch {
+                                        runCatching {
+                                            when (srcMode.peer.protocol) {
+                                                RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(srcMode.peer, entry.remotePath, srcPane.credentials)
+                                                RemoteProtocol.SFTP -> sftpClient.deleteEntry(srcMode.peer, entry.remotePath, true, srcPane.credentials)
+                                                RemoteProtocol.SMB -> smbClient.deleteEntry(srcMode.peer, entry.remotePath, true, srcPane.credentials)
+                                                RemoteProtocol.NFS -> nfsClient.deleteEntry(srcMode.peer, entry.remotePath, true)
+                                            }
+                                        }
+                                        invalidateRemoteCache(srcMode.peer.id)
+                                        refreshPane(srcId, silent = true)
+                                    }
+                                }
+                                showMessage(if (move) "已移动远端文件夹 ${entry.name} 到本地" else "已下载文件夹 ${entry.name}")
                                 refreshPane(dstId, silent = true)
                             },
                             onFailure = { err -> showMessage(err.message ?: "目录下载失败") }
@@ -1848,7 +1876,21 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     ) { res ->
                         res.fold(
                             onSuccess = {
-                                showMessage("已下载 ${entry.name}")
+                                if (move) {
+                                    viewModelScope.launch {
+                                        runCatching {
+                                            when (srcMode.peer.protocol) {
+                                                RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(srcMode.peer, entry.remotePath, srcPane.credentials)
+                                                RemoteProtocol.SFTP -> sftpClient.deleteEntry(srcMode.peer, entry.remotePath, false, srcPane.credentials)
+                                                RemoteProtocol.SMB -> smbClient.deleteEntry(srcMode.peer, entry.remotePath, false, srcPane.credentials)
+                                                RemoteProtocol.NFS -> nfsClient.deleteEntry(srcMode.peer, entry.remotePath, false)
+                                            }
+                                        }
+                                        invalidateRemoteCache(srcMode.peer.id)
+                                        refreshPane(srcId, silent = true)
+                                    }
+                                }
+                                showMessage(if (move) "已移动远端 ${entry.name} 到本地" else "已下载 ${entry.name}")
                                 refreshPane(dstId, silent = true)
                             },
                             onFailure = { err -> showMessage(err.message ?: "下载失败") }
@@ -1856,6 +1898,37 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             }
+            return
+        }
+
+        if (srcMode is PaneMode.RemoteDir && dstMode is PaneMode.RemoteDir) {
+            if (dstMode.peer.protocol == RemoteProtocol.WEBDAV && dstMode.peer.basePath.isBlank() && dstMode.remotePath == "/") {
+                showMessage("请先在另一侧进入具体共享目录")
+                return
+            }
+            val entries = srcPane.remoteEntries.filter { it.remotePath in srcPane.selectedKeys }
+            if (entries.isEmpty()) return
+            clearSelection(srcId)
+            TransferManager.enqueueRemoteToRemote(
+                context = getApplication(),
+                srcPeer = srcMode.peer,
+                srcCreds = srcPane.credentials,
+                entries = entries,
+                destPeer = dstMode.peer,
+                destDirPath = dstMode.remotePath,
+                destCreds = dstPane.credentials,
+                isMove = move,
+                onFinished = { res ->
+                    invalidateRemoteCache(srcMode.peer.id)
+                    invalidateRemoteCache(dstMode.peer.id)
+                    refreshPane(srcId, silent = true)
+                    refreshPane(dstId, silent = true)
+                    res.fold(
+                        onSuccess = { count -> showMessage(if (move) "已移动 $count 项到另一侧远端" else "已复制 $count 项到另一侧远端") },
+                        onFailure = { err -> showMessage(err.message ?: "跨远端传输失败") }
+                    )
+                }
+            )
             return
         }
 
