@@ -8,7 +8,8 @@ enum class TransferDirection {
 enum class TransferStatus {
     RUNNING,
     COMPLETED,
-    FAILED
+    FAILED,
+    CANCELLED
 }
 
 data class TransferTask(

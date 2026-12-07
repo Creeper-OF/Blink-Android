@@ -116,6 +116,7 @@ import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.ReleaseUpdateInfo
 import com.creeperof.blink.protocol.UpdateChecker
 import com.creeperof.blink.protocol.RemoteProtocol
+import com.creeperof.blink.protocol.RemoteStreamProxyServer
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.service.ClipboardSyncManager
 import com.creeperof.blink.service.PhoneShareManager
@@ -707,6 +708,7 @@ fun BlinkApp(
     mediaPayload?.let { activeMedia ->
         MediaViewerScreen(
             payload = activeMedia,
+            onLocalFileDeleted = { viewModel.refreshPane(state.activePane, silent = true) },
             onBack = { mediaPayload = null }
         )
     }
@@ -1126,30 +1128,21 @@ private fun PaneSlot(
                         )
                     }
                     !entry.isDirectory && (entry.isVideo || entry.isAudio) -> {
-                        paneScope.launch {
-                            Toast.makeText(context, "正在缓冲远端媒体…", Toast.LENGTH_SHORT).show()
-                            val res = viewModel.downloadRemoteToCache(
-                                peer = remoteMode.peer,
-                                entry = entry,
-                                credentials = pane.credentials,
-                                subDir = "blink_remote_preview"
+                        val streamUrl = RemoteStreamProxyServer.registerStream(
+                            peer = remoteMode.peer,
+                            remotePath = entry.remotePath,
+                            fileName = entry.name,
+                            sizeBytes = entry.sizeBytes,
+                            credentials = pane.credentials
+                        )
+                        onOpenMedia(
+                            MediaViewerPayload(
+                                title = entry.name,
+                                remoteUrl = streamUrl,
+                                isVideo = entry.isVideo,
+                                isAudio = entry.isAudio
                             )
-                            res.fold(
-                                onSuccess = { localTemp ->
-                                    onOpenMedia(
-                                        MediaViewerPayload(
-                                            title = entry.name,
-                                            localFile = localTemp,
-                                            isVideo = entry.isVideo,
-                                            isAudio = entry.isAudio
-                                        )
-                                    )
-                                },
-                                onFailure = { err ->
-                                    Toast.makeText(context, "缓冲失败：${err.message}", Toast.LENGTH_SHORT).show()
-                                }
-                            )
-                        }
+                        )
                     }
                     else -> viewModel.downloadRemoteEntryToDefaultDir(paneId, entry)
                 }

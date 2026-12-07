@@ -211,6 +211,9 @@ class LocalFileRepository(
             if (isImageCat) {
                 add(MediaStore.Images.Media.ORIENTATION)
             }
+            if (category == FileCategory.VIDEO) {
+                add(MediaStore.Video.Media.DURATION)
+            }
         }.toTypedArray()
 
         val (selection, selectionArgs) = if (!bucketId.isNullOrBlank()) {
@@ -237,6 +240,7 @@ class LocalFileRepository(
                 val widthIdx = if (isVisual) cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH) else -1
                 val heightIdx = if (isVisual) cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT) else -1
                 val orientIdx = if (isImageCat) cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION) else -1
+                val durIdx = if (category == FileCategory.VIDEO) cursor.getColumnIndex(MediaStore.Video.Media.DURATION) else -1
 
                 while (cursor.moveToNext()) {
                     val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
@@ -264,7 +268,8 @@ class LocalFileRepository(
                         lastModified = modMs,
                         contentUri = contentUri,
                         width = w,
-                        height = h
+                        height = h,
+                        durationMs = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
                     )
                 }
             }
@@ -468,6 +473,9 @@ class LocalFileRepository(
             if (isImageUri) {
                 add(MediaStore.Images.Media.ORIENTATION)
             }
+            if (uri == MediaStore.Video.Media.EXTERNAL_CONTENT_URI) {
+                add(MediaStore.Video.Media.DURATION)
+            }
         }.toTypedArray()
         val result = mutableListOf<LocalFileItem>()
         runCatching {
@@ -486,6 +494,7 @@ class LocalFileRepository(
                 val widthIdx = if (isVisualUri) cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH) else -1
                 val heightIdx = if (isVisualUri) cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT) else -1
                 val orientIdx = if (isImageUri) cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION) else -1
+                val durIdx = if (uri == MediaStore.Video.Media.EXTERNAL_CONTENT_URI) cursor.getColumnIndex(MediaStore.Video.Media.DURATION) else -1
                 while (cursor.moveToNext()) {
                     val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
                     if (path.isNullOrBlank() || (!showHidden && path.contains("/."))) continue
@@ -509,7 +518,8 @@ class LocalFileRepository(
                         lastModified = modSec * 1000L,
                         contentUri = contentUri,
                         width = w,
-                        height = h
+                        height = h,
+                        durationMs = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
                     )
                 }
             }

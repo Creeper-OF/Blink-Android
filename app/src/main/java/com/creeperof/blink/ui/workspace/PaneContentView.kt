@@ -971,15 +971,27 @@ private fun LocalWaterfallCard(
                     modifier = Modifier.fillMaxSize()
                 )
                 if (item.isVideo) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayCircleFilled,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.88f),
+                    val dur = item.formattedDuration
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(5.dp)
-                            .size(22.dp)
-                    )
+                            .padding(4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color.Black.copy(alpha = 0.62f))
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        if (dur != null) {
+                            Text(text = dur, color = Color.White, fontSize = 10.sp)
+                        }
+                    }
                 }
                 if (selected) {
                     Box(

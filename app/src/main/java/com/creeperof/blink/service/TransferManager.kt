@@ -13,8 +13,10 @@ import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +25,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 object TransferManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -31,8 +34,27 @@ object TransferManager {
     private val smbClient = BlinkSmbClient()
     private val nfsClient = BlinkNfsClient()
 
+    private val runningJobs = ConcurrentHashMap<String, Job>()
+    private val retryHandlers = ConcurrentHashMap<String, () -> Unit>()
+
     private val _tasks = MutableStateFlow<List<TransferTask>>(emptyList())
     val tasks: StateFlow<List<TransferTask>> = _tasks.asStateFlow()
+
+    fun cancelTask(taskId: String, context: Context? = null) {
+        runningJobs.remove(taskId)?.cancel()
+        updateTask(taskId) {
+            if (it.status == TransferStatus.RUNNING) {
+                it.copy(status = TransferStatus.CANCELLED, errorMessage = "已取消")
+            } else it
+        }
+        if (context != null) stopForegroundIfIdle(context)
+    }
+
+    fun retryTask(taskId: String) {
+        val action = retryHandlers.remove(taskId) ?: return
+        _tasks.update { list -> list.filterNot { it.id == taskId } }
+        action()
+    }
 
     fun enqueueDownload(
         context: Context,
@@ -44,10 +66,13 @@ object TransferManager {
         onFinished: (Result<File>) -> Unit = {}
     ) {
         val taskId = UUID.randomUUID().toString()
+        retryHandlers[taskId] = {
+            enqueueDownload(context, peer, remotePath, fileName, destFile, credentials, onFinished)
+        }
         addTask(TransferTask(id = taskId, fileName = fileName, direction = TransferDirection.DOWNLOAD))
         startForegroundIfNeeded(context)
 
-        scope.launch {
+        val job = scope.launch {
             val result = runCatching {
                 val onProgress: (Long, Long) -> Unit = { copied, total ->
                     updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
@@ -55,10 +80,14 @@ object TransferManager {
                 downloadSingle(peer, remotePath, destFile, credentials, onProgress)
                 destFile
             }
+            runningJobs.remove(taskId)
             finishTask(taskId, result, "下载失败")
             stopForegroundIfIdle(context)
-            onFinished(result)
+            if (result.exceptionOrNull() !is CancellationException) {
+                onFinished(result)
+            }
         }
+        runningJobs[taskId] = job
     }
 
     fun enqueueDownloadDirectory(
@@ -71,10 +100,13 @@ object TransferManager {
         onFinished: (Result<File>) -> Unit = {}
     ) {
         val taskId = UUID.randomUUID().toString()
+        retryHandlers[taskId] = {
+            enqueueDownloadDirectory(context, peer, remoteDirPath, folderName, destParentDir, credentials, onFinished)
+        }
         addTask(TransferTask(id = taskId, fileName = "$folderName/", direction = TransferDirection.DOWNLOAD))
         startForegroundIfNeeded(context)
 
-        scope.launch {
+        val job = scope.launch {
             val result = runCatching {
                 val targetDir = File(destParentDir, folderName).apply { mkdirs() }
                 var copiedTotal = 0L
@@ -103,10 +135,14 @@ object TransferManager {
                 walk(remoteDirPath, targetDir)
                 targetDir
             }
+            runningJobs.remove(taskId)
             finishTask(taskId, result, "目录下载失败")
             stopForegroundIfIdle(context)
-            onFinished(result)
+            if (result.exceptionOrNull() !is CancellationException) {
+                onFinished(result)
+            }
         }
+        runningJobs[taskId] = job
     }
 
     fun enqueueUpload(
@@ -118,6 +154,9 @@ object TransferManager {
         onFinished: (Result<Unit>) -> Unit = {}
     ) {
         val taskId = UUID.randomUUID().toString()
+        retryHandlers[taskId] = {
+            enqueueUpload(context, peer, remoteDirPath, localFile, credentials, onFinished)
+        }
         addTask(
             TransferTask(
                 id = taskId,
@@ -128,17 +167,21 @@ object TransferManager {
         )
         startForegroundIfNeeded(context)
 
-        scope.launch {
+        val job = scope.launch {
             val result = runCatching {
                 val onProgress: (Long, Long) -> Unit = { sent, total ->
                     updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
                 }
                 uploadSingle(peer, remoteDirPath, localFile, credentials, onProgress)
             }
+            runningJobs.remove(taskId)
             finishTask(taskId, result, "上传失败")
             stopForegroundIfIdle(context)
-            onFinished(result)
+            if (result.exceptionOrNull() !is CancellationException) {
+                onFinished(result)
+            }
         }
+        runningJobs[taskId] = job
     }
 
     fun enqueueUploadDirectory(
@@ -150,6 +193,9 @@ object TransferManager {
         onFinished: (Result<Unit>) -> Unit = {}
     ) {
         val taskId = UUID.randomUUID().toString()
+        retryHandlers[taskId] = {
+            enqueueUploadDirectory(context, peer, remoteParentDirPath, localDir, credentials, onFinished)
+        }
         val totalSize = localDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
         addTask(
             TransferTask(
@@ -161,7 +207,7 @@ object TransferManager {
         )
         startForegroundIfNeeded(context)
 
-        scope.launch {
+        val job = scope.launch {
             val result = runCatching {
                 var sentTotal = 0L
                 suspend fun walk(curLocal: File, curRemoteParent: String) {
@@ -190,10 +236,14 @@ object TransferManager {
                 }
                 walk(localDir, remoteParentDirPath)
             }
+            runningJobs.remove(taskId)
             finishTask(taskId, result, "目录上传失败")
             stopForegroundIfIdle(context)
-            onFinished(result)
+            if (result.exceptionOrNull() !is CancellationException) {
+                onFinished(result)
+            }
         }
+        runningJobs[taskId] = job
     }
 
     private suspend fun downloadSingle(
@@ -229,6 +279,7 @@ object TransferManager {
     private fun <T> finishTask(taskId: String, result: Result<T>, fallbackError: String) {
         result.fold(
             onSuccess = {
+                retryHandlers.remove(taskId)
                 updateTask(taskId) {
                     it.copy(
                         status = TransferStatus.COMPLETED,
@@ -237,8 +288,12 @@ object TransferManager {
                 }
             },
             onFailure = { err ->
-                updateTask(taskId) {
-                    it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: fallbackError)
+                if (err is CancellationException) {
+                    updateTask(taskId) { it.copy(status = TransferStatus.CANCELLED, errorMessage = "已取消") }
+                } else {
+                    updateTask(taskId) {
+                        it.copy(status = TransferStatus.FAILED, errorMessage = err.message ?: fallbackError)
+                    }
                 }
             }
         )

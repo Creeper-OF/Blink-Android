@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -23,12 +25,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.creeperof.blink.data.TransferDirection
 import com.creeperof.blink.data.TransferStatus
 import com.creeperof.blink.data.TransferTask
 import com.creeperof.blink.data.formatFileSize
+import com.creeperof.blink.service.TransferManager
 
 @Composable
 fun TransferBanner(
@@ -36,6 +40,7 @@ fun TransferBanner(
     onDismissCompleted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val latest = tasks.firstOrNull()
     AnimatedVisibility(visible = latest != null, modifier = modifier) {
         if (latest == null) return@AnimatedVisibility
@@ -57,6 +62,7 @@ fun TransferBanner(
                     val icon = when (latest.status) {
                         TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
                         TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
+                        TransferStatus.CANCELLED -> Icons.Rounded.Cancel
                         TransferStatus.RUNNING -> if (latest.direction == TransferDirection.DOWNLOAD) {
                             Icons.Rounded.CloudDownload
                         } else {
@@ -66,6 +72,7 @@ fun TransferBanner(
                     val tint = when (latest.status) {
                         TransferStatus.COMPLETED -> MaterialTheme.colorScheme.primary
                         TransferStatus.FAILED -> MaterialTheme.colorScheme.error
+                        TransferStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
                         TransferStatus.RUNNING -> MaterialTheme.colorScheme.primary
                     }
                     Icon(icon, contentDescription = null, tint = tint)
@@ -87,6 +94,7 @@ fun TransferBanner(
                             }
                             TransferStatus.COMPLETED -> if (latest.direction == TransferDirection.DOWNLOAD) "已下载到 Download/Blink" else "上传完成"
                             TransferStatus.FAILED -> latest.errorMessage ?: "传输失败"
+                            TransferStatus.CANCELLED -> "传输已取消"
                         }
                         Text(
                             text = subtitle,
@@ -96,7 +104,16 @@ fun TransferBanner(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (latest.status != TransferStatus.RUNNING) {
+                    if (latest.status == TransferStatus.RUNNING) {
+                        IconButton(onClick = { TransferManager.cancelTask(latest.id, context) }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "取消传输")
+                        }
+                    } else {
+                        if (latest.status == TransferStatus.FAILED || latest.status == TransferStatus.CANCELLED) {
+                            IconButton(onClick = { TransferManager.retryTask(latest.id) }) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "重试")
+                            }
+                        }
                         IconButton(onClick = onDismissCompleted) {
                             Icon(Icons.Rounded.Close, contentDescription = "关闭")
                         }

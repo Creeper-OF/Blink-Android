@@ -24,8 +24,19 @@ data class LocalFileItem(
     val childCount: Int = 0,
     val contentUri: String? = null,
     val width: Int = 0,
-    val height: Int = 0
+    val height: Int = 0,
+    val durationMs: Long = 0L
 ) {
+    val formattedDuration: String?
+        get() {
+            if (durationMs <= 0L) return null
+            val totalSec = durationMs / 1000L
+            val h = totalSec / 3600L
+            val m = (totalSec % 3600L) / 60L
+            val sec = totalSec % 60L
+            return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+            else String.format(Locale.US, "%02d:%02d", m, sec)
+        }
     /** Prefer MediaStore content:// URI for fast thumbnail decoding when available. */
     val thumbnailModel: Any
         get() = contentUri ?: file
