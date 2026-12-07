@@ -207,34 +207,13 @@ fun BlinkApp(
         }
     }
 
-    val activeMedia = mediaPayload
-    if (activeMedia != null) {
-        MediaViewerScreen(
-            payload = activeMedia,
-            onBack = { mediaPayload = null }
-        )
-        return
-    }
-
-    val editingFile = textEditorFile
-    if (editingFile != null) {
-        TextEditorScreen(
-            file = editingFile,
-            onBack = {
-                textEditorFile = null
-                viewModel.refreshPane(state.activePane)
-            }
-        )
-        return
-    }
-
     val activePaneState = state.activePaneState
 
-    // Always handle system back:
+    // Always handle system back when no full-screen overlay is active:
     // 1. Close drawer if open
     // 2. Step up inside active pane (including / -> Home and Remote / -> Home)
     // 3. On Home: require 2 back swipes within 2 seconds to exit app
-    BackHandler(enabled = true) {
+    BackHandler(enabled = mediaPayload == null && textEditorFile == null) {
         when {
             drawerState.isOpen -> scope.launch { drawerState.close() }
             activePaneState.isSelectionMode || activePaneState.canStepUp -> viewModel.stepUp(state.activePane)
@@ -250,6 +229,7 @@ fun BlinkApp(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -661,6 +641,24 @@ fun BlinkApp(
                 }
             }
         }
+    }
+
+    mediaPayload?.let { activeMedia ->
+        MediaViewerScreen(
+            payload = activeMedia,
+            onBack = { mediaPayload = null }
+        )
+    }
+
+    textEditorFile?.let { editingFile ->
+        TextEditorScreen(
+            file = editingFile,
+            onBack = {
+                textEditorFile = null
+                viewModel.refreshPane(state.activePane, silent = true)
+            }
+        )
+    }
     }
 
     val authPaneId = when {

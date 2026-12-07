@@ -21,13 +21,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -57,7 +60,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -140,6 +145,8 @@ fun PaneContentView(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scrollPositions = remember(paneId) { mutableMapOf<String, Pair<Int, Int>>() }
+
     val runIfActive: (() -> Unit) -> Unit = { action ->
         if (isDualPane && !isActive) {
             onFocusPane()
@@ -301,36 +308,58 @@ fun PaneContentView(
                                     modifier = Modifier.align(Alignment.Center)
                                 )
                             } else if (!isDualPane && viewLayoutMode != ViewLayoutMode.LIST) {
-                                LazyVerticalGrid(
-                                    columns = GridCells.Fixed(gridColumns.coerceAtMost(4)),
-                                    contentPadding = PaddingValues(3.dp),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    modifier = Modifier.fillMaxSize().then(pinchGridModifier)
-                                ) {
-                                    items(groups, key = { it.folderPath }) { group ->
-                                        CategoryFolderGridCard(
-                                            group = group,
-                                            onClick = { runIfActive { onOpenCategoryFolder(group.folderPath) } }
-                                        )
+                                val scrollKey = "${mode}|groups|grid"
+                                key(scrollKey) {
+                                    val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                    val gridState = rememberLazyGridState(saved.first, saved.second)
+                                    DisposableEffect(scrollKey) {
+                                        onDispose {
+                                            scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+                                        }
+                                    }
+                                    LazyVerticalGrid(
+                                        state = gridState,
+                                        columns = GridCells.Fixed(gridColumns.coerceAtMost(4)),
+                                        contentPadding = PaddingValues(3.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        modifier = Modifier.fillMaxSize().then(pinchGridModifier)
+                                    ) {
+                                        items(groups, key = { it.folderPath }) { group ->
+                                            CategoryFolderGridCard(
+                                                group = group,
+                                                onClick = { runIfActive { onOpenCategoryFolder(group.folderPath) } }
+                                            )
+                                        }
                                     }
                                 }
                             } else {
-                                LazyColumn(
-                                    contentPadding = PaddingValues(
-                                        horizontal = if (isDualPane) 4.dp else 10.dp,
-                                        vertical = 4.dp
-                                    ),
-                                    modifier = Modifier.fillMaxSize()
-                                ) {
-                                    items(groups, key = { it.folderPath }) { group ->
-                                        CategoryFolderRow(
-                                            group = group,
-                                            compact = isDualPane,
-                                            onClick = { runIfActive { onOpenCategoryFolder(group.folderPath) } }
-                                        )
-                                        if (isDualPane) {
-                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                val scrollKey = "${mode}|groups|list"
+                                key(scrollKey) {
+                                    val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                    val listState = rememberLazyListState(saved.first, saved.second)
+                                    DisposableEffect(scrollKey) {
+                                        onDispose {
+                                            scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                                        }
+                                    }
+                                    LazyColumn(
+                                        state = listState,
+                                        contentPadding = PaddingValues(
+                                            horizontal = if (isDualPane) 4.dp else 10.dp,
+                                            vertical = 4.dp
+                                        ),
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
+                                        items(groups, key = { it.folderPath }) { group ->
+                                            CategoryFolderRow(
+                                                group = group,
+                                                compact = isDualPane,
+                                                onClick = { runIfActive { onOpenCategoryFolder(group.folderPath) } }
+                                            )
+                                            if (isDualPane) {
+                                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                            }
                                         }
                                     }
                                 }
@@ -353,64 +382,97 @@ fun PaneContentView(
                                     modifier = Modifier.align(Alignment.Center)
                                 )
                                 !isDualPane && viewLayoutMode == ViewLayoutMode.WATERFALL -> {
-                                    LazyVerticalStaggeredGrid(
-                                        columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
-                                        contentPadding = PaddingValues(3.dp),
-                                        verticalItemSpacing = 3.dp,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                        modifier = Modifier.fillMaxSize().then(pinchGridModifier)
-                                    ) {
-                                        items(items, key = { it.path }) { item ->
-                                            LocalWaterfallCard(
-                                                item = item,
-                                                selected = item.path in pane.selectedKeys,
-                                                onClick = { runIfActive { onLocalItemClick(item) } },
-                                                onLongClick = { runIfActive { onLocalItemLongClick(item) } }
-                                            )
+                                    val scrollKey = "${mode}|${pane.openedCategoryFolderPath}|waterfall"
+                                    key(scrollKey) {
+                                        val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                        val staggeredState = rememberLazyStaggeredGridState(saved.first, saved.second)
+                                        DisposableEffect(scrollKey) {
+                                            onDispose {
+                                                scrollPositions[scrollKey] = staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
+                                            }
+                                        }
+                                        LazyVerticalStaggeredGrid(
+                                            state = staggeredState,
+                                            columns = StaggeredGridCells.Fixed(gridColumns.coerceIn(2, 5)),
+                                            contentPadding = PaddingValues(3.dp),
+                                            verticalItemSpacing = 3.dp,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            modifier = Modifier.fillMaxSize().then(pinchGridModifier)
+                                        ) {
+                                            items(items, key = { it.path }) { item ->
+                                                LocalWaterfallCard(
+                                                    item = item,
+                                                    selected = item.path in pane.selectedKeys,
+                                                    onClick = { runIfActive { onLocalItemClick(item) } },
+                                                    onLongClick = { runIfActive { onLocalItemLongClick(item) } }
+                                                )
+                                            }
                                         }
                                     }
                                 }
                                 !isDualPane && viewLayoutMode == ViewLayoutMode.GRID -> {
-                                    LazyVerticalGrid(
-                                        columns = GridCells.Fixed(gridColumns),
-                                        contentPadding = PaddingValues(if (gridColumns >= 5) 6.dp else 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
-                                        modifier = Modifier.fillMaxSize().then(pinchGridModifier)
-                                    ) {
-                                        items(items, key = { it.path }) { item ->
-                                            LocalFileGridTile(
-                                                item = item,
-                                                columns = gridColumns,
-                                                selected = item.path in pane.selectedKeys,
-                                                onClick = { runIfActive { onLocalItemClick(item) } },
-                                                onLongClick = { runIfActive { onLocalItemLongClick(item) } }
-                                            )
+                                    val scrollKey = "${mode}|${pane.openedCategoryFolderPath}|grid"
+                                    key(scrollKey) {
+                                        val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                        val gridState = rememberLazyGridState(saved.first, saved.second)
+                                        DisposableEffect(scrollKey) {
+                                            onDispose {
+                                                scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+                                            }
+                                        }
+                                        LazyVerticalGrid(
+                                            state = gridState,
+                                            columns = GridCells.Fixed(gridColumns),
+                                            contentPadding = PaddingValues(if (gridColumns >= 5) 6.dp else 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 5) 6.dp else 10.dp),
+                                            modifier = Modifier.fillMaxSize().then(pinchGridModifier)
+                                        ) {
+                                            items(items, key = { it.path }) { item ->
+                                                LocalFileGridTile(
+                                                    item = item,
+                                                    columns = gridColumns,
+                                                    selected = item.path in pane.selectedKeys,
+                                                    onClick = { runIfActive { onLocalItemClick(item) } },
+                                                    onLongClick = { runIfActive { onLocalItemLongClick(item) } }
+                                                )
+                                            }
                                         }
                                     }
                                 }
                                 else -> {
-                                    LazyColumn(
-                                        contentPadding = PaddingValues(
-                                            horizontal = if (isDualPane) 4.dp else 10.dp,
-                                            vertical = 4.dp
-                                        ),
-                                        modifier = Modifier.fillMaxSize()
-                                    ) {
-                                        items(items, key = { it.path }) { item ->
-                                            LocalFileListRow(
-                                                item = item,
-                                                compact = isDualPane,
-                                                selected = item.path in pane.selectedKeys,
-                                                onClick = { runIfActive { onLocalItemClick(item) } },
-                                                onLongClick = { runIfActive { onLocalItemLongClick(item) } },
-                                                onRename = { runIfActive { onLocalRename(item.file) } },
-                                                onDelete = { runIfActive { onLocalDelete(item.file) } },
-                                                onUnzip = if (item.isZip) ({ runIfActive { onLocalUnzip(item.file) } }) else null,
-                                                onProperties = { runIfActive { onLocalProperties(item.file) } }
-                                            )
-                                            if (isDualPane) {
-                                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                    val scrollKey = "${mode}|${pane.openedCategoryFolderPath}|list"
+                                    key(scrollKey) {
+                                        val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                        val listState = rememberLazyListState(saved.first, saved.second)
+                                        DisposableEffect(scrollKey) {
+                                            onDispose {
+                                                scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                                            }
+                                        }
+                                        LazyColumn(
+                                            state = listState,
+                                            contentPadding = PaddingValues(
+                                                horizontal = if (isDualPane) 4.dp else 10.dp,
+                                                vertical = 4.dp
+                                            ),
+                                            modifier = Modifier.fillMaxSize()
+                                        ) {
+                                            items(items, key = { it.path }) { item ->
+                                                LocalFileListRow(
+                                                    item = item,
+                                                    compact = isDualPane,
+                                                    selected = item.path in pane.selectedKeys,
+                                                    onClick = { runIfActive { onLocalItemClick(item) } },
+                                                    onLongClick = { runIfActive { onLocalItemLongClick(item) } },
+                                                    onRename = { runIfActive { onLocalRename(item.file) } },
+                                                    onDelete = { runIfActive { onLocalDelete(item.file) } },
+                                                    onUnzip = if (item.isZip) ({ runIfActive { onLocalUnzip(item.file) } }) else null,
+                                                    onProperties = { runIfActive { onLocalProperties(item.file) } }
+                                                )
+                                                if (isDualPane) {
+                                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                                }
                                             }
                                         }
                                     }
@@ -437,25 +499,36 @@ fun PaneContentView(
                             modifier = Modifier.align(Alignment.Center)
                         )
                         else -> {
-                            LazyColumn(
-                                contentPadding = PaddingValues(
-                                    horizontal = if (isDualPane) 4.dp else 10.dp,
-                                    vertical = 4.dp
-                                ),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                items(entries, key = { it.remotePath }) { entry ->
-                                    RemoteEntryRow(
-                                        entry = entry,
-                                        compact = isDualPane,
-                                        selected = entry.remotePath in pane.selectedKeys,
-                                        canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
-                                        onClick = { runIfActive { onRemoteEntryClick(entry) } },
-                                        onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
-                                        onDownload = { runIfActive { onRemoteDownload(entry) } }
-                                    )
-                                    if (isDualPane) {
-                                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                            val scrollKey = "remote|${mode.peer.id}|${mode.remotePath}"
+                            key(scrollKey) {
+                                val saved = scrollPositions[scrollKey] ?: (0 to 0)
+                                val listState = rememberLazyListState(saved.first, saved.second)
+                                DisposableEffect(scrollKey) {
+                                    onDispose {
+                                        scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                                    }
+                                }
+                                LazyColumn(
+                                    state = listState,
+                                    contentPadding = PaddingValues(
+                                        horizontal = if (isDualPane) 4.dp else 10.dp,
+                                        vertical = 4.dp
+                                    ),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    items(entries, key = { it.remotePath }) { entry ->
+                                        RemoteEntryRow(
+                                            entry = entry,
+                                            compact = isDualPane,
+                                            selected = entry.remotePath in pane.selectedKeys,
+                                            canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
+                                            onClick = { runIfActive { onRemoteEntryClick(entry) } },
+                                            onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
+                                            onDownload = { runIfActive { onRemoteDownload(entry) } }
+                                        )
+                                        if (isDualPane) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                        }
                                     }
                                 }
                             }

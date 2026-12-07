@@ -33,6 +33,8 @@ import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.service.TransferManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,10 +76,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val mediaBucketCache = ConcurrentHashMap<FileCategory, List<CategoryFolderGroup>>()
     private val mediaFlatCache = ConcurrentHashMap<FileCategory, List<LocalFileItem>>()
 
+    private var mediaObserverJob: Job? = null
+
     private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
-            invalidateMediaCaches()
-            prewarmMediaCategories()
+            mediaObserverJob?.cancel()
+            mediaObserverJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(500L)
+                invalidateMediaCaches()
+                prewarmMediaCategories()
+            }
         }
     }
 
@@ -129,6 +137,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        mediaObserverJob?.cancel()
         runCatching {
             getApplication<Application>().contentResolver.unregisterContentObserver(mediaObserver)
         }
@@ -172,8 +181,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun setShowHiddenFiles(enabled: Boolean) {
         settingsStore.showHiddenFiles = enabled
         _uiState.update { it.copy(showHiddenFiles = enabled) }
-        refreshPane(PaneId.LEFT)
-        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT)
+        refreshPane(PaneId.LEFT, silent = true)
+        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
     }
 
     fun swapPanes() {
@@ -204,15 +213,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 rightPane = it.rightPane.copy(openedCategoryFolderPath = null)
             )
         }
-        refreshPane(PaneId.LEFT)
-        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT)
+        refreshPane(PaneId.LEFT, silent = true)
+        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
     }
 
     fun setSortSpec(spec: SortSpec) {
         settingsStore.sortSpec = spec
         _uiState.update { it.copy(sortSpec = spec) }
-        refreshPane(PaneId.LEFT)
-        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT)
+        refreshPane(PaneId.LEFT, silent = true)
+        if (_uiState.value.isDualPane) refreshPane(PaneId.RIGHT, silent = true)
     }
 
     fun setSearchQuery(q: String) {
@@ -433,7 +442,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun refreshPane(paneId: PaneId = _uiState.value.activePane) {
+    fun refreshPane(paneId: PaneId = _uiState.value.activePane, silent: Boolean = false) {
         val state = _uiState.value
         val pane = state.pane(paneId)
         when (val mode = pane.mode) {
@@ -442,7 +451,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             PaneMode.CloudPlaceholder -> Unit
             is PaneMode.LocalDir -> {
                 viewModelScope.launch {
-                    updatePane(paneId) { it.copy(isLoading = true, error = null) }
+                    if (!silent || pane.localItems.isEmpty()) {
+                        updatePane(paneId) { it.copy(isLoading = true, error = null) }
+                    }
                     val res = runCatching {
                         localRepo.listDirectory(File(mode.path), state.showHiddenFiles, state.sortSpec)
                     }
@@ -474,7 +485,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                                 selectedKeys = emptySet()
                             )
                         }
-                    } else {
+                    } else if (!silent || pane.categoryGroups.isEmpty()) {
                         updatePane(paneId) { it.copy(isLoading = true, error = null) }
                     }
                     viewModelScope.launch {
@@ -563,7 +574,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             selectedKeys = emptySet()
                         )
                     }
-                } else {
+                } else if (!silent || pane.localItems.isEmpty()) {
                     updatePane(paneId) { it.copy(isLoading = true, error = null) }
                 }
 
@@ -617,7 +628,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is PaneMode.RemoteDir -> {
                 viewModelScope.launch {
-                    updatePane(paneId) { it.copy(isLoading = true, error = null, needsAuth = false) }
+                    if (!silent || pane.remoteEntries.isEmpty()) {
+                        updatePane(paneId) { it.copy(isLoading = true, error = null, needsAuth = false) }
+                    }
                     val creds = _uiState.value.pane(paneId).credentials
                     val res = runCatching {
                         when (mode.peer.protocol) {
@@ -738,7 +751,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     runCatching { localRepo.createFolder(File(mode.path), name) }.fold(
                         onSuccess = {
                             showMessage("已创建文件夹：$name")
-                            refreshPane(paneId)
+                            refreshPane(paneId, silent = true)
                         },
                         onFailure = { showMessage(it.message ?: "创建失败") }
                     )
@@ -760,7 +773,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }.fold(
                         onSuccess = {
                             showMessage("已在远端创建文件夹：$name")
-                            refreshPane(paneId)
+                            refreshPane(paneId, silent = true)
                         },
                         onFailure = { showMessage(it.message ?: "创建失败") }
                     )
@@ -773,10 +786,19 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun renameLocalFile(target: File, newName: String, paneId: PaneId = _uiState.value.activePane) {
         viewModelScope.launch {
             runCatching { localRepo.renameFile(target, newName) }.fold(
-                onSuccess = {
+                onSuccess = { renamed ->
                     invalidateMediaCaches()
+                    val oldPath = target.absolutePath
+                    val updatedItem = LocalFileItem.fromFile(renamed)
+                    updatePane(paneId) { pane ->
+                        val replaced = pane.localItems.map { if (it.path == oldPath) updatedItem else it }
+                        pane.copy(
+                            localItems = LocalFileRepository.sortItems(replaced, _uiState.value.sortSpec),
+                            selectedKeys = pane.selectedKeys - oldPath
+                        )
+                    }
                     showMessage("已重命名为 $newName")
-                    refreshPane(paneId)
+                    refreshPane(paneId, silent = true)
                 },
                 onFailure = { showMessage(it.message ?: "重命名失败") }
             )
@@ -794,8 +816,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     runCatching { localRepo.deleteFiles(targets) }.fold(
                         onSuccess = {
                             invalidateMediaCaches()
-                    showMessage("已删除 ${targets.size} 项")
-                            refreshPane(paneId)
+                            val removedPaths = targets.map { it.absolutePath }.toSet()
+                            updatePane(paneId) { cur ->
+                                cur.copy(
+                                    localItems = cur.localItems.filterNot { it.path in removedPaths },
+                                    selectedKeys = cur.selectedKeys - removedPaths
+                                )
+                            }
+                            showMessage("已删除 ${targets.size} 项")
+                            refreshPane(paneId, silent = true)
                         },
                         onFailure = { showMessage(it.message ?: "删除失败") }
                     )
@@ -817,8 +846,17 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             }
                         }.onFailure { failed = it.message }
                     }
+                    if (failed == null) {
+                        val removedPaths = targets.map { it.remotePath }.toSet()
+                        updatePane(paneId) { cur ->
+                            cur.copy(
+                                remoteEntries = cur.remoteEntries.filterNot { it.remotePath in removedPaths },
+                                selectedKeys = cur.selectedKeys - removedPaths
+                            )
+                        }
+                    }
                     showMessage(failed ?: "已删除 ${targets.size} 项")
-                    refreshPane(paneId)
+                    refreshPane(paneId, silent = true)
                 }
             }
             else -> Unit
@@ -836,7 +874,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             runCatching { localRepo.zipFiles(targets, File(dirPath, finalName)) }.fold(
                 onSuccess = {
                     showMessage("已压缩为 $finalName")
-                    refreshPane(paneId)
+                    refreshPane(paneId, silent = true)
                 },
                 onFailure = { showMessage(it.message ?: "压缩失败") }
             )
@@ -850,7 +888,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 onSuccess = {
                     invalidateMediaCaches()
                     showMessage("已解压到 ${destDir.name}")
-                    refreshPane(paneId)
+                    refreshPane(paneId, silent = true)
                 },
                 onFailure = { showMessage(it.message ?: "解压失败") }
             )
@@ -890,7 +928,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 onSuccess = {
                     invalidateMediaCaches()
                     _uiState.update { it.copy(clipboard = null, message = if (clip.op == ClipboardOp.COPY) "复制完成" else "移动完成") }
-                    refreshPane(paneId)
+                    refreshPane(paneId, silent = true)
                 },
                 onFailure = { showMessage(it.message ?: "粘贴失败") }
             )
@@ -921,8 +959,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     onSuccess = {
                         invalidateMediaCaches()
                     showMessage(if (move) "已移动 ${files.size} 项到另一侧" else "已复制 ${files.size} 项到另一侧")
-                        refreshPane(srcId)
-                        refreshPane(dstId)
+                        refreshPane(srcId, silent = true)
+                        refreshPane(dstId, silent = true)
                     },
                     onFailure = { showMessage(it.message ?: "操作失败") }
                 )
@@ -955,7 +993,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     res.fold(
                         onSuccess = {
                             showMessage("已上传 ${file.name} 到 ${dstMode.peer.deviceName}")
-                            refreshPane(dstId)
+                            refreshPane(dstId, silent = true)
                         },
                         onFailure = { err -> showMessage(err.message ?: "上传失败") }
                     )
@@ -985,7 +1023,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     res.fold(
                         onSuccess = {
                             showMessage("已下载 ${entry.name}")
-                            refreshPane(dstId)
+                            refreshPane(dstId, silent = true)
                         },
                         onFailure = { err -> showMessage(err.message ?: "下载失败") }
                     )
@@ -1046,7 +1084,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 res.fold(
                     onSuccess = {
                         showMessage("已上传：${tempFile.name}")
-                        refreshPane(paneId)
+                        refreshPane(paneId, silent = true)
                     },
                     onFailure = { err -> showMessage(err.message ?: "上传失败") }
                 )
