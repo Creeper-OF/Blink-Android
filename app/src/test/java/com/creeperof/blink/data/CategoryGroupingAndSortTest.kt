@@ -1,6 +1,8 @@
 package com.creeperof.blink.data
 
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -48,5 +50,23 @@ class CategoryGroupingAndSortTest {
             listOf("c.apk", "a.png", "b.txt"),
             LocalFileRepository.sortItems(items, SortSpec(SortField.TYPE, true)).map { it.name }
         )
+    }
+
+    @Test
+    fun scansOverOneThousandImagesWithoutDroppingPicturesFolder() = runTest {
+        val dcim = tempFolder.newFolder("DCIM", "Camera")
+        val pictures = tempFolder.newFolder("Pictures")
+        for (i in 1..900) {
+            File(dcim, "img_$i.jpg").writeBytes(byteArrayOf(1))
+        }
+        File(pictures, "wallpaper.png").writeBytes(byteArrayOf(2))
+
+        val repo = LocalFileRepository()
+        val found = repo.scanByCategory(tempFolder.root, FileCategory.IMAGE)
+        val groups = LocalFileRepository.groupByParentFolder(found)
+
+        assertEquals(901, found.size)
+        assertTrue(groups.any { it.folderName == "Pictures" })
+        assertTrue(groups.any { it.folderName == "Camera" })
     }
 }

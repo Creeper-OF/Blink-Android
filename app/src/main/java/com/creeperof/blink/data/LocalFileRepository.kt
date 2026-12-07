@@ -1,5 +1,8 @@
 package com.creeperof.blink.data
 
+import android.content.Context
+import android.net.Uri
+import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
@@ -8,6 +11,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.PriorityQueue
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -40,7 +44,9 @@ data class CategoryFolderGroup(
     val coverItem: LocalFileItem? get() = items.firstOrNull()
 }
 
-class LocalFileRepository {
+class LocalFileRepository(
+    private val context: Context? = null
+) {
 
     suspend fun listDirectory(
         dir: File,
@@ -59,8 +65,7 @@ class LocalFileRepository {
         rootDir: File,
         category: FileCategory,
         showHidden: Boolean = false,
-        sortSpec: SortSpec = SortSpec(SortField.TIME, ascending = false),
-        maxResults: Int = 800
+        sortSpec: SortSpec = SortSpec(SortField.TIME, ascending = false)
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
         if (category == FileCategory.DOWNLOAD) {
             val dlDir = File(rootDir, "Download")
@@ -70,11 +75,28 @@ class LocalFileRepository {
             return@withContext scanRecentFiles(rootDir, showHidden = showHidden, maxResults = 150)
         }
 
+        // For Images / Videos / Audio: query Android MediaStore first (instant, full index, never misses Pictures/DCIM/WeChat)
+        if (context != null && !showHidden) {
+            val mediaUri = when (category) {
+                FileCategory.IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                FileCategory.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                FileCategory.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                else -> null
+            }
+            if (mediaUri != null) {
+                val fromMediaStore = queryMediaStoreCategory(context, mediaUri)
+                if (fromMediaStore.isNotEmpty()) {
+                    return@withContext sortItems(fromMediaStore, sortSpec)
+                }
+            }
+        }
+
+        // Full disk walk without artificial 800-file truncation so Pictures/ and later folders are never starved
         val matches = mutableListOf<LocalFileItem>()
         val stack = ArrayDeque<File>()
         if (rootDir.exists() && rootDir.isDirectory) stack.add(rootDir)
 
-        while (stack.isNotEmpty() && matches.size < maxResults) {
+        while (stack.isNotEmpty()) {
             val current = stack.removeLast()
             val children = current.listFiles() ?: continue
             for (child in children) {
@@ -94,10 +116,7 @@ class LocalFileRepository {
                         FileCategory.APK -> item.isApk
                         FileCategory.DOWNLOAD, FileCategory.RECENT -> false
                     }
-                    if (hit) {
-                        matches += item
-                        if (matches.size >= maxResults) break
-                    }
+                    if (hit) matches += item
                 }
             }
         }
@@ -109,11 +128,17 @@ class LocalFileRepository {
         showHidden: Boolean = false,
         maxResults: Int = 150
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
-        val collected = mutableListOf<LocalFileItem>()
+        if (context != null && !showHidden) {
+            val fromMediaStore = queryMediaStoreRecent(context, maxResults)
+            if (fromMediaStore.isNotEmpty()) return@withContext fromMediaStore
+        }
+
+        // Min-heap of size maxResults across the ENTIRE storage so truly newest files are never missed
+        val topHeap = PriorityQueue<LocalFileItem>(maxResults + 1, compareBy { it.lastModified })
         val stack = ArrayDeque<File>()
         if (rootDir.exists() && rootDir.isDirectory) stack.add(rootDir)
 
-        while (stack.isNotEmpty() && collected.size < 2000) {
+        while (stack.isNotEmpty()) {
             val current = stack.removeLast()
             val children = current.listFiles() ?: continue
             for (child in children) {
@@ -123,13 +148,106 @@ class LocalFileRepository {
                     if (lower == "android" && current == rootDir) continue
                     stack.add(child)
                 } else {
-                    collected += LocalFileItem.fromFile(child)
+                    val mod = child.lastModified()
+                    if (topHeap.size < maxResults) {
+                        topHeap.offer(LocalFileItem.fromFile(child))
+                    } else if (mod > topHeap.peek().lastModified) {
+                        topHeap.poll()
+                        topHeap.offer(LocalFileItem.fromFile(child))
+                    }
                 }
             }
         }
-        collected.sortedByDescending { it.lastModified }.take(maxResults)
+        topHeap.sortedByDescending { it.lastModified }
     }
 
+    @Suppress("DEPRECATION")
+    private fun queryMediaStoreCategory(ctx: Context, uri: Uri): List<LocalFileItem> {
+        val projection = arrayOf(
+            MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED
+        )
+        val result = mutableListOf<LocalFileItem>()
+        runCatching {
+            ctx.contentResolver.query(
+                uri,
+                projection,
+                null,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                while (cursor.moveToNext()) {
+                    val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
+                    if (path.isNullOrBlank()) continue
+                    val file = File(path)
+                    if (!file.exists()) continue
+                    val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: file.name
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else file.length()
+                    val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else (file.lastModified() / 1000L)
+                    result += LocalFileItem(
+                        file = file,
+                        name = name,
+                        path = path,
+                        isDirectory = false,
+                        sizeBytes = size,
+                        lastModified = modSec * 1000L
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryMediaStoreRecent(ctx: Context, maxResults: Int): List<LocalFileItem> {
+        val uri = MediaStore.Files.getContentUri("external")
+        val projection = arrayOf(
+            MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED
+        )
+        val selection = "${MediaStore.Files.FileColumns.MEDIA_TYPE} != ${MediaStore.Files.FileColumns.MEDIA_TYPE_NONE} AND ${MediaStore.MediaColumns.SIZE} > 0"
+        val result = mutableListOf<LocalFileItem>()
+        runCatching {
+            ctx.contentResolver.query(
+                uri,
+                projection,
+                selection,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                while (cursor.moveToNext() && result.size < maxResults) {
+                    val path = if (dataIdx >= 0) cursor.getString(dataIdx) else null
+                    if (path.isNullOrBlank()) continue
+                    val file = File(path)
+                    if (!file.exists() || file.isDirectory || file.name.startsWith(".")) continue
+                    val name = (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: file.name
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else file.length()
+                    val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else (file.lastModified() / 1000L)
+                    result += LocalFileItem(
+                        file = file,
+                        name = name,
+                        path = path,
+                        isDirectory = false,
+                        sizeBytes = size,
+                        lastModified = modSec * 1000L
+                    )
+                }
+            }
+        }
+        return result
+    }
 
     suspend fun searchRecursive(
         rootDir: File,

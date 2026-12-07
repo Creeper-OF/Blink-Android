@@ -37,7 +37,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
-    private val localRepo = LocalFileRepository()
+    private val localRepo = LocalFileRepository(application)
     private val webDavClient = BlinkWebDavClient()
     private val sftpClient = BlinkSftpClient()
     private val smbClient = BlinkSmbClient()
