@@ -1,6 +1,7 @@
 package com.creeperof.blink.ui.workspace
 
 import com.creeperof.blink.data.AppThemeMode
+import com.creeperof.blink.data.ExternalStorageVolume
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.FolderBookmark
@@ -129,9 +130,11 @@ data class WorkspaceUiState(
     val searchQuery: String = "",
     val searchRecursive: Boolean = false,
     val recursiveSearchResults: List<LocalFileItem>? = null,
+    val remoteRecursiveSearchResults: List<WebDavEntry>? = null,
     val bookmarks: List<FolderBookmark> = emptyList(),
     val remoteBookmarks: List<RemoteBookmark> = emptyList(),
     val storageSpace: StorageSpaceInfo = StorageSpaceInfo(0L, 0L),
+    val externalVolumes: List<ExternalStorageVolume> = emptyList(),
     val savedPeers: List<LanPeer> = emptyList(),
     val discoveredPeers: List<LanPeer> = emptyList(),
     val isScanningPeers: Boolean = false,

@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.creeperof.blink.data.CategoryFolderGroup
+import com.creeperof.blink.data.ExternalStorageVolume
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.RemoteThumbRequest
@@ -153,6 +154,9 @@ fun PaneContentView(
     categoryGrouped: Boolean,
     searchQuery: String,
     recursiveSearchResults: List<LocalFileItem>?,
+    remoteRecursiveSearchResults: List<WebDavEntry>? = null,
+    externalVolumes: List<ExternalStorageVolume> = emptyList(),
+    onOpenExternalVolume: (String) -> Unit = {},
     showSystemStorage: Boolean,
     storageSpace: StorageSpaceInfo,
     savedPeers: List<LanPeer>,
@@ -304,6 +308,8 @@ fun PaneContentView(
                         compact = isDualPane,
                         showSystemStorage = showSystemStorage,
                         storageSpace = storageSpace,
+                        externalVolumes = externalVolumes,
+                        onOpenExternalVolume = { p -> runIfActive { onOpenExternalVolume(p) } },
                         remotePeerCount = savedPeers.size,
                         tileOrder = homeTileOrder,
                         onLongPressTile = { runIfActive { onLongPressHomeTile(it) } },
@@ -707,7 +713,7 @@ fun PaneContentView(
                         pane.remoteEntries
                     } else {
                         val q = searchQuery.trim().lowercase()
-                        pane.remoteEntries.filter { it.name.lowercase().contains(q) }
+                        remoteRecursiveSearchResults ?: pane.remoteEntries.filter { it.name.lowercase().contains(q) }
                     }
                     when {
                         pane.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))

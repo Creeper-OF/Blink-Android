@@ -7,6 +7,9 @@ import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.RemoteStreamProxyServer
+import com.creeperof.blink.protocol.WebDavEntry
+import com.creeperof.blink.ui.components.BatchRenameMode
+import com.creeperof.blink.ui.components.BatchRenamePlanner
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -188,5 +191,20 @@ class BlinkIntegrationTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun remoteBatchRenamePlannerWorks() {
+        val entries = listOf(
+            WebDavEntry(name = "clipA.mp4", remotePath = "/v/clipA.mp4", isDirectory = false, sizeBytes = 100L),
+            WebDavEntry(name = "clipB.mp4", remotePath = "/v/clipB.mp4", isDirectory = false, sizeBytes = 200L)
+        )
+        val seq = BatchRenamePlanner.planRemote(entries, BatchRenameMode.SEQUENCE, "Trip", "")
+        assertEquals("Trip_001.mp4", seq[0].newName)
+        assertEquals("Trip_002.mp4", seq[1].newName)
+
+        val rep = BatchRenamePlanner.planRemote(entries, BatchRenameMode.FIND_REPLACE, "clip", "video")
+        assertEquals("videoA.mp4", rep[0].newName)
+        assertEquals("videoB.mp4", rep[1].newName)
     }
 }

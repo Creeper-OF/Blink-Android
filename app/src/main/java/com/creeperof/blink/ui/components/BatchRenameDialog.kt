@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.creeperof.blink.protocol.WebDavEntry
 import java.io.File
 
 enum class BatchRenameMode(val label: String) {
@@ -31,6 +32,11 @@ enum class BatchRenameMode(val label: String) {
     FIND_REPLACE("查找替换"),
     SEQUENCE("序号命名")
 }
+
+data class RemoteBatchRenameEntry(
+    val source: WebDavEntry,
+    val newName: String
+)
 
 data class BatchRenameEntry(
     val source: File,
@@ -65,6 +71,36 @@ object BatchRenamePlanner {
             }.trim().replace('/', '_').replace('\\', '_')
 
             BatchRenameEntry(source = file, newName = rawNew.ifEmpty { oldName })
+        }
+    }
+
+    fun planRemote(
+        entries: List<WebDavEntry>,
+        mode: BatchRenameMode,
+        arg1: String,
+        arg2: String,
+        startIndex: Int = 1
+    ): List<RemoteBatchRenameEntry> {
+        return entries.mapIndexed { idx, entry ->
+            val oldName = entry.name
+            val dot = if (entry.isDirectory) -1 else oldName.lastIndexOf('.')
+            val stem = if (dot > 0) oldName.substring(0, dot) else oldName
+            val ext = if (dot > 0) oldName.substring(dot) else ""
+
+            val rawNew = when (mode) {
+                BatchRenameMode.PREFIX_SUFFIX -> "${arg1}${stem}${arg2}${ext}"
+                BatchRenameMode.FIND_REPLACE -> {
+                    val replaced = if (arg1.isEmpty()) stem else stem.replace(arg1, arg2)
+                    "$replaced$ext"
+                }
+                BatchRenameMode.SEQUENCE -> {
+                    val base = arg1.trim().ifEmpty { "File" }
+                    val num = (startIndex + idx).toString().padStart(3, '0')
+                    "${base}_${num}${ext}"
+                }
+            }.trim().replace('/', '_').replace('\\', '_')
+
+            RemoteBatchRenameEntry(source = entry, newName = rawNew.ifEmpty { oldName })
         }
     }
 }
@@ -176,6 +212,79 @@ fun BatchRenameDialog(
             ) {
                 Text("应用重命名")
             }
+        }
+    )
+}
+
+
+@Composable
+fun RemoteBatchRenameDialog(
+    entries: List<WebDavEntry>,
+    onConfirm: (List<RemoteBatchRenameEntry>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var mode by remember { mutableStateOf(BatchRenameMode.PREFIX_SUFFIX) }
+    var arg1 by remember { mutableStateOf("") }
+    var arg2 by remember { mutableStateOf("") }
+
+    val preview = remember(entries, mode, arg1, arg2) {
+        BatchRenamePlanner.planRemote(entries, mode, arg1, arg2)
+    }
+    val hasChanges = preview.any { it.newName != it.source.name }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("远端批量重命名（${entries.size} 项）", style = MaterialTheme.typography.titleMedium) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    BatchRenameMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = mode == m,
+                            onClick = {
+                                mode = m
+                                arg1 = ""
+                                arg2 = ""
+                            },
+                            label = { Text(m.label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+                when (mode) {
+                    BatchRenameMode.PREFIX_SUFFIX -> {
+                        OutlinedTextField(value = arg1, onValueChange = { arg1 = it }, label = { Text("前缀") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = arg2, onValueChange = { arg2 = it }, label = { Text("后缀（扩展名前）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    }
+                    BatchRenameMode.FIND_REPLACE -> {
+                        OutlinedTextField(value = arg1, onValueChange = { arg1 = it }, label = { Text("查找文本") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = arg2, onValueChange = { arg2 = it }, label = { Text("替换为") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    }
+                    BatchRenameMode.SEQUENCE -> {
+                        OutlinedTextField(value = arg1, onValueChange = { arg1 = it }, label = { Text("基础名称（如 Video）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                HorizontalDivider()
+                Text("预览（前 ${minOf(preview.size, 8)} 项）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp)
+                ) {
+                    items(preview.take(8)) { item ->
+                        Text(
+                            text = "${item.source.name}  →  ${item.newName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = hasChanges, onClick = { onConfirm(preview) }) { Text("应用重命名") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
 }

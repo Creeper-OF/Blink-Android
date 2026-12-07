@@ -216,7 +216,18 @@ fun MxMediaPlayerView(
                 }
             })
             val uri = currentItem.localFile?.let { Uri.fromFile(it) } ?: Uri.parse(currentItem.remoteUrl)
-            setMediaItem(MediaItem.fromUri(uri))
+            val mediaItemBuilder = MediaItem.Builder().setUri(uri)
+            if (currentItem.externalSubtitles.isNotEmpty()) {
+                val subConfigs = currentItem.externalSubtitles.map { sub ->
+                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.uri))
+                        .setMimeType(sub.mimeType)
+                        .setLabel(sub.label)
+                        .setSelectionFlags(if (sub.isDefault) C.SELECTION_FLAG_DEFAULT else 0)
+                        .build()
+                }
+                mediaItemBuilder.setSubtitleConfigurations(subConfigs)
+            }
+            setMediaItem(mediaItemBuilder.build())
             val savedPos = PlaybackPositionCache.positions[mediaKey] ?: 0L
             if (savedPos > 3_000L) seekTo(savedPos)
             playbackParameters = PlaybackParameters(speed)

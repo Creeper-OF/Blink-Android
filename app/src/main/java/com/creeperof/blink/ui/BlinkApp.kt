@@ -139,6 +139,9 @@ import com.creeperof.blink.ui.components.PeerReorderDialog
 import com.creeperof.blink.ui.components.PhoneShareDialog
 import com.creeperof.blink.ui.components.TextInputDialog
 import com.creeperof.blink.ui.components.TransferBanner
+import androidx.media3.common.MimeTypes
+import com.creeperof.blink.ui.components.RemoteBatchRenameDialog
+import com.creeperof.blink.ui.viewer.ExternalSubtitleTrack
 import com.creeperof.blink.ui.components.BatchRenameDialog
 import com.creeperof.blink.ui.components.ViewOptionsDialog
 import com.creeperof.blink.ui.workspace.computePaneDiffBadges
@@ -187,6 +190,7 @@ fun BlinkApp(
     var remoteEditSession by remember { mutableStateOf<RemoteEditSession?>(null) }
     var renameRemoteTarget by remember { mutableStateOf<WebDavEntry?>(null) }
     var batchRenameFiles by remember { mutableStateOf<List<File>?>(null) }
+    var batchRenameRemoteEntries by remember { mutableStateOf<List<WebDavEntry>?>(null) }
     var reorderHomeTileId by remember { mutableStateOf<String?>(null) }
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
     var remotePropertiesTarget by remember { mutableStateOf<Pair<LanPeer, WebDavEntry>?>(null) }
@@ -276,6 +280,7 @@ fun BlinkApp(
                 },
                 activeMode = activePaneState.mode,
                 bookmarks = state.bookmarks,
+                externalVolumes = state.externalVolumes,
                 remoteBookmarks = state.remoteBookmarks,
                 savedPeers = state.savedPeers,
                 clipboardSyncRunning = clipboardState.isRunning,
@@ -446,6 +451,14 @@ fun BlinkApp(
                                                     Icon(Icons.Rounded.Share, contentDescription = "分享")
                                                 }
                                             }
+                                        }
+                                    } else if (activePaneState.selectedKeys.size >= 2) {
+                                        IconButton(onClick = {
+                                            val targets = activePaneState.remoteEntries
+                                                .filter { it.remotePath in activePaneState.selectedKeys }
+                                            if (targets.isNotEmpty()) batchRenameRemoteEntries = targets
+                                        }) {
+                                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = "远端批量重命名")
                                         }
                                     }
                                 }
@@ -679,7 +692,7 @@ fun BlinkApp(
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
-                        if (activePaneState.mode is PaneMode.LocalDir) {
+                        if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir) {
                             FilterChip(
                                 selected = state.searchRecursive,
                                 onClick = { viewModel.setSearchRecursive(!state.searchRecursive) },
@@ -1055,6 +1068,17 @@ fun BlinkApp(
         )
     }
 
+    batchRenameRemoteEntries?.let { entries ->
+        RemoteBatchRenameDialog(
+            entries = entries,
+            onDismiss = { batchRenameRemoteEntries = null },
+            onConfirm = { plan ->
+                batchRenameRemoteEntries = null
+                viewModel.batchRenameRemoteEntries(plan, state.activePane)
+            }
+        )
+    }
+
     reorderHomeTileId?.let { tileId ->
         AlertDialog(
             onDismissRequest = { reorderHomeTileId = null },
@@ -1181,6 +1205,9 @@ private fun PaneSlot(
         categoryGrouped = pane.viewPrefs.categoryGrouped,
         searchQuery = state.searchQuery,
         recursiveSearchResults = state.recursiveSearchResults,
+        remoteRecursiveSearchResults = state.remoteRecursiveSearchResults,
+        externalVolumes = state.externalVolumes,
+        onOpenExternalVolume = { path -> viewModel.openLocalDir(path, paneId) },
         showSystemStorage = state.showSystemStorage,
         storageSpace = state.storageSpace,
         savedPeers = state.savedPeers,
@@ -1278,7 +1305,12 @@ private fun PaneSlot(
                                     remoteUrl = viewModel.buildRemoteMediaUrl(remoteMode.peer, sEntry),
                                     authHeader = authHeader,
                                     isVideo = sEntry.isVideo,
-                                    isAudio = sEntry.isAudio
+                                    isAudio = sEntry.isAudio,
+                                    externalSubtitles = if (sEntry.isVideo) {
+                                        findRemoteSubtitles(sEntry.name, pane.remoteEntries) { sub ->
+                                            viewModel.buildRemoteMediaUrl(remoteMode.peer, sub)
+                                        }
+                                    } else emptyList()
                                 )
                             }
                             onOpenMedia(
@@ -1289,7 +1321,8 @@ private fun PaneSlot(
                                     isVideo = entry.isVideo,
                                     isAudio = entry.isAudio,
                                     galleryItems = playlist,
-                                    initialIndex = idx
+                                    initialIndex = idx,
+                                    externalSubtitles = playlist.getOrNull(idx)?.externalSubtitles.orEmpty()
                                 )
                             )
                         }
@@ -1334,7 +1367,18 @@ private fun PaneSlot(
                                 title = sEntry.name,
                                 remoteUrl = url,
                                 isVideo = sEntry.isVideo,
-                                isAudio = sEntry.isAudio
+                                isAudio = sEntry.isAudio,
+                                externalSubtitles = if (sEntry.isVideo) {
+                                    findRemoteSubtitles(sEntry.name, pane.remoteEntries) { sub ->
+                                        RemoteStreamProxyServer.registerStream(
+                                            peer = remoteMode.peer,
+                                            remotePath = sub.remotePath,
+                                            fileName = sub.name,
+                                            sizeBytes = sub.sizeBytes,
+                                            credentials = pane.credentials
+                                        )
+                                    }
+                                } else emptyList()
                             )
                         }
                         val firstUrl = playlist.getOrNull(idx)?.remoteUrl ?: RemoteStreamProxyServer.registerStream(
@@ -1351,7 +1395,8 @@ private fun PaneSlot(
                                 isVideo = entry.isVideo,
                                 isAudio = entry.isAudio,
                                 galleryItems = playlist,
-                                initialIndex = idx
+                                initialIndex = idx,
+                                externalSubtitles = playlist.getOrNull(idx)?.externalSubtitles.orEmpty()
                             )
                         )
                     }
@@ -1671,7 +1716,8 @@ private fun handleLocalOpen(
                         title = sItem.name,
                         localFile = sItem.file,
                         isVideo = sItem.isVideo,
-                        isAudio = sItem.isAudio
+                        isAudio = sItem.isAudio,
+                        externalSubtitles = if (sItem.isVideo) findLocalSubtitles(sItem.file) else emptyList()
                     )
                 }
                 onOpenMedia(
@@ -1681,7 +1727,8 @@ private fun handleLocalOpen(
                         isVideo = item.isVideo,
                         isAudio = item.isAudio,
                         galleryItems = playlist,
-                        initialIndex = idx
+                        initialIndex = idx,
+                        externalSubtitles = playlist.getOrNull(idx)?.externalSubtitles.orEmpty()
                     )
                 )
             }
@@ -1807,4 +1854,56 @@ private fun openLocalFileWithExternalApp(context: Context, file: File) {
     }.onFailure {
         Toast.makeText(context, "未找到可打开该文件的应用", Toast.LENGTH_SHORT).show()
     }
+}
+
+
+internal fun subtitleMimeType(fileName: String): String? {
+    return when (fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+        "srt" -> MimeTypes.APPLICATION_SUBRIP
+        "vtt" -> MimeTypes.TEXT_VTT
+        "ass", "ssa" -> MimeTypes.TEXT_SSA
+        else -> null
+    }
+}
+
+private fun findLocalSubtitles(videoFile: File): List<ExternalSubtitleTrack> {
+    val parent = videoFile.parentFile ?: return emptyList()
+    val stem = videoFile.nameWithoutExtension.lowercase(Locale.ROOT)
+    val files = parent.listFiles().orEmpty()
+    val matched = mutableListOf<ExternalSubtitleTrack>()
+    for (f in files) {
+        if (!f.isFile) continue
+        val mime = subtitleMimeType(f.name) ?: continue
+        val subStem = f.nameWithoutExtension.lowercase(Locale.ROOT)
+        val isPrimary = subStem == stem || subStem.startsWith("$stem.")
+        matched += ExternalSubtitleTrack(
+            label = f.name,
+            uri = Uri.fromFile(f).toString(),
+            mimeType = mime,
+            isDefault = isPrimary
+        )
+    }
+    return matched.sortedByDescending { it.isDefault }
+}
+
+private fun findRemoteSubtitles(
+    videoName: String,
+    dirEntries: List<WebDavEntry>,
+    urlBuilder: (WebDavEntry) -> String
+): List<ExternalSubtitleTrack> {
+    val stem = videoName.substringBeforeLast('.', videoName).lowercase(Locale.ROOT)
+    val matched = mutableListOf<ExternalSubtitleTrack>()
+    for (e in dirEntries) {
+        if (e.isDirectory) continue
+        val mime = subtitleMimeType(e.name) ?: continue
+        val subStem = e.name.substringBeforeLast('.', e.name).lowercase(Locale.ROOT)
+        val isPrimary = subStem == stem || subStem.startsWith("$stem.")
+        matched += ExternalSubtitleTrack(
+            label = e.name,
+            uri = urlBuilder(e),
+            mimeType = mime,
+            isDefault = isPrimary
+        )
+    }
+    return matched.sortedByDescending { it.isDefault }
 }

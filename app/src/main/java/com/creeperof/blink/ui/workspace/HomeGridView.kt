@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -43,6 +45,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.creeperof.blink.data.ExternalStorageVolume
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.formatFileSize
@@ -71,6 +74,8 @@ fun HomeGridView(
     compact: Boolean,
     showSystemStorage: Boolean,
     storageSpace: StorageSpaceInfo,
+    externalVolumes: List<ExternalStorageVolume> = emptyList(),
+    onOpenExternalVolume: (String) -> Unit = {},
     remotePeerCount: Int,
     tileOrder: List<String> = emptyList(),
     onLongPressTile: (String) -> Unit = {},
@@ -109,6 +114,24 @@ fun HomeGridView(
                     icon = Icons.Rounded.Memory,
                     tint = Color(0xFF64748B),
                     onClick = onOpenSystemRoot
+                )
+            )
+        }
+        externalVolumes.forEach { vol ->
+            val volSub = if (vol.spaceInfo.totalBytes > 0L) {
+                "${formatFileSize(vol.spaceInfo.usedBytes)} / ${formatFileSize(vol.spaceInfo.totalBytes)}"
+            } else {
+                vol.path
+            }
+            add(
+                HomeTileItem(
+                    id = vol.id,
+                    title = vol.label,
+                    subtitle = volSub,
+                    icon = if (vol.isUsb) Icons.Rounded.Usb else Icons.Rounded.SdStorage,
+                    tint = if (vol.isUsb) Color(0xFF8B5CF6) else Color(0xFF10B981),
+                    progress = if (vol.spaceInfo.totalBytes > 0L) vol.spaceInfo.usedRatio else null,
+                    onClick = { onOpenExternalVolume(vol.path) }
                 )
             )
         }

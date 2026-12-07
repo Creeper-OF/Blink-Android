@@ -22,6 +22,8 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.HorizontalDivider
@@ -38,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.creeperof.blink.data.ExternalStorageVolume
 import com.creeperof.blink.data.FolderBookmark
 import com.creeperof.blink.data.RemoteBookmark
 import com.creeperof.blink.protocol.LanPeer
@@ -49,6 +52,7 @@ fun BlinkDrawerContent(
     activePaneLabel: String,
     activeMode: PaneMode,
     bookmarks: List<FolderBookmark>,
+    externalVolumes: List<ExternalStorageVolume> = emptyList(),
     remoteBookmarks: List<RemoteBookmark> = emptyList(),
     savedPeers: List<LanPeer>,
     clipboardSyncRunning: Boolean,
@@ -122,6 +126,15 @@ fun BlinkDrawerContent(
                 icon = { Icon(Icons.Rounded.PhoneAndroid, contentDescription = null) },
                 modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
             )
+            externalVolumes.forEach { vol ->
+                NavigationDrawerItem(
+                    label = { Text(vol.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    selected = (activeMode as? PaneMode.LocalDir)?.path == vol.path,
+                    onClick = { onOpenBookmark(vol.path) },
+                    icon = { Icon(if (vol.isUsb) Icons.Rounded.Usb else Icons.Rounded.SdStorage, contentDescription = null) },
+                    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                )
+            }
             bookmarks.forEach { bm ->
                 val selected = (activeMode as? PaneMode.LocalDir)?.path == bm.path
                 Surface(

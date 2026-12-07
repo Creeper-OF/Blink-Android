@@ -84,6 +84,13 @@ import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
 
+data class ExternalSubtitleTrack(
+    val label: String,
+    val uri: String,
+    val mimeType: String,
+    val isDefault: Boolean = false
+)
+
 data class MediaViewerPayload(
     val title: String,
     val localFile: File? = null,
@@ -93,7 +100,8 @@ data class MediaViewerPayload(
     val isAudio: Boolean = false,
     val galleryItems: List<MediaViewerPayload> = emptyList(),
     val initialIndex: Int = 0,
-    val lazyFileLoader: (suspend () -> File?)? = null
+    val lazyFileLoader: (suspend () -> File?)? = null,
+    val externalSubtitles: List<ExternalSubtitleTrack> = emptyList()
 )
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)

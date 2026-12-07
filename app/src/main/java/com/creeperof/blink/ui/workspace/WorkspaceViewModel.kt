@@ -30,6 +30,7 @@ import com.creeperof.blink.data.WaterfallOrientation
 import com.creeperof.blink.data.ZipArchiveBrowser
 import com.creeperof.blink.data.ZipVirtualEntry
 import com.creeperof.blink.ui.components.BatchRenameEntry
+import com.creeperof.blink.ui.components.RemoteBatchRenameEntry
 import com.creeperof.blink.protocol.BlinkNfsClient
 import com.creeperof.blink.protocol.BlinkRemoteException
 import com.creeperof.blink.protocol.BlinkSftpClient
@@ -368,24 +369,71 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun setSearchRecursive(enabled: Boolean) {
-        _uiState.update { it.copy(searchRecursive = enabled, recursiveSearchResults = if (!enabled) null else it.recursiveSearchResults) }
+        _uiState.update {
+            it.copy(
+                searchRecursive = enabled,
+                recursiveSearchResults = if (!enabled) null else it.recursiveSearchResults,
+                remoteRecursiveSearchResults = if (!enabled) null else it.remoteRecursiveSearchResults
+            )
+        }
         triggerRecursiveSearchIfNeeded()
     }
 
     private fun triggerRecursiveSearchIfNeeded() {
         val st = _uiState.value
         if (!st.searchRecursive || st.searchQuery.isBlank()) {
-            _uiState.update { it.copy(recursiveSearchResults = null) }
+            _uiState.update { it.copy(recursiveSearchResults = null, remoteRecursiveSearchResults = null) }
             return
         }
-        val dirPath = (st.activePaneState.mode as? PaneMode.LocalDir)?.path ?: return
-        val q = st.searchQuery
+        val q = st.searchQuery.trim()
         val hidden = st.showHiddenFiles
-        viewModelScope.launch {
-            val results = localRepo.searchRecursive(File(dirPath), q, showHidden = hidden)
-            if (_uiState.value.searchQuery == q && _uiState.value.searchRecursive) {
-                _uiState.update { it.copy(recursiveSearchResults = results) }
+        when (val mode = st.activePaneState.mode) {
+            is PaneMode.LocalDir -> {
+                viewModelScope.launch {
+                    val results = localRepo.searchRecursive(File(mode.path), q, showHidden = hidden)
+                    if (_uiState.value.searchQuery.trim() == q && _uiState.value.searchRecursive) {
+                        _uiState.update { it.copy(recursiveSearchResults = results, remoteRecursiveSearchResults = null) }
+                    }
+                }
             }
+            is PaneMode.RemoteDir -> {
+                val creds = st.activePaneState.credentials
+                viewModelScope.launch(Dispatchers.IO) {
+                    val qLower = q.lowercase()
+                    val queue = ArrayDeque<String>()
+                    queue.add(mode.remotePath)
+                    val visited = HashSet<String>()
+                    val matches = mutableListOf<WebDavEntry>()
+                    var scannedDirs = 0
+                    while (queue.isNotEmpty() && scannedDirs < 40 && matches.size < 500) {
+                        if (_uiState.value.searchQuery.trim() != q || !_uiState.value.searchRecursive) return@launch
+                        val cur = queue.removeFirst()
+                        if (!visited.add(cur)) continue
+                        scannedDirs++
+                        val entries = runCatching {
+                            when (mode.peer.protocol) {
+                                RemoteProtocol.WEBDAV -> webDavClient.listDirectory(mode.peer, cur, creds)
+                                RemoteProtocol.SFTP -> sftpClient.listDirectory(mode.peer, cur, creds)
+                                RemoteProtocol.SMB -> smbClient.listDirectory(mode.peer, cur, creds)
+                                RemoteProtocol.NFS -> nfsClient.listDirectory(mode.peer, cur)
+                            }
+                        }.getOrDefault(emptyList())
+                        for (e in entries) {
+                            if (!hidden && e.name.startsWith(".")) continue
+                            if (e.name.lowercase().contains(qLower)) {
+                                matches += e
+                            }
+                            if (e.isDirectory && visited.size + queue.size < 60) {
+                                queue.add(e.remotePath)
+                            }
+                        }
+                    }
+                    if (_uiState.value.searchQuery.trim() == q && _uiState.value.searchRecursive) {
+                        _uiState.update { it.copy(remoteRecursiveSearchResults = matches, recursiveSearchResults = null) }
+                    }
+                }
+            }
+            else -> Unit
         }
     }
 
@@ -467,7 +515,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun refreshStorageSpace() {
         val info = AppSettingsStore.queryStorageSpace(File(internalStoragePath))
-        _uiState.update { it.copy(storageSpace = info) }
+        val extVols = AppSettingsStore.queryExternalVolumes(getApplication())
+        _uiState.update { it.copy(storageSpace = info, externalVolumes = extVols) }
     }
 
     // ---- Navigation ----
@@ -1119,6 +1168,34 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+
+    fun batchRenameRemoteEntries(plan: List<RemoteBatchRenameEntry>, paneId: PaneId = _uiState.value.activePane) {
+        val pane = _uiState.value.pane(paneId)
+        val mode = pane.mode as? PaneMode.RemoteDir ?: return
+        viewModelScope.launch {
+            var renamedCount = 0
+            var failedCount = 0
+            for (item in plan) {
+                if (item.newName == item.source.name) continue
+                val res = runCatching {
+                    when (mode.peer.protocol) {
+                        RemoteProtocol.WEBDAV -> webDavClient.renameEntry(mode.peer, item.source.remotePath, item.newName, item.source.isDirectory, pane.credentials)
+                        RemoteProtocol.SFTP -> sftpClient.renameEntry(mode.peer, item.source.remotePath, item.newName, pane.credentials)
+                        RemoteProtocol.SMB -> smbClient.renameEntry(mode.peer, item.source.remotePath, item.newName, item.source.isDirectory, pane.credentials)
+                        RemoteProtocol.NFS -> nfsClient.renameEntry(mode.peer, item.source.remotePath, item.newName)
+                    }
+                }
+                if (res.isSuccess) renamedCount++ else failedCount++
+            }
+            invalidateRemoteCache(mode.peer.id)
+            clearSelection(paneId)
+            refreshPane(paneId, silent = true)
+            showMessage(
+                if (failedCount == 0) "已批量重命名远端 $renamedCount 项"
+                else "远端重命名完成：成功 $renamedCount 项，失败 $failedCount 项"
+            )
+        }
+    }
     fun createFolderInActivePane(name: String) {
         val paneId = _uiState.value.activePane
         val pane = _uiState.value.pane(paneId)

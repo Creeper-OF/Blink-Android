@@ -1,6 +1,8 @@
 package com.creeperof.blink.data
 
 import android.content.Context
+import android.os.Build
+import android.os.storage.StorageManager
 import android.os.StatFs
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import org.json.JSONObject
@@ -67,6 +69,14 @@ object ViewPrefsResolver {
             (prefix.endsWith("/") && key.startsWith(prefix))
     }
 }
+
+data class ExternalStorageVolume(
+    val id: String,
+    val label: String,
+    val path: String,
+    val isUsb: Boolean,
+    val spaceInfo: StorageSpaceInfo
+)
 
 data class StorageSpaceInfo(
     val usedBytes: Long,
@@ -292,6 +302,57 @@ class AppSettingsStore(context: Context) {
         private const val KEY_CLIPBOARD_ROOM = "clipboard_room_key"
         private const val KEY_PHONE_SHARE_PORT = "phone_share_port"
         private const val KEY_HOME_TILE_ORDER = "home_tile_order_v1"
+
+        fun queryExternalVolumes(context: Context): List<ExternalStorageVolume> {
+            val found = LinkedHashMap<String, ExternalStorageVolume>()
+            runCatching {
+                val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+                val volumes = sm?.storageVolumes.orEmpty()
+                for (vol in volumes) {
+                    if (vol.isPrimary) continue
+                    val dir: File? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        vol.directory
+                    } else {
+                        runCatching {
+                            vol.javaClass.getMethod("getPathFile").invoke(vol) as? File
+                        }.getOrNull()
+                    }
+                    if (dir != null && dir.exists() && dir.isDirectory && dir.canRead()) {
+                        val abs = dir.absolutePath
+                        if (abs.startsWith("/storage/emulated") || abs == "/storage/self") continue
+                        val desc = runCatching { vol.getDescription(context) }.getOrNull().orEmpty().ifBlank { dir.name }
+                        val isUsb = desc.contains("USB", ignoreCase = true) || desc.contains("OTG", ignoreCase = true)
+                        found[abs] = ExternalStorageVolume(
+                            id = "ext_${dir.name}",
+                            label = desc,
+                            path = abs,
+                            isUsb = isUsb,
+                            spaceInfo = queryStorageSpace(dir)
+                        )
+                    }
+                }
+            }
+            // Fallback scan of /storage/* for removable mounts not surfaced via StorageVolume
+            runCatching {
+                val storageRoot = File("/storage")
+                storageRoot.listFiles()?.forEach { child ->
+                    if (!child.isDirectory || !child.canRead()) return@forEach
+                    val name = child.name
+                    if (name == "emulated" || name == "self" || name.startsWith(".")) return@forEach
+                    val abs = child.absolutePath
+                    if (abs !in found) {
+                        found[abs] = ExternalStorageVolume(
+                            id = "ext_$name",
+                            label = "外接存储 ($name)",
+                            path = abs,
+                            isUsb = false,
+                            spaceInfo = queryStorageSpace(child)
+                        )
+                    }
+                }
+            }
+            return found.values.toList()
+        }
 
         fun queryStorageSpace(dir: File): StorageSpaceInfo {
             return runCatching {
