@@ -16,6 +16,7 @@ import com.creeperof.blink.data.BookmarkStore
 import com.creeperof.blink.data.CacheManager
 import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.RemoteBookmark
+import com.creeperof.blink.data.RemoteSavedRegistry
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.FolderViewPrefs
@@ -1404,6 +1405,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 viewModelScope.launch {
                     runCatching { localRepo.deleteFiles(targets) }.fold(
                         onSuccess = {
+                            RemoteSavedRegistry.purgeDeletedLocalPaths(getApplication(), targets.map { it.absolutePath })
                             invalidateMediaCaches()
                             val removedPaths = targets.map { it.absolutePath }.toSet()
                             updatePane(paneId) { cur ->
@@ -1580,7 +1582,11 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     _uiState.update { it.copy(clipboard = null, message = "开始从远端${if (clip.op == ClipboardOp.MOVE) "移动" else "复制"} ${clip.remoteEntries.size} 项到本地") }
                     for (entry in clip.remoteEntries) {
                         val onDone: (Result<File>) -> Unit = { res ->
-                            if (res.isSuccess) {
+                            val savedFile = res.getOrNull()
+                            if (savedFile != null) {
+                                if (!entry.isDirectory && clip.op == ClipboardOp.COPY) {
+                                    RemoteSavedRegistry.recordSaved(app, srcPeer.id, entry, savedFile)
+                                }
                                 invalidateMediaCaches()
                                 if (clip.op == ClipboardOp.MOVE) {
                                     viewModelScope.launch {
@@ -1935,6 +1941,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         showMessage("请先将另一侧窗口打开为本地目录或远端存储目录")
     }
 
+    fun resolveSavedLocalFile(peerId: String, entry: WebDavEntry): File? {
+        return RemoteSavedRegistry.resolveValidLocalFile(getApplication(), peerId, entry)
+    }
+
     fun downloadRemoteEntryToDefaultDir(paneId: PaneId, entry: WebDavEntry) {
         val pane = _uiState.value.pane(paneId)
         val mode = pane.mode as? PaneMode.RemoteDir ?: return
@@ -1967,7 +1977,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 credentials = pane.credentials
             ) { res ->
                 res.fold(
-                    onSuccess = { showMessage("已下载到 Download/Blink/${entry.name}") },
+                    onSuccess = { savedFile ->
+                        RemoteSavedRegistry.recordSaved(app, mode.peer.id, entry, savedFile)
+                        showMessage("已保存到 Download/Blink/${savedFile.name}")
+                    },
                     onFailure = { err -> showMessage(err.message ?: "下载失败") }
                 )
             }

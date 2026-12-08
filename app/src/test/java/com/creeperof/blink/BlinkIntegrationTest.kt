@@ -2,6 +2,8 @@ package com.creeperof.blink
 
 import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.LocalFileRepository
+import com.creeperof.blink.data.RemoteSavedRegistry
+import com.creeperof.blink.data.SavedRemoteRecord
 import com.creeperof.blink.data.ZipArchiveBrowser
 import com.creeperof.blink.protocol.BlinkLocalWebDavServer
 import com.creeperof.blink.protocol.BlinkWebDavClient
@@ -249,5 +251,60 @@ class BlinkIntegrationTest {
         val sock2 = LanNetworkUtils.createReusableUdpSocket(boundPort, soTimeoutMs = 200)
         assertEquals(boundPort, sock2.localPort)
         sock2.close()
+    }
+
+    @Test
+    fun remoteSavedRegistryStrictMatchingAndInvalidation() {
+        val tempRoot = Files.createTempDirectory("blink_saved_reg_test").toFile()
+        try {
+            val savedApk = File(tempRoot, "app.apk").apply { writeBytes(ByteArray(256) { 7 }) }
+            val entryA = WebDavEntry(
+                name = "app.apk",
+                remotePath = "/folderA/app.apk",
+                isDirectory = false,
+                sizeBytes = 256L,
+                lastModified = 1700000000000L
+            )
+            val entryB = WebDavEntry(
+                name = "app.apk",
+                remotePath = "/folderB/app.apk",
+                isDirectory = false,
+                sizeBytes = 256L,
+                lastModified = 1700000000000L
+            )
+
+            // 1. Different folders with identical filename MUST have distinct keys
+            val keyA = RemoteSavedRegistry.keyOf("smb:192.168.1.2:445:", entryA.remotePath)
+            val keyB = RemoteSavedRegistry.keyOf("smb:192.168.1.2:445:", entryB.remotePath)
+            assertTrue(keyA != keyB)
+
+            val rec = SavedRemoteRecord(
+                remoteKey = keyA,
+                localPath = savedApk.absolutePath,
+                remoteSizeBytes = entryA.sizeBytes,
+                remoteLastModified = entryA.lastModified,
+                localSizeBytes = savedApk.length(),
+                localLastModified = savedApk.lastModified()
+            )
+
+            // 2. Valid when local exists and remote size/mtime match
+            assertEquals(savedApk.absolutePath, RemoteSavedRegistry.validateRecord(rec, entryA)?.absolutePath)
+
+            // 3. Invalidated if remote file size or lastModified changed (server file replaced)
+            val updatedRemote = entryA.copy(sizeBytes = 512L)
+            assertEquals(null, RemoteSavedRegistry.validateRecord(rec, updatedRemote))
+            val newerRemote = entryA.copy(lastModified = 1700000099999L)
+            assertEquals(null, RemoteSavedRegistry.validateRecord(rec, newerRemote))
+
+            // 4. Invalidated if local file is modified/corrupted
+            savedApk.writeBytes(ByteArray(128) { 1 })
+            assertEquals(null, RemoteSavedRegistry.validateRecord(rec, entryA))
+
+            // 5. Invalidated if local file is deleted
+            savedApk.delete()
+            assertEquals(null, RemoteSavedRegistry.validateRecord(rec, entryA))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }

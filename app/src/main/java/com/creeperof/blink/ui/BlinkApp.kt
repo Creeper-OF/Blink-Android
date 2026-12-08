@@ -130,6 +130,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.NoteAdd
 import com.creeperof.blink.data.CacheManager
+import com.creeperof.blink.data.RemoteSavedRegistry
 import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.ui.components.RemoteFilePropertiesDialog
@@ -1142,6 +1143,7 @@ private fun PaneSlot(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsState()
+    val savedVersion by RemoteSavedRegistry.version.collectAsState()
     val pane = state.pane(paneId)
     val isActive = state.activePane == paneId
     val paneScope = rememberCoroutineScope()
@@ -1355,7 +1357,18 @@ private fun PaneSlot(
                             )
                         )
                     }
-                    else -> viewModel.downloadRemoteEntryToDefaultDir(paneId, entry)
+                    else -> {
+                        val savedLocal = viewModel.resolveSavedLocalFile(remoteMode.peer.id, entry)
+                        if (savedLocal != null) {
+                            if (savedLocal.extension.equals("zip", ignoreCase = true)) {
+                                viewModel.openZipArchive(savedLocal.absolutePath, "", paneId)
+                            } else {
+                                openLocalFileWithExternalApp(context, savedLocal)
+                            }
+                        } else {
+                            viewModel.downloadRemoteEntryToDefaultDir(paneId, entry)
+                        }
+                    }
                 }
             }
         },
@@ -1411,6 +1424,12 @@ private fun PaneSlot(
             }
         },
         onZipEntryLongClick = { entry -> viewModel.toggleSelection(paneId, entry.entryPath) },
+        isRemoteEntrySaved = { entry ->
+            @Suppress("UNUSED_EXPRESSION")
+            savedVersion
+            val rMode = pane.mode as? PaneMode.RemoteDir
+            rMode != null && viewModel.resolveSavedLocalFile(rMode.peer.id, entry) != null
+        },
         remoteThumbProvider = { entry ->
             val remoteMode = pane.mode as? PaneMode.RemoteDir
             if (remoteMode != null && (entry.isImage || entry.isVideo)) {

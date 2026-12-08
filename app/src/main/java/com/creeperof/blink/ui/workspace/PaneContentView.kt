@@ -31,12 +31,14 @@ import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Computer
@@ -194,6 +196,7 @@ fun PaneContentView(
     onZipEntryLongClick: (ZipVirtualEntry) -> Unit = {},
     diffBadges: Map<String, DiffBadge> = emptyMap(),
     remoteThumbProvider: (WebDavEntry) -> RemoteThumbRequest? = { null },
+    isRemoteEntrySaved: (WebDavEntry) -> Boolean = { false },
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -755,6 +758,7 @@ fun PaneContentView(
                                         RemoteWaterfallCard(
                                             entry = entry,
                                             selected = entry.remotePath in pane.selectedKeys,
+                                            isSavedLocally = !entry.isDirectory && isRemoteEntrySaved(entry),
                                             thumbInfo = if (entry.isImage || entry.isVideo) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
@@ -795,6 +799,7 @@ fun PaneContentView(
                                             entry = entry,
                                             columns = gridColumns,
                                             selected = entry.remotePath in pane.selectedKeys,
+                                            isSavedLocally = !entry.isDirectory && isRemoteEntrySaved(entry),
                                             thumbInfo = if (entry.isImage || entry.isVideo) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
                                             onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
@@ -834,6 +839,7 @@ fun PaneContentView(
                                             entry = entry,
                                             compact = isDualPane,
                                             selected = entry.remotePath in pane.selectedKeys,
+                                            isSavedLocally = !entry.isDirectory && isRemoteEntrySaved(entry),
                                             diffBadge = diffBadges[entry.remotePath],
                                             canStream = mode.peer.protocol == RemoteProtocol.WEBDAV,
                                             thumbInfo = if (entry.isImage || entry.isVideo) remoteThumbProvider(entry) else null,
@@ -1626,6 +1632,7 @@ private fun RemoteEntryRow(
     entry: WebDavEntry,
     compact: Boolean,
     selected: Boolean,
+    isSavedLocally: Boolean = false,
     diffBadge: DiffBadge? = null,
     canStream: Boolean,
     thumbInfo: RemoteThumbRequest?,
@@ -1699,6 +1706,8 @@ private fun RemoteEntryRow(
                             .size(15.dp)
                             .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
                     )
+                } else if (isSavedLocally) {
+                    SavedLocallyBadge(modifier = Modifier.align(Alignment.BottomEnd))
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -1745,6 +1754,7 @@ private fun RemoteEntryRow(
 private fun RemoteWaterfallCard(
     entry: WebDavEntry,
     selected: Boolean,
+    isSavedLocally: Boolean = false,
     thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -1847,6 +1857,7 @@ private fun RemoteFileGridTile(
     entry: WebDavEntry,
     columns: Int,
     selected: Boolean,
+    isSavedLocally: Boolean = false,
     thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -1894,6 +1905,9 @@ private fun RemoteFileGridTile(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.size(thumbSize).clip(RoundedCornerShape(10.dp))
                     )
+                }
+                if (isSavedLocally && !selected) {
+                    SavedLocallyBadge(modifier = Modifier.align(Alignment.BottomEnd))
                 }
             }
             Spacer(Modifier.height(if (dense) 4.dp else 6.dp))
@@ -2021,5 +2035,27 @@ private fun PaneErrorState(
         Text(text = error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(10.dp))
         Button(onClick = onRetry) { Text("重试") }
+    }
+}
+
+
+@Composable
+private fun SavedLocallyBadge(modifier: Modifier = Modifier) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(16.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(1.5.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF16A34A))
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.DownloadDone,
+            contentDescription = "已保存到本地",
+            tint = Color.White,
+            modifier = Modifier.size(10.dp)
+        )
     }
 }
