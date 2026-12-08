@@ -135,6 +135,8 @@ import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.ui.components.RemoteFilePropertiesDialog
 import com.creeperof.blink.ui.components.FloatingSelectionDock
 import com.creeperof.blink.ui.components.SelectionMenuAction
+import com.creeperof.blink.ui.components.BlinkHudToastOverlay
+import com.creeperof.blink.ui.components.rememberBlinkToastState
 import com.creeperof.blink.ui.components.FilePropertiesDialog
 import com.creeperof.blink.ui.components.PeerAuthDialog
 import com.creeperof.blink.ui.components.PeerReorderDialog
@@ -179,7 +181,7 @@ fun BlinkApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
-    val snackbarHostState = remember { SnackbarHostState() }
+    val hudToast = rememberBlinkToastState()
 
     val state by viewModel.uiState.collectAsState()
     val transferTasks by TransferManager.tasks.collectAsState()
@@ -243,7 +245,7 @@ fun BlinkApp(
 
     LaunchedEffect(state.message) {
         state.message?.let {
-            snackbarHostState.showSnackbar(it)
+            hudToast.show(it)
             viewModel.clearMessage()
         }
     }
@@ -339,7 +341,7 @@ fun BlinkApp(
         }
     ) {
         Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+
             topBar = {
                 if (activePaneState.isSelectionMode) {
                     TopAppBar(
@@ -696,21 +698,21 @@ fun BlinkApp(
                                 if (!single.isDirectory) {
                                     add(SelectionMenuAction("用其他应用打开") {
                                         scope.launch {
-                                            snackbarHostState.showSnackbar("正在缓冲：${single.name}...")
+                                            hudToast.show("正在缓冲：${single.name}...")
                                             val res = viewModel.cacheRemoteFileForExternal(m.peer, single, activePaneState.credentials)
                                             res.fold(
                                                 onSuccess = { cached -> openLocalFileWithExternalApp(context, cached) },
-                                                onFailure = { snackbarHostState.showSnackbar("打开失败：${it.message}") }
+                                                onFailure = { hudToast.show("打开失败：${it.message}") }
                                             )
                                         }
                                     })
                                     add(SelectionMenuAction("分享") {
                                         scope.launch {
-                                            snackbarHostState.showSnackbar("正在准备分享：${single.name}...")
+                                            hudToast.show("正在准备分享：${single.name}...")
                                             val res = viewModel.cacheRemoteFileForExternal(m.peer, single, activePaneState.credentials)
                                             res.fold(
                                                 onSuccess = { cached -> shareLocalFiles(context, listOf(cached)) },
-                                                onFailure = { snackbarHostState.showSnackbar("分享失败：${it.message}") }
+                                                onFailure = { hudToast.show("分享失败：${it.message}") }
                                             )
                                         }
                                     })
@@ -763,6 +765,8 @@ fun BlinkApp(
                     onCancelPaste = { viewModel.cancelClipboard() },
                     modifier = Modifier.align(Alignment.BottomEnd)
                 )
+
+                BlinkHudToastOverlay(state = hudToast)
             }
         }
     }
@@ -858,7 +862,7 @@ fun BlinkApp(
         FilePropertiesDialog(
             file = target,
             onDismiss = { propertiesTarget = null },
-            onCopiedPath = { scope.launch { snackbarHostState.showSnackbar("已复制路径") } }
+            onCopiedPath = { hudToast.show("已复制路径") }
         )
     }
 
@@ -867,7 +871,7 @@ fun BlinkApp(
             peer = peer,
             entry = entry,
             onDismiss = { remotePropertiesTarget = null },
-            onCopiedPath = { scope.launch { snackbarHostState.showSnackbar("已复制远端路径") } }
+            onCopiedPath = { hudToast.show("已复制远端路径") }
         )
     }
 
@@ -899,7 +903,7 @@ fun BlinkApp(
             onCopy = { pathText ->
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("Path", pathText))
-                scope.launch { snackbarHostState.showSnackbar("已复制路径：$pathText") }
+                hudToast.show("已复制路径：$pathText")
             },
             onJump = { newPath ->
                 showPathJumpDialog = false
@@ -941,14 +945,14 @@ fun BlinkApp(
     if (showClipboardDialog) {
         ClipboardSyncDialog(
             onDismiss = { showClipboardDialog = false },
-            onNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+            onNotice = { msg -> hudToast.show(msg) }
         )
     }
 
     if (showPhoneShareDialog) {
         PhoneShareDialog(
             onDismiss = { showPhoneShareDialog = false },
-            onNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+            onNotice = { msg -> hudToast.show(msg) }
         )
     }
 

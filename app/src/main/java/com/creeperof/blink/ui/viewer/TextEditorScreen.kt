@@ -11,6 +11,8 @@ import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.TextButton
+import com.creeperof.blink.ui.components.rememberBlinkToastState
+import com.creeperof.blink.ui.components.BlinkHudToastOverlay
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,7 +69,7 @@ fun TextEditorScreen(
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val snackbar = remember { SnackbarHostState() }
+    val hudToast = rememberBlinkToastState()
     var content by remember(file) { mutableStateOf("") }
     var original by remember(file) { mutableStateOf("") }
     var isLoading by remember(file) { mutableStateOf(true) }
@@ -132,7 +134,7 @@ fun TextEditorScreen(
                                             onBack()
                                         } else {
                                             isSaving = false
-                                            snackbar.showSnackbar("回传远端失败：${syncRes.exceptionOrNull()?.message}")
+                                            hudToast.show("回传远端失败：${syncRes.exceptionOrNull()?.message}")
                                         }
                                     } else {
                                         original = content
@@ -142,7 +144,7 @@ fun TextEditorScreen(
                                 },
                                 onFailure = {
                                     isSaving = false
-                                    snackbar.showSnackbar("保存失败：${it.message}")
+                                    hudToast.show("保存失败：${it.message}")
                                 }
                             )
                         }
@@ -161,7 +163,7 @@ fun TextEditorScreen(
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
+
         topBar = {
             TopAppBar(
                 title = {
@@ -192,19 +194,19 @@ fun TextEditorScreen(
                                             syncRes.fold(
                                                 onSuccess = {
                                                     original = content
-                                                    snackbar.showSnackbar("已保存并同步到远端")
+                                                    hudToast.show("已保存并同步到远端")
                                                 },
                                                 onFailure = { err ->
-                                                    snackbar.showSnackbar("本地已写，但同步远端失败：${err.message}")
+                                                    hudToast.show("本地已写，但同步远端失败：${err.message}")
                                                 }
                                             )
                                         } else {
                                             original = content
-                                            snackbar.showSnackbar("已保存")
+                                            hudToast.show("已保存")
                                         }
                                     },
                                     onFailure = {
-                                        snackbar.showSnackbar("保存失败：${it.message}")
+                                        hudToast.show("保存失败：${it.message}")
                                     }
                                 )
                                 isSaving = false
@@ -246,6 +248,7 @@ fun TextEditorScreen(
                         .padding(14.dp)
                 )
             }
+            BlinkHudToastOverlay(state = hudToast)
         }
     }
 }
