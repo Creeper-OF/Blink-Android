@@ -12,6 +12,8 @@ import com.creeperof.blink.protocol.BlinkLocalWebDavServer
 import com.creeperof.blink.protocol.ClipboardPeer
 import com.creeperof.blink.protocol.ClipboardStormGuard
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
+import com.creeperof.blink.protocol.LanNetworkUtils
+import java.net.InetSocketAddress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,11 +101,7 @@ object ClipboardSyncManager {
             }
 
             val ds = runCatching {
-                DatagramSocket(port).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    soTimeout = 300
-                }
+                LanNetworkUtils.createReusableUdpSocket(port, soTimeoutMs = 300)
             }.onFailure { err ->
                 _state.update { it.copy(isRunning = false, lastError = "端口 $port 绑定失败：${err.message}") }
             }.getOrNull() ?: return@launch
@@ -295,31 +293,38 @@ object ClipboardSyncManager {
 
     private fun broadcastAndUnicast(pkt: String, port: Int) {
         val bytes = pkt.toByteArray(Charsets.UTF_8)
-        val targets = LinkedHashSet<InetAddress>()
-        runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
-        runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
-            while (ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                for (addr in iface.interfaceAddresses) {
-                    if (addr.address is Inet4Address && !addr.address.isLoopbackAddress) {
-                        addr.broadcast?.let { targets.add(it) }
+        val globalBcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
+        val lanIfaces = LanNetworkUtils.listPhysicalLanInterfaces()
+
+        if (lanIfaces.isNotEmpty()) {
+            for (iface in lanIfaces) {
+                runCatching {
+                    DatagramSocket(null).use { s ->
+                        s.reuseAddress = true
+                        s.broadcast = true
+                        s.bind(InetSocketAddress(iface.ip, 0))
+                        globalBcast?.let { runCatching { s.send(DatagramPacket(bytes, bytes.size, it, port)) } }
+                        iface.broadcast?.let { runCatching { s.send(DatagramPacket(bytes, bytes.size, it, port)) } }
                     }
+                }
+            }
+        } else {
+            runCatching {
+                DatagramSocket().use { s ->
+                    s.broadcast = true
+                    globalBcast?.let { runCatching { s.send(DatagramPacket(bytes, bytes.size, it, port)) } }
                 }
             }
         }
 
-        runCatching {
-            DatagramSocket().use { s ->
-                s.broadcast = true
-                for (t in targets) {
-                    runCatching { s.send(DatagramPacket(bytes, bytes.size, t, port)) }
-                }
-                val known = synchronized(peersMap) { peersMap.values.toList() }
-                for (peer in known) {
-                    runCatching {
-                        s.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(peer.ip), peer.port))
+        val known = synchronized(peersMap) { peersMap.values.toList() }
+        if (known.isNotEmpty()) {
+            runCatching {
+                DatagramSocket().use { s ->
+                    for (peer in known) {
+                        runCatching {
+                            s.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(peer.ip), peer.port))
+                        }
                     }
                 }
             }

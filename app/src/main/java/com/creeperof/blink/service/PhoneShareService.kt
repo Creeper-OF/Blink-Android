@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
@@ -35,6 +36,7 @@ object PhoneShareManager {
     private val _state = MutableStateFlow(PhoneShareState())
     val state: StateFlow<PhoneShareState> = _state.asStateFlow()
     private var server: BlinkLocalWebDavServer? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     fun start(
         context: Context,
@@ -59,6 +61,13 @@ object PhoneShareManager {
         runCatching { srv.start() }.fold(
             onSuccess = {
                 server = srv
+                runCatching {
+                    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    multicastLock = wm?.createMulticastLock("blink_phone_share")?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }
                 val ip = BlinkLocalWebDavServer.detectLocalLanIp()
                 _state.value = PhoneShareState(
                     isRunning = true,
@@ -87,6 +96,8 @@ object PhoneShareManager {
     fun stop(context: Context) {
         runCatching { server?.stop() }
         server = null
+        runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
+        multicastLock = null
         _state.update { it.copy(isRunning = false, error = null) }
         runCatching {
             context.applicationContext.stopService(Intent(context.applicationContext, PhoneShareService::class.java))

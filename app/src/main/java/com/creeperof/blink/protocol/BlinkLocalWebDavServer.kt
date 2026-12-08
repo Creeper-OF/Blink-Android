@@ -11,6 +11,7 @@ import java.io.RandomAccessFile
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -38,6 +39,8 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var beaconSocket: DatagramSocket? = null
+    @Volatile var activeBeaconPort: Int = 0
+        private set
     private val pool = Executors.newCachedThreadPool()
 
     val isRunning: Boolean get() = running.get()
@@ -69,38 +72,45 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
 
     private fun beaconLoop() {
         var ds: DatagramSocket? = null
+        var boundPort = 0
         for (candidatePort in LanDiscoveryClient.DISCOVERY_PORTS) {
             val bound = runCatching {
-                DatagramSocket(candidatePort).apply {
-                    reuseAddress = true
-                    soTimeout = 500
-                }
+                LanNetworkUtils.createReusableUdpSocket(candidatePort, soTimeoutMs = 500)
             }.getOrNull()
             if (bound != null) {
                 ds = bound
+                boundPort = candidatePort
                 break
             }
         }
-        if (ds == null) return
+        if (ds == null) {
+            activeBeaconPort = 0
+            return
+        }
         beaconSocket = ds
+        activeBeaconPort = boundPort
         val buf = ByteArray(512)
-        while (running.get()) {
-            val pkt = DatagramPacket(buf, buf.size)
-            val received = runCatching { ds.receive(pkt); true }.getOrDefault(false)
-            if (!received) continue
-            val msg = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
-            if (!msg.startsWith(LanDiscoveryClient.PROBE_MSG)) continue
-            val reply = buildAnnouncePayload()
-            val bytes = reply.toByteArray(Charsets.UTF_8)
-            runCatching {
-                ds.send(DatagramPacket(bytes, bytes.size, pkt.address, pkt.port))
+        try {
+            while (running.get()) {
+                val pkt = DatagramPacket(buf, buf.size)
+                val received = runCatching { ds.receive(pkt); true }.getOrDefault(false)
+                if (!received) continue
+                val msg = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
+                if (!msg.startsWith(LanDiscoveryClient.PROBE_MSG)) continue
+                val reply = buildAnnouncePayload(pkt.address)
+                val bytes = reply.toByteArray(Charsets.UTF_8)
+                runCatching {
+                    ds.send(DatagramPacket(bytes, bytes.size, pkt.address, pkt.port))
+                }
             }
+        } finally {
+            activeBeaconPort = 0
         }
     }
 
-    internal fun buildAnnouncePayload(): String {
-        val dev = config.deviceName.replace("|", "_").ifBlank { "Blink-Android" }
-        val ip = detectLocalLanIp()
+    internal fun buildAnnouncePayload(peerAddr: InetAddress? = null): String {
+        val dev = config.deviceName.replace("|", "_").replace("\r", "").replace("\n", "").ifBlank { "Blink-Android" }
+        val ip = LanNetworkUtils.detectPrimaryLanIp(peerAddr)
         return "${LanDiscoveryClient.REPLY_PREFIX}${config.port}|${if (config.requireAuth) "1" else "0"}|1|1|$dev|$ip|0|2222"
     }
 
@@ -372,22 +382,6 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
     }
 
     companion object {
-        fun detectLocalLanIp(): String {
-            runCatching {
-                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
-                while (ifaces.hasMoreElements()) {
-                    val iface = ifaces.nextElement()
-                    if (!iface.isUp || iface.isLoopback) continue
-                    val addrs = iface.inetAddresses
-                    while (addrs.hasMoreElements()) {
-                        val addr = addrs.nextElement()
-                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                            return addr.hostAddress ?: continue
-                        }
-                    }
-                }
-            }
-            return "127.0.0.1"
-        }
+        fun detectLocalLanIp(): String = LanNetworkUtils.detectPrimaryLanIp()
     }
 }

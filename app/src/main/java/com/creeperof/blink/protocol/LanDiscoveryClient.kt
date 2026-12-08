@@ -6,13 +6,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.NetworkInterface
+import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 
 /**
- * Native implementation of Windows Blink LAN discovery protocol (UDP 52441).
+ * Native implementation of Windows Blink LAN discovery protocol (UDP 52441 / 52451 / 52461).
  *
  * Probe:  BLINK_DISCOVER_V1
  * Reply:  BLINK_PEER_V1|<port>|<require_auth>|<enable_webdav>|<active_shares>|<device_name>|<pref_ip>|<enable_sftp>|<sftp_port>
@@ -30,7 +29,7 @@ object LanDiscoveryClient {
         val parts = trimmed.removePrefix(REPLY_PREFIX).split('|')
         if (parts.size < 5) return null
 
-        val port = parts[0].toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val davPort = parts[0].toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
         val requireAuth = parts[1] != "0"
         val webDavEnabled = parts[2] != "0"
         val shareCount = parts[3].toIntOrNull()?.coerceAtLeast(0) ?: 0
@@ -47,21 +46,24 @@ object LanDiscoveryClient {
         val sftpEnabled = parts.getOrNull(6)?.let { it != "0" } ?: false
         val sftpPort = parts.getOrNull(7)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 2222
 
+        val useSftpPrimary = !webDavEnabled && sftpEnabled
         return LanPeer(
             deviceName = deviceName,
             ip = effectiveIp,
-            port = port,
+            port = if (useSftpPrimary) sftpPort else davPort,
             requireAuth = requireAuth,
             webDavEnabled = webDavEnabled,
             shareCount = shareCount,
             sftpEnabled = sftpEnabled,
-            sftpPort = sftpPort
+            sftpPort = sftpPort,
+            protocol = if (useSftpPrimary) RemoteProtocol.SFTP else RemoteProtocol.WEBDAV
         )
     }
 
     suspend fun discoverPeers(
         context: Context? = null,
-        timeoutMs: Int = 1200
+        timeoutMs: Int = 1600,
+        includeSelf: Boolean = false
     ): List<LanPeer> = withContext(Dispatchers.IO) {
         val wifiLock = runCatching {
             val wm = context?.applicationContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -71,67 +73,100 @@ object LanDiscoveryClient {
             }
         }.getOrNull()
 
+        val selfIps = if (includeSelf) emptySet() else LanNetworkUtils.collectLocalIpStrings()
         val found = LinkedHashMap<String, LanPeer>()
-        var socket: DatagramSocket? = null
+        val boundSockets = mutableListOf<Pair<DatagramSocket, List<InetAddress>>>()
+
         try {
-            socket = DatagramSocket().apply {
-                broadcast = true
-                reuseAddress = true
-                soTimeout = 250
+            val lanIfaces = LanNetworkUtils.listPhysicalLanInterfaces()
+            val globalBcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
+
+            // Bind one UDP probe socket per physical LAN adapter (matching Windows LanDiscovery.cpp)
+            // so VPN (tun0) or cellular (rmnet) routing never swallows Wi-Fi broadcasts.
+            for (iface in lanIfaces) {
+                val sock = runCatching {
+                    DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        soTimeout = 150
+                        bind(InetSocketAddress(iface.ip, 0))
+                    }
+                }.getOrNull() ?: continue
+                val targets = LinkedHashSet<InetAddress>()
+                globalBcast?.let { targets.add(it) }
+                iface.broadcast?.let { targets.add(it) }
+                LanNetworkUtils.deriveSlash24Broadcast(iface.ip)?.let { targets.add(it) }
+                boundSockets += sock to targets.toList()
+            }
+
+            // Fallback unbound socket if no physical LAN interface was enumerated
+            if (boundSockets.isEmpty()) {
+                val fallbackSock = runCatching {
+                    DatagramSocket().apply {
+                        broadcast = true
+                        reuseAddress = true
+                        soTimeout = 150
+                    }
+                }.getOrNull()
+                if (fallbackSock != null && globalBcast != null) {
+                    boundSockets += fallbackSock to listOf(globalBcast)
+                }
             }
 
             val probeBytes = PROBE_MSG.toByteArray(Charsets.UTF_8)
-            val targets = collectBroadcastTargets()
-            for (target in targets) {
-                for (port in DISCOVERY_PORTS) {
-                    runCatching {
-                        val packet = DatagramPacket(probeBytes, probeBytes.size, target, port)
-                        socket.send(packet)
+            fun broadcastRound() {
+                for ((sock, targets) in boundSockets) {
+                    for (target in targets) {
+                        for (port in DISCOVERY_PORTS) {
+                            runCatching {
+                                sock.send(DatagramPacket(probeBytes, probeBytes.size, target, port))
+                            }
+                        }
                     }
                 }
             }
 
-            val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(300)
+            // Round 1 immediate probe
+            broadcastRound()
+
+            val startMs = System.currentTimeMillis()
+            val totalBudget = timeoutMs.coerceAtLeast(500).toLong()
+            val deadline = startMs + totalBudget
+            var sentSecondRound = false
             val buf = ByteArray(1024)
-            while (System.currentTimeMillis() < deadline) {
-                val packet = DatagramPacket(buf, buf.size)
-                try {
-                    socket.receive(packet)
-                    val msg = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
-                    val sourceIp = packet.address?.hostAddress.orEmpty()
-                    val peer = parseAnnouncePayload(msg, sourceIp)
-                    if (peer != null) {
-                        found.putIfAbsent(peer.id, peer)
+
+            while (System.currentTimeMillis() < deadline && boundSockets.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                // Round 2 retry after 350ms to overcome Wi-Fi broadcast packet loss
+                if (!sentSecondRound && now - startMs >= 350L) {
+                    sentSecondRound = true
+                    broadcastRound()
+                }
+                for ((sock, _) in boundSockets) {
+                    if (System.currentTimeMillis() >= deadline) break
+                    val packet = DatagramPacket(buf, buf.size)
+                    try {
+                        sock.receive(packet)
+                        val msg = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
+                        val sourceIp = packet.address?.hostAddress.orEmpty()
+                        val peer = parseAnnouncePayload(msg, sourceIp)
+                        if (peer != null && (includeSelf || peer.ip !in selfIps)) {
+                            found.putIfAbsent(peer.id, peer)
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        // Move to next bound socket or next iteration
+                    } catch (_: Exception) {
+                        // Ignore transient receive error
                     }
-                } catch (_: SocketTimeoutException) {
-                    // Continue waiting until overall deadline expires
                 }
             }
         } finally {
-            runCatching { socket?.close() }
+            for ((sock, _) in boundSockets) {
+                runCatching { sock.close() }
+            }
             runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
         }
 
         found.values.sortedBy { it.deviceName.lowercase() }
-    }
-
-    private fun collectBroadcastTargets(): List<InetAddress> {
-        val targets = LinkedHashSet<InetAddress>()
-        runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
-
-        runCatching {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
-            while (interfaces.hasMoreElements()) {
-                val iface = interfaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                for (addr in iface.interfaceAddresses) {
-                    val inet = addr.address
-                    if (inet is Inet4Address && !inet.isLoopbackAddress) {
-                        addr.broadcast?.let { targets.add(it) }
-                    }
-                }
-            }
-        }
-        return targets.toList()
     }
 }

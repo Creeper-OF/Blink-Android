@@ -3,7 +3,11 @@ package com.creeperof.blink
 import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.ZipArchiveBrowser
+import com.creeperof.blink.protocol.BlinkLocalWebDavServer
 import com.creeperof.blink.protocol.BlinkWebDavClient
+import com.creeperof.blink.protocol.LanDiscoveryClient
+import com.creeperof.blink.protocol.LanNetworkUtils
+import com.creeperof.blink.protocol.PhoneShareConfig
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.RemoteStreamProxyServer
@@ -206,5 +210,44 @@ class BlinkIntegrationTest {
         val rep = BatchRenamePlanner.planRemote(entries, BatchRenameMode.FIND_REPLACE, "clip", "video")
         assertEquals("videoA.mp4", rep[0].newName)
         assertEquals("videoB.mp4", rep[1].newName)
+    }
+
+    @Test
+    fun lanDiscoveryProtocolAndNicFilteringWorks() {
+        // 1. Virtual / VPN / cellular interfaces must be excluded
+        assertTrue(LanNetworkUtils.isVirtualOrCellularInterface("tun0"))
+        assertTrue(LanNetworkUtils.isVirtualOrCellularInterface("rmnet_data0"))
+        assertTrue(LanNetworkUtils.isVirtualOrCellularInterface("ccmni1"))
+        assertTrue(!LanNetworkUtils.isVirtualOrCellularInterface("wlan0"))
+
+        // 2. Clash FakeIP 198.18.0.1 must NOT be treated as private LAN
+        val fakeIp = InetAddress.getByName("198.18.0.1") as java.net.Inet4Address
+        val lanIp = InetAddress.getByName("192.168.1.88") as java.net.Inet4Address
+        assertTrue(!LanNetworkUtils.isPrivateLanIpv4(fakeIp))
+        assertTrue(LanNetworkUtils.isPrivateLanIpv4(lanIp))
+
+        // 3. Parse Windows WebDAV peer & pure SFTP peer
+        val davPeer = LanDiscoveryClient.parseAnnouncePayload(
+            "BLINK_PEER_V1|52440|1|1|3|My-PC|192.168.1.50|1|2222",
+            "192.168.1.50"
+        )!!
+        assertEquals(RemoteProtocol.WEBDAV, davPeer.protocol)
+        assertEquals(52440, davPeer.port)
+        assertEquals("My-PC", davPeer.deviceName)
+
+        val sftpOnlyPeer = LanDiscoveryClient.parseAnnouncePayload(
+            "BLINK_PEER_V1|52440|1|0|2|NAS-SFTP|192.168.1.60|1|2222",
+            "192.168.1.60"
+        )!!
+        assertEquals(RemoteProtocol.SFTP, sftpOnlyPeer.protocol)
+        assertEquals(2222, sftpOnlyPeer.port)
+
+        // 4. Reusable UDP socket can close & rebind immediately without Address already in use
+        val sock1 = LanNetworkUtils.createReusableUdpSocket(0, soTimeoutMs = 200)
+        val boundPort = sock1.localPort
+        sock1.close()
+        val sock2 = LanNetworkUtils.createReusableUdpSocket(boundPort, soTimeoutMs = 200)
+        assertEquals(boundPort, sock2.localPort)
+        sock2.close()
     }
 }
