@@ -119,6 +119,22 @@ object RemoteSavedRegistry {
         return local
     }
 
+    fun migratePeerId(context: Context, oldPeerId: String, newPeerId: String) {
+        if (oldPeerId == newPeerId) return
+        ensureLoaded(context)
+        val oldPrefix = "$oldPeerId|"
+        val toMigrate = records.entries.filter { it.key.startsWith(oldPrefix) }
+        if (toMigrate.isEmpty()) return
+        for ((oldKey, rec) in toMigrate) {
+            val suffix = oldKey.removePrefix(oldPrefix)
+            val newKey = "$newPeerId|$suffix"
+            records.remove(oldKey)
+            records[newKey] = rec.copy(remoteKey = newKey)
+        }
+        persist(context)
+        bumpVersion()
+    }
+
     fun purgeDeletedLocalPaths(context: Context, deletedPaths: Collection<String>) {
         if (deletedPaths.isEmpty()) return
         ensureLoaded(context)

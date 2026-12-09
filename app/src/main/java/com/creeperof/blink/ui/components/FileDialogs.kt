@@ -148,6 +148,7 @@ fun PeerAuthDialog(
 @Composable
 fun AddManualPeerDialog(
     editingPeer: LanPeer? = null,
+    initialCredentials: PeerCredentials? = null,
     onDismiss: () -> Unit,
     onConfirm: (LanPeer, PeerCredentials?) -> Unit
 ) {
@@ -157,8 +158,13 @@ fun AddManualPeerDialog(
     var port by remember(editingPeer) { mutableStateOf((editingPeer?.port ?: 52440).toString()) }
     var basePath by remember(editingPeer) { mutableStateOf(editingPeer?.basePath ?: "") }
     var useHttps by remember(editingPeer) { mutableStateOf(editingPeer?.useHttps ?: false) }
-    var username by remember(editingPeer) { mutableStateOf(if (editingPeer == null) "blink" else "") }
-    var password by remember(editingPeer) { mutableStateOf("") }
+    var allowSelfSigned by remember(editingPeer) { mutableStateOf(editingPeer?.allowSelfSigned ?: false) }
+    var username by remember(editingPeer, initialCredentials) {
+        mutableStateOf(initialCredentials?.username ?: if (editingPeer == null) "blink" else "")
+    }
+    var password by remember(editingPeer, initialCredentials) {
+        mutableStateOf(initialCredentials?.password ?: "")
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -229,6 +235,12 @@ fun AddManualPeerDialog(
                             Checkbox(checked = useHttps, onCheckedChange = { useHttps = it })
                             Text("使用 HTTPS")
                         }
+                        if (useHttps) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = allowSelfSigned, onCheckedChange = { allowSelfSigned = it })
+                                Text("信任局域网自签证书")
+                            }
+                        }
                     }
                     RemoteProtocol.SMB -> {
                         OutlinedTextField(
@@ -289,7 +301,9 @@ fun AddManualPeerDialog(
                             useHttps = useHttps && protocol == RemoteProtocol.WEBDAV,
                             isManual = true,
                             protocol = protocol,
-                            basePath = if (protocol == RemoteProtocol.SFTP) "" else basePath.trim()
+                            basePath = if (protocol == RemoteProtocol.SFTP) "" else basePath.trim(),
+                            deviceId = editingPeer?.deviceId ?: "",
+                            allowSelfSigned = useHttps && protocol == RemoteProtocol.WEBDAV && allowSelfSigned
                         )
                         val creds = if (protocol != RemoteProtocol.NFS && username.isNotBlank()) {
                             PeerCredentials(username.trim(), password)
@@ -301,7 +315,7 @@ fun AddManualPeerDialog(
                 },
                 enabled = host.isNotBlank() && portInt != null && portInt in 1..65535 && pathValid
             ) {
-                Text("添加")
+                Text(if (editingPeer == null) "添加" else "保存")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
@@ -539,6 +553,8 @@ fun PhoneShareDialog(
                                 val targetPort = parsedPort
                                 if (targetPort == null) {
                                     onNotice("请输入有效的端口号 (1 - 65535)")
+                                } else if (requireAuth && password.isEmpty()) {
+                                    onNotice("启用密码保护时请先设置访问密码")
                                 } else {
                                     settings.phoneSharePort = targetPort
                                     PhoneShareManager.start(

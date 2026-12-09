@@ -14,7 +14,7 @@ import java.net.SocketTimeoutException
  * Native implementation of Windows Blink LAN discovery protocol (UDP 52441 / 52451 / 52461).
  *
  * Probe:  BLINK_DISCOVER_V1
- * Reply:  BLINK_PEER_V1|<port>|<require_auth>|<enable_webdav>|<active_shares>|<device_name>|<pref_ip>|<enable_sftp>|<sftp_port>
+ * Reply:  BLINK_PEER_V1|<port>|<require_auth>|<enable_webdav>|<active_shares>|<device_name>|<pref_ip>|<enable_sftp>|<sftp_port>[|<device_id>]
  */
 object LanDiscoveryClient {
     const val DISCOVERY_PORT = 52441
@@ -22,7 +22,11 @@ object LanDiscoveryClient {
     const val PROBE_MSG = "BLINK_DISCOVER_V1"
     const val REPLY_PREFIX = "BLINK_PEER_V1|"
 
-    fun parseAnnouncePayload(raw: String, sourceIp: String): LanPeer? {
+    fun parseAnnouncePayload(
+        raw: String,
+        sourceIp: String,
+        localInterfaces: List<LanInterfaceInfo>? = null
+    ): LanPeer? {
         val trimmed = raw.trim()
         if (!trimmed.startsWith(REPLY_PREFIX)) return null
 
@@ -36,15 +40,13 @@ object LanDiscoveryClient {
         val deviceName = parts[4].ifBlank { "Blink-PC" }
 
         val advertisedIp = parts.getOrNull(5)?.trim().orEmpty()
-        val effectiveIp = if (advertisedIp.isNotEmpty() && advertisedIp != "127.0.0.1") {
-            advertisedIp
-        } else {
-            sourceIp
-        }
+        val cleanSourceIp = sourceIp.trim()
+        val effectiveIp = selectReachableIp(advertisedIp, cleanSourceIp, localInterfaces)
         if (effectiveIp.isBlank() || effectiveIp.startsWith("127.")) return null
 
         val sftpEnabled = parts.getOrNull(6)?.let { it != "0" } ?: false
         val sftpPort = parts.getOrNull(7)?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 2222
+        val deviceId = parts.getOrNull(8)?.let { LanNetworkUtils.sanitizeDeviceId(it) }.orEmpty()
 
         val useSftpPrimary = !webDavEnabled && sftpEnabled
         return LanPeer(
@@ -56,8 +58,34 @@ object LanDiscoveryClient {
             shareCount = shareCount,
             sftpEnabled = sftpEnabled,
             sftpPort = sftpPort,
-            protocol = if (useSftpPrimary) RemoteProtocol.SFTP else RemoteProtocol.WEBDAV
+            protocol = if (useSftpPrimary) RemoteProtocol.SFTP else RemoteProtocol.WEBDAV,
+            deviceId = deviceId
         )
+    }
+
+    private fun selectReachableIp(
+        advertisedIp: String,
+        sourceIp: String,
+        localInterfaces: List<LanInterfaceInfo>?
+    ): String {
+        val advValid = advertisedIp.isNotEmpty() && !advertisedIp.startsWith("127.")
+        val srcValid = sourceIp.isNotEmpty() && !sourceIp.startsWith("127.")
+        if (!advValid) return sourceIp
+        if (!srcValid) return advertisedIp
+
+        val ifaces = localInterfaces ?: LanNetworkUtils.listPhysicalLanInterfaces()
+        if (ifaces.isNotEmpty()) {
+            val srcInLocalSubnet = ifaces.any { info ->
+                LanNetworkUtils.isSameSubnet(sourceIp, info.ip.hostAddress.orEmpty(), info.prefixLength)
+            }
+            val advInLocalSubnet = ifaces.any { info ->
+                LanNetworkUtils.isSameSubnet(advertisedIp, info.ip.hostAddress.orEmpty(), info.prefixLength)
+            }
+            if (srcInLocalSubnet && !advInLocalSubnet) {
+                return sourceIp
+            }
+        }
+        return advertisedIp
     }
 
     suspend fun discoverPeers(
@@ -95,7 +123,7 @@ object LanDiscoveryClient {
                 val targets = LinkedHashSet<InetAddress>()
                 globalBcast?.let { targets.add(it) }
                 iface.broadcast?.let { targets.add(it) }
-                LanNetworkUtils.deriveSlash24Broadcast(iface.ip)?.let { targets.add(it) }
+                LanNetworkUtils.deriveBroadcastAddress(iface.ip, iface.prefixLength)?.let { targets.add(it) }
                 boundSockets += sock to targets.toList()
             }
 
@@ -149,7 +177,7 @@ object LanDiscoveryClient {
                         sock.receive(packet)
                         val msg = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                         val sourceIp = packet.address?.hostAddress.orEmpty()
-                        val peer = parseAnnouncePayload(msg, sourceIp)
+                        val peer = parseAnnouncePayload(msg, sourceIp, lanIfaces)
                         if (peer != null && (includeSelf || peer.ip !in selfIps)) {
                             found.putIfAbsent(peer.id, peer)
                         }

@@ -13,7 +13,6 @@ import com.creeperof.blink.protocol.ClipboardPeer
 import com.creeperof.blink.protocol.ClipboardStormGuard
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import com.creeperof.blink.protocol.LanNetworkUtils
-import java.net.InetSocketAddress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,11 +25,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.NetworkInterface
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.SocketTimeoutException
-import java.util.UUID
 
 data class ClipboardHistoryEntry(
     val sender: String,
@@ -52,14 +50,16 @@ data class ClipboardSyncState(
 object ClipboardSyncManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val deviceId = UUID.randomUUID().toString().replace("-", "").take(16)
-    private val guard = ClipboardStormGuard(deviceId)
+    @Volatile private var deviceId: String = LanNetworkUtils.getDeviceId()
+    @Volatile private var guard = ClipboardStormGuard(deviceId)
 
     private val _state = MutableStateFlow(ClipboardSyncState())
     val state: StateFlow<ClipboardSyncState> = _state.asStateFlow()
 
     private var listenerJob: Job? = null
+    private var tcpListenerJob: Job? = null
     private var socket: DatagramSocket? = null
+    private var tcpServerSocket: ServerSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var appContext: Context? = null
@@ -68,6 +68,11 @@ object ClipboardSyncManager {
     fun start(context: Context, roomKey: String = _state.value.roomKey, port: Int = ClipboardSyncProtocol.DEFAULT_PORT) {
         val ctx = context.applicationContext
         appContext = ctx
+        val persistentId = LanNetworkUtils.getDeviceId(ctx)
+        if (persistentId != deviceId) {
+            deviceId = persistentId
+            guard = ClipboardStormGuard(persistentId)
+        }
         stopInternal()
 
         _state.update {
@@ -79,7 +84,7 @@ object ClipboardSyncManager {
             )
         }
 
-        // Start foreground service so Android keeps UDP listener alive
+        // Start foreground service so Android keeps UDP/TCP listeners alive
         runCatching {
             val intent = Intent(ctx, ClipboardSyncService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -107,6 +112,8 @@ object ClipboardSyncManager {
             }.getOrNull() ?: return@launch
 
             socket = ds
+            startTcpListener(port)
+
             val buf = ByteArray(64 * 1024)
             var lastHelloMs = 0L
 
@@ -139,6 +146,41 @@ object ClipboardSyncManager {
         }
     }
 
+    private fun startTcpListener(port: Int) {
+        tcpListenerJob?.cancel()
+        runCatching { tcpServerSocket?.close() }
+        tcpServerSocket = null
+
+        tcpListenerJob = scope.launch {
+            val ss = runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
+                }
+            }.getOrNull() ?: return@launch
+            tcpServerSocket = ss
+            try {
+                while (isActive && _state.value.isRunning && !ss.isClosed) {
+                    val client = runCatching { ss.accept() }.getOrNull() ?: break
+                    scope.launch {
+                        client.use { sock ->
+                            runCatching {
+                                sock.soTimeout = 5_000
+                                val srcIp = sock.inetAddress?.hostAddress.orEmpty()
+                                val msg = ClipboardSyncProtocol.readTcpFrame(sock.getInputStream())
+                                if (msg != null) {
+                                    handleIncomingPacket(msg, srcIp, System.currentTimeMillis())
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                runCatching { ss.close() }
+            }
+        }
+    }
+
     fun stop(context: Context) {
         stopInternal()
         runCatching {
@@ -160,7 +202,7 @@ object ClipboardSyncManager {
             utf8Text = text
         )
         scope.launch {
-            broadcastAndUnicast(pkt, st.port)
+            sendClipPacket(pkt, st.port)
         }
         recordHistory(st.deviceName, text, isOutgoing = true)
     }
@@ -171,6 +213,30 @@ object ClipboardSyncManager {
             ?.takeIf { it.isNotEmpty() } ?: return false
         pushLocalText(text)
         return true
+    }
+
+    /**
+     * Android 10+ foreground resync: silently checks the system clipboard when the app regains
+     * focus and pushes if changed (deduplicated by ClipboardStormGuard).
+     */
+    fun syncCurrentClipboardSilently(context: Context) {
+        if (!_state.value.isRunning) return
+        val ctx = context.applicationContext
+        val action = Runnable {
+            if (!_state.value.isRunning) return@Runnable
+            runCatching {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching
+                val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString()
+                if (!text.isNullOrEmpty()) {
+                    pushLocalText(text)
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            mainHandler.post(action)
+        }
     }
 
     private fun handleIncomingPacket(msg: String, srcIp: String, nowMs: Long) {
@@ -260,8 +326,12 @@ object ClipboardSyncManager {
         _state.update { it.copy(isRunning = false, onlinePeers = emptyList()) }
         listenerJob?.cancel()
         listenerJob = null
+        tcpListenerJob?.cancel()
+        tcpListenerJob = null
         runCatching { socket?.close() }
         socket = null
+        runCatching { tcpServerSocket?.close() }
+        tcpServerSocket = null
         runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
         multicastLock = null
         synchronized(peersMap) { peersMap.clear() }
@@ -291,6 +361,42 @@ object ClipboardSyncManager {
         broadcastAndUnicast(pkt, st.port)
     }
 
+    private fun sendClipPacket(pkt: String, port: Int) {
+        val bytes = pkt.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= ClipboardSyncProtocol.MAX_UDP_FAST_BYTES) {
+            broadcastAndUnicast(pkt, port)
+            return
+        }
+        val frame = runCatching { ClipboardSyncProtocol.encodeTcpFrame(pkt) }.getOrNull() ?: return
+        val known = synchronized(peersMap) { peersMap.values.toList() }
+        if (known.isEmpty()) {
+            if (bytes.size <= ClipboardSyncProtocol.MAX_UDP_FALLBACK_BYTES) {
+                broadcastAndUnicast(pkt, port)
+            }
+            return
+        }
+        for (peer in known) {
+            val tcpOk = sendTcpFrameToPeer(frame, peer.ip, peer.port)
+            if (!tcpOk && bytes.size <= ClipboardSyncProtocol.MAX_UDP_FALLBACK_BYTES) {
+                sendUnicast(pkt, peer.ip, peer.port)
+            }
+        }
+    }
+
+    private fun sendTcpFrameToPeer(frame: ByteArray, ip: String, port: Int): Boolean {
+        return runCatching {
+            val sock = LanNetworkUtils.lanAwareSocketFactory.createSocket()
+            sock.use { s ->
+                s.connect(InetSocketAddress(ip, port), 2_000)
+                s.soTimeout = 3_000
+                val out = s.getOutputStream()
+                out.write(frame)
+                out.flush()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     private fun broadcastAndUnicast(pkt: String, port: Int) {
         val bytes = pkt.toByteArray(Charsets.UTF_8)
         val globalBcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
@@ -318,24 +424,25 @@ object ClipboardSyncManager {
         }
 
         val known = synchronized(peersMap) { peersMap.values.toList() }
-        if (known.isNotEmpty()) {
-            runCatching {
-                DatagramSocket().use { s ->
-                    for (peer in known) {
-                        runCatching {
-                            s.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(peer.ip), peer.port))
-                        }
-                    }
-                }
-            }
+        for (peer in known) {
+            sendUnicast(pkt, peer.ip, peer.port)
         }
     }
 
     private fun sendUnicast(pkt: String, ip: String, port: Int) {
         val bytes = pkt.toByteArray(Charsets.UTF_8)
+        val localIface = LanNetworkUtils.findLocalInterfaceForPeer(ip)
         runCatching {
-            DatagramSocket().use { s ->
-                s.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(ip), port))
+            val s = if (localIface != null) {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(localIface.ip, 0))
+                }
+            } else {
+                DatagramSocket()
+            }
+            s.use { sock ->
+                sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(ip), port))
             }
         }
     }

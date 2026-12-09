@@ -60,7 +60,7 @@ object RemoteStreamProxyServer {
     ): String {
         ensureStarted()
         val token = UUID.randomUUID().toString().replace("-", "").take(16)
-        // Keep last 12 registered stream tokens bounded
+        // Keep registered stream tokens bounded
         if (targets.size > 256) targets.clear()
         targets[token] = StreamTarget(peer, remotePath, fileName, sizeBytes, credentials)
         val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
@@ -201,6 +201,7 @@ object RemoteStreamProxyServer {
     private fun streamSmbRange(target: StreamTarget, startOffset: Long, bytesToSend: Long, out: OutputStream) {
         val shareName = target.peer.basePath.trim().trim('/', '\\')
         val config = SmbConfig.builder()
+            .withSocketFactory(LanNetworkUtils.lanAwareSocketFactory)
             .withTimeout(15, TimeUnit.SECONDS)
             .withSoTimeout(30, TimeUnit.SECONDS)
             .build()
@@ -245,13 +246,15 @@ object RemoteStreamProxyServer {
     }
 
     private fun streamSftpRange(target: StreamTarget, startOffset: Long, bytesToSend: Long, out: OutputStream) {
-        val creds = target.credentials ?: return
+        val creds = target.credentials?.takeIf { it.username.isNotBlank() }
+            ?: PeerCredentials(username = "blink", password = "")
         val jsch = JSch()
         val session = jsch.getSession(creds.username, target.peer.ip, target.peer.port).apply {
+            setSocketFactory(LanJschSocketFactory)
             setPassword(creds.password)
             setConfig(Properties().apply {
                 put("StrictHostKeyChecking", "no")
-                put("PreferredAuthentications", "password,keyboard-interactive")
+                put("PreferredAuthentications", "none,password,keyboard-interactive")
             })
             connect(8_000)
         }

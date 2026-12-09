@@ -9,6 +9,8 @@ import com.hierynomus.mserref.NtStatus
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
+import com.hierynomus.smbj.connection.Connection
+import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -17,8 +19,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.EnumSet
-import com.hierynomus.smbj.connection.Connection
-import com.hierynomus.smbj.session.Session
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -324,6 +324,7 @@ class BlinkSmbClient {
             existing?.closeQuietly()
 
             val config = SmbConfig.builder()
+                .withSocketFactory(LanNetworkUtils.lanAwareSocketFactory)
                 .withTimeout(10, TimeUnit.SECONDS)
                 .withSoTimeout(15, TimeUnit.SECONDS)
                 .build()

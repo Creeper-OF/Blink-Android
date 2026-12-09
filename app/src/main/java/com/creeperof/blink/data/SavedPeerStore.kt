@@ -39,7 +39,9 @@ class SavedPeerStore(context: Context) {
                             useHttps = obj.optBoolean("useHttps", false),
                             isManual = obj.optBoolean("isManual", true),
                             protocol = protocol,
-                            basePath = obj.optString("basePath", "")
+                            basePath = obj.optString("basePath", ""),
+                            deviceId = obj.optString("deviceId", ""),
+                            allowSelfSigned = obj.optBoolean("allowSelfSigned", false)
                         )
                     )
                 }
@@ -52,6 +54,24 @@ class SavedPeerStore(context: Context) {
         val updated = insertWithPriority(current, peer)
         persistSavedPeers(updated)
         return updated
+    }
+
+    fun replacePeerInPlace(oldPeerId: String, updatedPeer: LanPeer): List<LanPeer> {
+        val list = loadSavedPeers().toMutableList()
+        val idx = list.indexOfFirst { it.id == oldPeerId }
+        if (idx >= 0) {
+            list[idx] = updatedPeer
+            val deduped = list.distinctBy { it.id }
+            persistSavedPeers(deduped)
+            return deduped
+        }
+        return savePeer(updatedPeer)
+    }
+
+    fun persistAllPeers(peers: List<LanPeer>): List<LanPeer> {
+        val deduped = peers.distinctBy { it.id }
+        persistSavedPeers(deduped)
+        return deduped
     }
 
     fun removePeer(peerId: String): List<LanPeer> {
@@ -100,6 +120,20 @@ class SavedPeerStore(context: Context) {
         prefs.edit().putString("$KEY_CRED_PREFIX$peerId", obj.toString()).apply()
     }
 
+    fun removeCredentials(peerId: String) {
+        prefs.edit().remove("$KEY_CRED_PREFIX$peerId").apply()
+    }
+
+    fun migrateCredentials(oldPeerId: String, newPeerId: String) {
+        if (oldPeerId == newPeerId) return
+        val existingRaw = prefs.getString("$KEY_CRED_PREFIX$oldPeerId", null)
+        val editor = prefs.edit()
+        if (existingRaw != null && !prefs.contains("$KEY_CRED_PREFIX$newPeerId")) {
+            editor.putString("$KEY_CRED_PREFIX$newPeerId", existingRaw)
+        }
+        editor.remove("$KEY_CRED_PREFIX$oldPeerId").apply()
+    }
+
     private fun persistSavedPeers(peers: List<LanPeer>) {
         val arr = JSONArray()
         for (p in peers) {
@@ -113,6 +147,8 @@ class SavedPeerStore(context: Context) {
                     .put("isManual", p.isManual)
                     .put("protocol", p.protocol.name)
                     .put("basePath", p.basePath)
+                    .put("deviceId", p.deviceId)
+                    .put("allowSelfSigned", p.allowSelfSigned)
             )
         }
         prefs.edit().putString(KEY_SAVED_PEERS, arr.toString()).apply()
@@ -132,6 +168,49 @@ class SavedPeerStore(context: Context) {
                 list.add(incoming)
             }
             return list
+        }
+
+        /**
+         * Pure DHCP migration helper: matches discovered peers by non-empty [LanPeer.deviceId]
+         * and identical [LanPeer.protocol]. When IP, port, or requireAuth changed, updates the
+         * saved peer in-place and returns `(updatedPeers, listOf(oldPeerId to newPeerId))`.
+         */
+        fun reconcileDiscoveredPeers(
+            saved: List<LanPeer>,
+            discovered: List<LanPeer>
+        ): Pair<List<LanPeer>, List<Pair<String, String>>> {
+            if (saved.isEmpty() || discovered.isEmpty()) return saved to emptyList()
+            val migrations = mutableListOf<Pair<String, String>>()
+            var changed = false
+            val updated = saved.map { existing ->
+                if (existing.deviceId.isBlank()) return@map existing
+                val match = discovered.firstOrNull { disc ->
+                    disc.deviceId.isNotBlank() &&
+                        disc.deviceId == existing.deviceId &&
+                        disc.protocol == existing.protocol
+                } ?: return@map existing
+
+                val needsUpdate = match.ip != existing.ip ||
+                    match.port != existing.port ||
+                    match.requireAuth != existing.requireAuth
+                if (!needsUpdate) return@map existing
+
+                changed = true
+                val next = existing.copy(
+                    ip = match.ip,
+                    port = match.port,
+                    requireAuth = match.requireAuth,
+                    webDavEnabled = match.webDavEnabled,
+                    sftpEnabled = match.sftpEnabled,
+                    sftpPort = if (existing.protocol == RemoteProtocol.SFTP) match.port else match.sftpPort,
+                    shareCount = match.shareCount
+                )
+                if (existing.id != next.id) {
+                    migrations += existing.id to next.id
+                }
+                next
+            }
+            return (if (changed) updated.distinctBy { it.id } else saved) to migrations
         }
     }
 }

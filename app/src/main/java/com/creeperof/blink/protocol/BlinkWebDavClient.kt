@@ -14,7 +14,12 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URLEncoder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 sealed class BlinkRemoteException(message: String, cause: Throwable? = null) : IOException(message, cause) {
     class AuthRequired : BlinkRemoteException("需要输入远端存储的账号与密码")
@@ -31,6 +36,14 @@ data class PeerCredentials(
 class BlinkWebDavClient(
     private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
+    private val selfSignedHttpClient: OkHttpClient by lazy {
+        buildSelfSignedClient(httpClient)
+    }
+
+    private fun clientFor(peer: LanPeer): OkHttpClient {
+        return if (peer.useHttps && peer.allowSelfSigned) selfSignedHttpClient else httpClient
+    }
+
     fun buildDavUrl(peer: LanPeer, remotePath: String, isDirectory: Boolean = false): String {
         val normalized = WebDavXmlParser.normalizeDavPath(remotePath)
         val encodedSegments = normalized
@@ -66,7 +79,7 @@ class BlinkWebDavClient(
             .header("Depth", "1")
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
             val xml = resp.body?.string().orEmpty()
             WebDavXmlParser.parsePropfindResponse(xml, remotePath)
@@ -87,7 +100,7 @@ class BlinkWebDavClient(
             .method("MKCOL", null)
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
         }
     }
@@ -102,7 +115,7 @@ class BlinkWebDavClient(
             .delete()
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
         }
     }
@@ -128,7 +141,7 @@ class BlinkWebDavClient(
             .header("Overwrite", "F")
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
         }
         newRemotePath
@@ -156,7 +169,7 @@ class BlinkWebDavClient(
             .header("Overwrite", if (overwrite) "T" else "F")
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
         }
         newRemotePath
@@ -185,7 +198,7 @@ class BlinkWebDavClient(
             .header("Depth", "infinity")
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
         }
         newRemotePath
@@ -203,7 +216,7 @@ class BlinkWebDavClient(
             .get()
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
             val body = resp.body ?: throw IOException("响应内容为空")
             val total = body.contentLength()
@@ -270,7 +283,7 @@ class BlinkWebDavClient(
             .put(body)
         buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
             checkResponseCode(resp.code, resp.message)
         }
     }
@@ -287,7 +300,7 @@ class BlinkWebDavClient(
                 .get()
                 .header("Range", "bytes=0-${maxBytes - 1}")
             buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.code !in 200..299) return@runCatching null
                 resp.body?.byteStream()?.use { input ->
                     val buf = ByteArray(maxBytes)
@@ -321,9 +334,26 @@ class BlinkWebDavClient(
         }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .socketFactory(LanNetworkUtils.lanAwareSocketFactory)
+            .proxySelector(LanNetworkUtils.lanAwareProxySelector)
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
+
+        private fun buildSelfSignedClient(base: OkHttpClient): OkHttpClient {
+            val trustManager = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val sslContext = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
+            }
+            return base.newBuilder()
+                .sslSocketFactory(sslContext.socketFactory, trustManager)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+        }
     }
 }

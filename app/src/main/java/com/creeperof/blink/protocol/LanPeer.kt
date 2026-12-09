@@ -19,7 +19,9 @@ data class LanPeer(
     val useHttps: Boolean = false,
     val isManual: Boolean = false,
     val protocol: RemoteProtocol = RemoteProtocol.WEBDAV,
-    val basePath: String = ""
+    val basePath: String = "",
+    val deviceId: String = "",
+    val allowSelfSigned: Boolean = false
 ) {
     val id: String get() = "${protocol.name.lowercase()}:$ip:$port:${basePath.trim('/')}"
     val scheme: String get() = if (useHttps) "https" else "http"

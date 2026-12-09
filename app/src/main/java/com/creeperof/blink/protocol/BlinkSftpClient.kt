@@ -11,9 +11,21 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Socket
 import java.util.Properties
 import java.util.Vector
 import java.util.concurrent.ConcurrentHashMap
+
+internal object LanJschSocketFactory : com.jcraft.jsch.SocketFactory {
+    override fun createSocket(host: String, port: Int): Socket =
+        LanNetworkUtils.lanAwareSocketFactory.createSocket(host, port)
+
+    override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+
+    override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+}
 
 class BlinkSftpClient {
 
@@ -222,8 +234,11 @@ class BlinkSftpClient {
         credentials: PeerCredentials?,
         block: (ChannelSftp) -> T
     ): T {
-        val creds = credentials?.takeIf { it.username.isNotBlank() }
-            ?: throw BlinkRemoteException.AuthRequired()
+        val creds = when {
+            credentials != null && credentials.username.isNotBlank() -> credentials
+            !peer.requireAuth -> PeerCredentials(username = "blink", password = "")
+            else -> throw BlinkRemoteException.AuthRequired()
+        }
         val poolKey = "${peer.ip}:${peer.port}|${creds.username}|${creds.password.hashCode()}"
 
         fun acquireSession(): Session {
@@ -231,11 +246,12 @@ class BlinkSftpClient {
             if (existing != null && existing.isConnected) return existing
             val jsch = JSch()
             val fresh = jsch.getSession(creds.username, peer.ip, peer.port).apply {
+                setSocketFactory(LanJschSocketFactory)
                 setPassword(creds.password)
                 setConfig(
                     Properties().apply {
                         put("StrictHostKeyChecking", "no")
-                        put("PreferredAuthentications", "password,keyboard-interactive")
+                        put("PreferredAuthentications", "none,password,keyboard-interactive")
                     }
                 )
                 serverAliveInterval = 30_000

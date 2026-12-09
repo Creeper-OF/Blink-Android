@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.creeperof.blink.R
 import com.creeperof.blink.protocol.BlinkLocalWebDavServer
+import com.creeperof.blink.protocol.LanNetworkUtils
 import com.creeperof.blink.protocol.PhoneShareConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,7 +56,8 @@ object PhoneShareManager {
             readOnly = readOnly,
             requireAuth = requireAuth,
             username = username,
-            password = password
+            password = password,
+            deviceId = LanNetworkUtils.getDeviceId(context)
         )
         val srv = BlinkLocalWebDavServer(cfg)
         runCatching { srv.start() }.fold(

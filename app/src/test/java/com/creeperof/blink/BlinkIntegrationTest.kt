@@ -1,5 +1,11 @@
 package com.creeperof.blink
 
+import com.creeperof.blink.data.SavedPeerStore
+import com.creeperof.blink.protocol.ClipboardStormGuard
+import com.creeperof.blink.protocol.ClipboardSyncProtocol
+import com.creeperof.blink.protocol.LanInterfaceInfo
+import java.net.Inet4Address
+import java.net.Socket
 import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.RemoteSavedRegistry
@@ -306,5 +312,222 @@ class BlinkIntegrationTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun lanDiscovery9FieldDeviceIdAndCrossSubnetSourceIpPreference() {
+        val localIfaces = listOf(
+            LanInterfaceInfo(
+                name = "wlan0",
+                ip = InetAddress.getByName("192.168.10.25") as Inet4Address,
+                broadcast = InetAddress.getByName("192.168.10.255"),
+                prefixLength = 24,
+                priority = 0
+            )
+        )
+        val peer9 = LanDiscoveryClient.parseAnnouncePayload(
+            "BLINK_PEER_V1|52440|1|1|2|Win-PC|192.168.10.88|1|2222|a1b2c3d4e5f60708",
+            "192.168.10.88",
+            localIfaces
+        )!!
+        assertEquals("a1b2c3d4e5f60708", peer9.deviceId)
+        assertEquals("192.168.10.88", peer9.ip)
+
+        val dualNicPeer = LanDiscoveryClient.parseAnnouncePayload(
+            "BLINK_PEER_V1|52440|0|1|1|DualNIC-PC|10.0.50.2|0|2222|deadbeef00112233",
+            "192.168.10.99",
+            localIfaces
+        )!!
+        assertEquals("192.168.10.99", dualNicPeer.ip)
+        assertEquals("deadbeef00112233", dualNicPeer.deviceId)
+
+        val legacyPeer = LanDiscoveryClient.parseAnnouncePayload(
+            "BLINK_PEER_V1|52440|1|1|1|Legacy-PC|192.168.10.77|0|2222",
+            "192.168.10.77",
+            localIfaces
+        )!!
+        assertEquals("", legacyPeer.deviceId)
+        assertEquals("192.168.10.77", legacyPeer.ip)
+    }
+
+    @Test
+    fun realSubnetMaskBroadcastAndSameSubnetChecks() {
+        val ip16 = InetAddress.getByName("10.20.3.5") as Inet4Address
+        assertEquals("10.20.255.255", LanNetworkUtils.deriveBroadcastAddress(ip16, 16)?.hostAddress)
+        assertTrue(LanNetworkUtils.isSameSubnet("10.20.3.5", "10.20.99.42", 16))
+        assertTrue(!LanNetworkUtils.isSameSubnet("10.20.3.5", "10.21.3.5", 16))
+
+        val ip22 = InetAddress.getByName("172.16.5.12") as Inet4Address
+        assertEquals("172.16.7.255", LanNetworkUtils.deriveBroadcastAddress(ip22, 22)?.hostAddress)
+        assertTrue(LanNetworkUtils.isSameSubnet("172.16.5.12", "172.16.7.200", 22))
+        assertTrue(!LanNetworkUtils.isSameSubnet("172.16.5.12", "172.16.8.1", 22))
+
+        val ip20 = InetAddress.getByName("192.168.20.8") as Inet4Address
+        assertEquals("192.168.31.255", LanNetworkUtils.deriveBroadcastAddress(ip20, 20)?.hostAddress)
+
+        assertTrue(!LanNetworkUtils.isVirtualOrCellularInterface("softap0"))
+        assertTrue(!LanNetworkUtils.isVirtualOrCellularInterface("swlan0"))
+        assertTrue(!LanNetworkUtils.isVirtualOrCellularInterface("ap0"))
+        assertTrue(!LanNetworkUtils.isVirtualOrCellularInterface("rndis0"))
+        assertTrue(LanNetworkUtils.interfacePriority("softap0", ip20) < LanNetworkUtils.interfacePriority("eth0", ip20))
+    }
+
+    @Test
+    fun dhcpIpChangeReconcilesSavedPeerAndReturnsMigrationPair() {
+        val oldSaved = LanPeer(
+            deviceName = "Office-PC",
+            ip = "192.168.1.100",
+            port = 52440,
+            requireAuth = true,
+            protocol = RemoteProtocol.WEBDAV,
+            deviceId = "0123456789abcdef",
+            isManual = false
+        )
+        val discoveredAfterDhcp = LanPeer(
+            deviceName = "Office-PC",
+            ip = "192.168.1.188",
+            port = 52445,
+            requireAuth = false,
+            protocol = RemoteProtocol.WEBDAV,
+            deviceId = "0123456789abcdef"
+        )
+        val (reconciled, migrations) = SavedPeerStore.reconcileDiscoveredPeers(
+            listOf(oldSaved),
+            listOf(discoveredAfterDhcp)
+        )
+        assertEquals(1, reconciled.size)
+        assertEquals("192.168.1.188", reconciled[0].ip)
+        assertEquals(52445, reconciled[0].port)
+        assertEquals(false, reconciled[0].requireAuth)
+        assertEquals(listOf(oldSaved.id to reconciled[0].id), migrations)
+    }
+
+    @Test
+    fun localWebDavServerSupportsMoveCopyLastModifiedChunkedPutAnd416() {
+        val tempRoot = Files.createTempDirectory("blink_local_dav_v088").toFile()
+        val freePort = ServerSocket(0).use { it.localPort }
+        val server = BlinkLocalWebDavServer(
+            PhoneShareConfig(
+                rootDir = tempRoot,
+                shareAlias = "Phone",
+                deviceName = "TestPhone",
+                port = freePort,
+                readOnly = false,
+                requireAuth = false,
+                deviceId = "fedcba9876543210"
+            )
+        )
+        try {
+            val announce = server.buildAnnouncePayload()
+            val fields = announce.removePrefix(LanDiscoveryClient.REPLY_PREFIX).split('|')
+            assertEquals(9, fields.size)
+            assertEquals("fedcba9876543210", fields[8])
+
+            server.start()
+            Thread.sleep(150)
+
+            fun rawHttp(requestText: String): String {
+                Socket("127.0.0.1", freePort).use { sock ->
+                    sock.soTimeout = 5000
+                    sock.getOutputStream().write(requestText.toByteArray(Charsets.UTF_8))
+                    sock.getOutputStream().flush()
+                    return sock.getInputStream().readBytes().toString(Charsets.UTF_8)
+                }
+            }
+
+            val optResp = rawHttp("OPTIONS /dav/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\n\r\n")
+            assertTrue(optResp.contains("200 OK"))
+            assertTrue(optResp.contains("MOVE") && optResp.contains("COPY"))
+
+            val chunk1 = "Hello "
+            val chunk2 = "Blink Chunked!"
+            val chunkedReq = "PUT /dav/Phone/chunked.txt HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$freePort\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "${chunk1.length.toString(16)}\r\n$chunk1\r\n" +
+                "${chunk2.length.toString(16)}\r\n$chunk2\r\n" +
+                "0\r\n\r\n"
+            val putResp = rawHttp(chunkedReq)
+            assertTrue(putResp.contains("201 Created"))
+            val uploaded = File(tempRoot, "chunked.txt")
+            assertEquals("Hello Blink Chunked!", uploaded.readText(Charsets.UTF_8))
+
+            val propResp = rawHttp("PROPFIND /dav/Phone/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nDepth: 1\r\n\r\n")
+            assertTrue(propResp.contains("207 Multi-Status"))
+            assertTrue(propResp.contains("<D:getlastmodified>") && propResp.contains("GMT</D:getlastmodified>"))
+
+            val copyReq = "COPY /dav/Phone/chunked.txt HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$freePort\r\n" +
+                "Destination: http://127.0.0.1:$freePort/dav/Phone/copied.txt\r\n" +
+                "Overwrite: F\r\n\r\n"
+            assertTrue(rawHttp(copyReq).contains("201 Created"))
+            assertEquals("Hello Blink Chunked!", File(tempRoot, "copied.txt").readText(Charsets.UTF_8))
+            assertTrue(rawHttp(copyReq).contains("412 Precondition Failed"))
+
+            val copyOverwriteReq = copyReq.replace("Overwrite: F", "Overwrite: T")
+            assertTrue(rawHttp(copyOverwriteReq).contains("204 No Content"))
+
+            val moveReq = "MOVE /dav/Phone/copied.txt HTTP/1.1\r\n" +
+                "Host: 127.0.0.1:$freePort\r\n" +
+                "Destination: http://127.0.0.1:$freePort/dav/Phone/moved.txt\r\n" +
+                "Overwrite: F\r\n\r\n"
+            assertTrue(rawHttp(moveReq).contains("201 Created"))
+            assertTrue(!File(tempRoot, "copied.txt").exists())
+            assertEquals("Hello Blink Chunked!", File(tempRoot, "moved.txt").readText(Charsets.UTF_8))
+
+            val range416 = rawHttp("GET /dav/Phone/moved.txt HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nRange: bytes=9999-\r\n\r\n")
+            assertTrue(range416.contains("416 Range Not Satisfiable"))
+            assertTrue(range416.contains("Content-Range: bytes */20"))
+        } finally {
+            server.stop()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun clipboardTcpLargePacketLoopbackAndStormGuard() {
+        val guardA = ClipboardStormGuard("aaaa1111bbbb2222")
+        val guardB = ClipboardStormGuard("cccc3333dddd4444")
+
+        val largeText = buildString {
+            repeat(2048) { idx -> append("Blink大文本TCP通道测试#$idx|中文内容\n") }
+        }
+        val utf8Size = largeText.toByteArray(Charsets.UTF_8).size
+        assertTrue(utf8Size > 60_000 && utf8Size <= ClipboardSyncProtocol.MAX_CLIP_TEXT_BYTES)
+
+        val (seq, sha) = guardA.shouldBroadcastLocal(largeText, nowMs = 10_000L)!!
+        assertEquals(null, guardA.shouldBroadcastLocal(largeText, nowMs = 15_000L))
+
+        val wirePacket = ClipboardSyncProtocol.buildClipPacket(
+            originId = guardA.localDeviceId,
+            seq = seq,
+            sha256 = sha,
+            roomKey = "secret-room",
+            senderName = "Pixel-Test",
+            utf8Text = largeText
+        )
+        val frame = ClipboardSyncProtocol.encodeTcpFrame(wirePacket)
+
+        var receivedRaw: String? = null
+        ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { ss ->
+            val port = ss.localPort
+            val receiver = thread(start = true) {
+                ss.accept().use { client ->
+                    receivedRaw = ClipboardSyncProtocol.readTcpFrame(client.getInputStream())
+                }
+            }
+            Socket("127.0.0.1", port).use { sender ->
+                sender.getOutputStream().write(frame)
+                sender.getOutputStream().flush()
+            }
+            receiver.join(5000)
+        }
+
+        val parsed = ClipboardSyncProtocol.parseClipPacket(receivedRaw!!)!!
+        assertEquals(largeText, parsed.text)
+        assertEquals(ClipboardSyncProtocol.roomHash("secret-room"), parsed.roomHash)
+        assertTrue(guardB.shouldAcceptRemote(parsed.originId, parsed.seq, parsed.sha256, nowMs = 10_100L))
+        assertTrue(!guardB.shouldAcceptRemote(parsed.originId, parsed.seq, parsed.sha256, nowMs = 10_200L))
+        assertEquals(null, guardB.shouldBroadcastLocal(parsed.text, nowMs = 10_500L))
     }
 }

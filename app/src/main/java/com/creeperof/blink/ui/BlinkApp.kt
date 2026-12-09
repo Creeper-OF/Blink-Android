@@ -1105,8 +1105,12 @@ fun BlinkApp(
 
     if (showAddPeerDialog) {
         val editing = editingPeer
+        val editingCreds = remember(editing?.id) {
+            editing?.let { viewModel.getSavedPeerCredentials(it.id) }
+        }
         AddManualPeerDialog(
             editingPeer = editing,
+            initialCredentials = editingCreds,
             onDismiss = {
                 showAddPeerDialog = false
                 editingPeer = null

@@ -505,13 +505,25 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun getSavedPeerCredentials(peerId: String): PeerCredentials? = peerStore.getCredentials(peerId)
+
     fun updateSavedPeer(oldPeerId: String, updatedPeer: LanPeer, creds: PeerCredentials?) {
-        peerStore.removePeer(oldPeerId)
-        val list = peerStore.savePeer(updatedPeer)
+        val list = peerStore.replacePeerInPlace(oldPeerId, updatedPeer)
+        if (oldPeerId != updatedPeer.id) {
+            peerStore.migrateCredentials(oldPeerId, updatedPeer.id)
+            bookmarkStore.migrateRemotePeerId(oldPeerId, updatedPeer.id)
+            RemoteSavedRegistry.migratePeerId(getApplication(), oldPeerId, updatedPeer.id)
+        }
         if (creds != null && creds.username.isNotBlank()) {
             peerStore.saveCredentials(updatedPeer.id, creds)
         }
-        _uiState.update { it.copy(savedPeers = list, message = "已更新远端存储：${updatedPeer.deviceName}") }
+        _uiState.update {
+            it.copy(
+                savedPeers = list,
+                remoteBookmarks = bookmarkStore.loadRemoteBookmarks(),
+                message = "已更新远端存储：${updatedPeer.deviceName}"
+            )
+        }
     }
 
     fun refreshStorageSpace() {
@@ -1036,12 +1048,22 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             val found = runCatching {
                 LanDiscoveryClient.discoverPeers(getApplication(), timeoutMs = 1500)
             }.getOrDefault(emptyList())
+            val currentSaved = peerStore.loadSavedPeers()
+            val (reconciled, migrations) = SavedPeerStore.reconcileDiscoveredPeers(currentSaved, found)
+            if (reconciled != currentSaved) {
+                peerStore.persistAllPeers(reconciled)
+                for ((oldId, newId) in migrations) {
+                    peerStore.migrateCredentials(oldId, newId)
+                    bookmarkStore.migrateRemotePeerId(oldId, newId)
+                    RemoteSavedRegistry.migratePeerId(getApplication(), oldId, newId)
+                }
+            }
             _uiState.update {
                 it.copy(
                     discoveredPeers = found,
                     savedPeers = peerStore.loadSavedPeers(),
-            bookmarks = bookmarkStore.loadBookmarks(),
-            remoteBookmarks = bookmarkStore.loadRemoteBookmarks(),
+                    bookmarks = bookmarkStore.loadBookmarks(),
+                    remoteBookmarks = bookmarkStore.loadRemoteBookmarks(),
                     isScanningPeers = false
                 )
             }

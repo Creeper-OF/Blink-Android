@@ -117,6 +117,16 @@ class BookmarkStore(context: Context) {
         return updated
     }
 
+    fun migrateRemotePeerId(oldPeerId: String, newPeerId: String): List<RemoteBookmark> {
+        val current = loadRemoteBookmarks()
+        if (oldPeerId == newPeerId || current.none { it.peerId == oldPeerId }) return current
+        val updated = current
+            .map { bm -> if (bm.peerId == oldPeerId) bm.copy(peerId = newPeerId) else bm }
+            .distinctBy { it.key }
+        persistRemote(updated)
+        return updated
+    }
+
     private fun persist(list: List<FolderBookmark>) {
         val arr = JSONArray()
         for (b in list) {
