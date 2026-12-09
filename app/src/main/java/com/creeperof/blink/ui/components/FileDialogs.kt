@@ -4,6 +4,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Environment
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -391,6 +402,7 @@ fun ClipboardSyncDialog(
     onNotice: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val uiScope = rememberCoroutineScope()
     val settings = remember(context) { AppSettingsStore(context) }
     val state by ClipboardSyncManager.state.collectAsState()
     var portText by remember {
@@ -403,6 +415,16 @@ fun ClipboardSyncDialog(
     }
     val parsedPort = portText.toIntOrNull()?.takeIf { it in 1..65535 }
 
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            ClipboardSyncManager.pushLocalImageUri(context, uri) { _, msg ->
+                onNotice(msg)
+            }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("局域网剪贴板同步 (端口 ${parsedPort ?: ClipboardSyncProtocol.DEFAULT_PORT})") },
@@ -414,9 +436,13 @@ fun ClipboardSyncDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("双向实时同步", style = MaterialTheme.typography.bodyMedium)
+                        Text("文本 + 截图/图片双向同步", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            text = if (state.isRunning) "已在线：${state.onlinePeers.size} 台设备" else "关闭状态",
+                            text = if (state.isRunning) {
+                                "已在线：${state.onlinePeers.size} 台设备 · 手机截屏自动秒推电脑"
+                            } else {
+                                "关闭状态（开启后支持文本与最高 16 MB 截图同步）"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -468,14 +494,26 @@ fun ClipboardSyncDialog(
                 }
 
                 if (state.isRunning) {
-                    Button(
-                        onClick = {
-                            val ok = ClipboardSyncManager.pushCurrentAndroidClipboard(context)
-                            onNotice(if (ok) "已将当前剪贴板推送到电脑" else "当前系统剪贴板为空")
-                        },
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("立即推送手机当前剪贴板到电脑")
+                        Button(
+                            onClick = {
+                                ClipboardSyncManager.pushCurrentAndroidClipboard(context) { _, msg ->
+                                    onNotice(msg)
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("推送剪贴板", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { imagePickerLauncher.launch("image/*") },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("选图发电脑", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
 
@@ -488,37 +526,116 @@ fun ClipboardSyncDialog(
                 }
 
                 if (state.history.isNotEmpty()) {
-                    Text("最近同步记录（点击复制）：", style = MaterialTheme.typography.labelMedium)
+                    Text("最近同步记录（文本点击复制，图片支持分享/存相册）：", style = MaterialTheme.typography.labelMedium)
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 160.dp)
+                            .heightIn(max = 210.dp)
                     ) {
-                        items(state.history.take(8)) { item ->
+                        items(state.history.take(12)) { item ->
+                            val imgFile = item.imageFilePath?.let { File(it) }?.takeIf { it.isFile }
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cm?.setPrimaryClip(ClipData.newPlainText("Blink", item.text))
-                                        onNotice("已复制到剪贴板")
+                                        if (imgFile != null) {
+                                            val ok = ClipboardSyncManager.applyImageToAndroidClipboard(context, imgFile)
+                                            onNotice(if (ok) "图片已写入系统剪贴板" else "图片暂存已过期")
+                                        } else {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Blink", item.text))
+                                            onNotice("已复制到剪贴板")
+                                        }
                                     }
                             ) {
-                                Column(modifier = Modifier.padding(8.dp)) {
-                                    Text(
-                                        text = if (item.isOutgoing) "手机 → 电脑" else "来自 ${item.sender}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        text = item.text,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                if (imgFile != null) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(8.dp)
+                                    ) {
+                                        AsyncImage(
+                                            model = imgFile,
+                                            contentDescription = item.text,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(52.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (item.isOutgoing) "手机 → 电脑" else "来自 ${item.sender}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = item.text,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                TextButton(
+                                                    onClick = {
+                                                        val ok = ClipboardSyncManager.applyImageToAndroidClipboard(context, imgFile)
+                                                        onNotice(if (ok) "图片已写入系统剪贴板" else "图片暂存已过期")
+                                                    }
+                                                ) {
+                                                    Text("复制", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        val share = ClipboardSyncManager.createShareImageIntent(
+                                                            context,
+                                                            imgFile,
+                                                            item.mimeType
+                                                        )
+                                                        if (share != null) {
+                                                            runCatching { context.startActivity(share) }
+                                                        } else {
+                                                            onNotice("图片暂存已过期")
+                                                        }
+                                                    }
+                                                ) {
+                                                    Text("分享", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        uiScope.launch {
+                                                            val saved = withContext(Dispatchers.IO) {
+                                                                ClipboardSyncManager.saveClipboardImageToGallery(context, imgFile)
+                                                            }
+                                                            onNotice(
+                                                                if (saved != null) "已存至相册 Pictures/Blink/${saved.name}"
+                                                                else "保存失败"
+                                                            )
+                                                        }
+                                                    }
+                                                ) {
+                                                    Text("存相册", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text(
+                                            text = if (item.isOutgoing) "手机 → 电脑" else "来自 ${item.sender}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = item.text,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }

@@ -9,6 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 data class SavedRemoteRecord(
     val remoteKey: String,
@@ -23,11 +24,12 @@ data class SavedRemoteRecord(
  * Strict identity-based registry mapping a remote file (peerId + canonical remotePath + size/mtime)
  * to its saved local File. NEVER matches by filename alone so identically named files across
  * different servers or folders can never be confused, and automatically invalidates if the local
- * copy is deleted/altered or if the remote file has changed.
+ * copy is deleted/altered or if the remote file has changed beyond 2s RFC 1123 rounding tolerance.
  */
 object RemoteSavedRegistry {
     private const val PREFS_NAME = "blink_remote_saved_registry"
     private const val KEY_RECORDS = "records_v1"
+    private const val MTIME_TOLERANCE_MS = 2_000L
 
     private val records = ConcurrentHashMap<String, SavedRemoteRecord>()
     @Volatile private var loaded = false
@@ -103,17 +105,22 @@ object RemoteSavedRegistry {
     /**
      * Pure validation helper (also unit-tested in JVM without Android Context):
      * 1. Local file must still exist on disk and be a regular file.
-     * 2. Local file length must still match what was downloaded (not truncated/replaced).
-     * 3. Remote entry size & lastModified (when available) must match the recorded snapshot.
+     * 2. Local file length & lastModified (within 2s tolerance) must match the saved snapshot.
+     * 3. Remote entry size & lastModified (within 2s RFC 1123 / Unix rounding tolerance) must match.
      */
     internal fun validateRecord(rec: SavedRemoteRecord, entry: WebDavEntry): File? {
         val local = File(rec.localPath)
         if (!local.exists() || !local.isFile) return null
         if (rec.localSizeBytes >= 0L && local.length() != rec.localSizeBytes) return null
+        if (rec.localLastModified > 0L && abs(local.lastModified() - rec.localLastModified) > MTIME_TOLERANCE_MS) {
+            return null
+        }
         if (entry.sizeBytes > 0L && rec.remoteSizeBytes > 0L && entry.sizeBytes != rec.remoteSizeBytes) {
             return null
         }
-        if (entry.lastModified > 0L && rec.remoteLastModified > 0L && entry.lastModified != rec.remoteLastModified) {
+        if (entry.lastModified > 0L && rec.remoteLastModified > 0L &&
+            abs(entry.lastModified - rec.remoteLastModified) > MTIME_TOLERANCE_MS
+        ) {
             return null
         }
         return local
@@ -128,6 +135,28 @@ object RemoteSavedRegistry {
         for ((oldKey, rec) in toMigrate) {
             val suffix = oldKey.removePrefix(oldPrefix)
             val newKey = "$newPeerId|$suffix"
+            records.remove(oldKey)
+            records[newKey] = rec.copy(remoteKey = newKey)
+        }
+        persist(context)
+        bumpVersion()
+    }
+
+    fun renameRemotePath(context: Context, peerId: String, oldRemotePath: String, newRemotePath: String) {
+        val oldNorm = oldRemotePath.trimEnd('/').ifEmpty { "/" }
+        val newNorm = newRemotePath.trimEnd('/').ifEmpty { "/" }
+        if (oldNorm == newNorm) return
+        ensureLoaded(context)
+        val exactOldKey = "$peerId|$oldNorm"
+        val dirOldPrefix = "$exactOldKey/"
+        val toMove = records.entries.filter { it.key == exactOldKey || it.key.startsWith(dirOldPrefix) }
+        if (toMove.isEmpty()) return
+        for ((oldKey, rec) in toMove) {
+            val newKey = if (oldKey == exactOldKey) {
+                "$peerId|$newNorm"
+            } else {
+                "$peerId|$newNorm/${oldKey.removePrefix(dirOldPrefix)}"
+            }
             records.remove(oldKey)
             records[newKey] = rec.copy(remoteKey = newKey)
         }

@@ -7,9 +7,9 @@ import java.io.File
 
 /**
  * Manages ALL Blink disk caches (Coil `blink_thumb_cache`, local/remote video & EXIF thumbnails,
- * remote preview/edit staging, ZIP preview cache, SAF upload temp files, relay folders, and
- * downloaded self-update APKs) with accurate byte accounting, 1-tap cleanup, startup orphan
- * sweeping, and automatic LRU eviction under 256 MB.
+ * remote preview/edit staging, ZIP preview cache, clipboard screenshot cache, SAF upload temp
+ * files, relay folders, and downloaded self-update APKs) with accurate byte accounting, 1-tap
+ * cleanup, startup orphan sweeping, and automatic LRU eviction under 256 MB.
  */
 object CacheManager {
     private val MANAGED_CACHE_DIRS = listOf(
@@ -19,6 +19,7 @@ object CacheManager {
         "blink_remote_preview",
         "blink_remote_edit",
         "blink_zip_preview",
+        "clipboard_images",
         "blink_uploads",
         "blink_upload_rename",
         "blink_new_file",
@@ -68,8 +69,8 @@ object CacheManager {
     }
 
     /**
-     * Sweeps transient relay/upload staging leftovers from previous app runs and enforces
-     * the 256 MB LRU ceiling across persistent thumbnail & preview caches.
+     * Sweeps transient relay/upload staging leftovers from previous app runs, prunes expired (>24h)
+     * clipboard screenshot cache items, and enforces the 256 MB LRU ceiling across persistent caches.
      */
     suspend fun cleanupStartupOrphansAndEnforceLru(
         context: Context,
@@ -82,6 +83,18 @@ object CacheManager {
             if (dir.exists()) {
                 freed += directorySize(dir)
                 runCatching { dir.deleteRecursively() }
+            }
+        }
+        val clipDir = File(root, "clipboard_images")
+        if (clipDir.isDirectory) {
+            val now = System.currentTimeMillis()
+            clipDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name != ".nomedia" && now - f.lastModified() > 24L * 3600L * 1000L) {
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) {
+                        freed += len
+                    }
+                }
             }
         }
         root.listFiles()?.forEach { child ->

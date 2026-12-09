@@ -63,10 +63,10 @@ object LanDiscoveryClient {
         )
     }
 
-    private fun selectReachableIp(
+    internal fun selectReachableIp(
         advertisedIp: String,
         sourceIp: String,
-        localInterfaces: List<LanInterfaceInfo>?
+        localInterfaces: List<LanInterfaceInfo>? = null
     ): String {
         val advValid = advertisedIp.isNotEmpty() && !advertisedIp.startsWith("127.")
         val srcValid = sourceIp.isNotEmpty() && !sourceIp.startsWith("127.")

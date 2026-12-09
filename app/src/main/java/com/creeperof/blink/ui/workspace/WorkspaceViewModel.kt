@@ -1292,7 +1292,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         RemoteProtocol.NFS -> nfsClient.renameEntry(mode.peer, item.source.remotePath, item.newName)
                     }
                 }
-                if (res.isSuccess) renamedCount++ else failedCount++
+                res.fold(
+                    onSuccess = { newRemotePath ->
+                        renamedCount++
+                        RemoteSavedRegistry.renameRemotePath(getApplication(), mode.peer.id, item.source.remotePath, newRemotePath)
+                    },
+                    onFailure = { failedCount++ }
+                )
             }
             invalidateRemoteCache(mode.peer.id)
             clearSelection(paneId)
@@ -1436,6 +1442,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             }.fold(
                 onSuccess = { newRemotePath ->
                     invalidateRemoteCache(mode.peer.id)
+                    RemoteSavedRegistry.renameRemotePath(getApplication(), mode.peer.id, entry.remotePath, newRemotePath)
                     val cleanName = newName.trim().replace('/', '_').replace('\\', '_')
                     updatePane(paneId) { cur ->
                         val updated = cur.remoteEntries.map {
@@ -2403,7 +2410,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(message = null) }
     }
 
-    private fun showMessage(msg: String) {
+    fun showMessage(msg: String) {
         _uiState.update { it.copy(message = msg) }
     }
 
