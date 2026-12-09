@@ -2,8 +2,11 @@ package com.creeperof.blink.service
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.os.Build
 import com.creeperof.blink.data.ConflictPolicy
+import com.creeperof.blink.data.FolderChildCountCache
+import com.creeperof.blink.data.RemoteSavedRegistry
 import com.creeperof.blink.data.TransferDirection
 import com.creeperof.blink.data.TransferStatus
 import com.creeperof.blink.data.TransferTask
@@ -20,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +34,8 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 object TransferManager {
+    private const val PROGRESS_THROTTLE_MS = 100L
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val webDavClient = BlinkWebDavClient()
     private val sftpClient = BlinkSftpClient()
@@ -38,12 +44,14 @@ object TransferManager {
 
     private val runningJobs = ConcurrentHashMap<String, Job>()
     private val retryHandlers = ConcurrentHashMap<String, () -> Unit>()
+    private val lastProgressMs = ConcurrentHashMap<String, Long>()
 
     private val _tasks = MutableStateFlow<List<TransferTask>>(emptyList())
     val tasks: StateFlow<List<TransferTask>> = _tasks.asStateFlow()
 
     fun cancelTask(taskId: String, context: Context? = null) {
         runningJobs.remove(taskId)?.cancel()
+        lastProgressMs.remove(taskId)
         updateTask(taskId) {
             if (it.status == TransferStatus.RUNNING) {
                 it.copy(status = TransferStatus.CANCELLED, errorMessage = "已取消")
@@ -52,10 +60,80 @@ object TransferManager {
         if (context != null) stopForegroundIfIdle(context)
     }
 
+    fun cancelAllRunning(context: Context? = null) {
+        val ids = runningJobs.keys.toList()
+        for (id in ids) {
+            runningJobs.remove(id)?.cancel()
+            lastProgressMs.remove(id)
+        }
+        _tasks.update { list ->
+            list.map {
+                if (it.status == TransferStatus.RUNNING) {
+                    it.copy(status = TransferStatus.CANCELLED, errorMessage = "已取消")
+                } else it
+            }
+        }
+        if (context != null) stopForegroundIfIdle(context)
+    }
+
     fun retryTask(taskId: String) {
         val action = retryHandlers.remove(taskId) ?: return
+        lastProgressMs.remove(taskId)
         _tasks.update { list -> list.filterNot { it.id == taskId } }
         action()
+    }
+
+    private fun updateTaskProgressThrottled(taskId: String, bytesTransferred: Long, totalBytes: Long = -1L) {
+        val now = System.currentTimeMillis()
+        val prev = lastProgressMs[taskId] ?: 0L
+        val isComplete = totalBytes > 0L && bytesTransferred >= totalBytes
+        if (!isComplete && now - prev < PROGRESS_THROTTLE_MS) return
+        lastProgressMs[taskId] = now
+        updateTask(taskId) {
+            it.copy(
+                bytesTransferred = bytesTransferred,
+                totalBytes = if (totalBytes > 0L) totalBytes else it.totalBytes
+            )
+        }
+    }
+
+    fun enqueueLocalOperation(
+        context: Context,
+        title: String,
+        destinationLabel: String = "操作完成",
+        block: suspend (onProgress: (Long, Long) -> Unit) -> Unit,
+        onFinished: (Result<Unit>) -> Unit = {}
+    ) {
+        val appCtx = context.applicationContext
+        val taskId = UUID.randomUUID().toString()
+        retryHandlers[taskId] = {
+            enqueueLocalOperation(appCtx, title, destinationLabel, block, onFinished)
+        }
+        addTask(
+            TransferTask(
+                id = taskId,
+                fileName = title,
+                direction = TransferDirection.LOCAL,
+                destinationLabel = destinationLabel
+            )
+        )
+        startForegroundIfNeeded(appCtx)
+
+        val job = scope.launch {
+            val result = runCatching {
+                block { done, total ->
+                    updateTaskProgressThrottled(taskId, done, total)
+                }
+            }
+            runningJobs.remove(taskId)
+            lastProgressMs.remove(taskId)
+            finishTask(taskId, result, "本地操作失败")
+            stopForegroundIfIdle(appCtx)
+            if (result.exceptionOrNull() !is CancellationException) {
+                onFinished(result)
+            }
+        }
+        runningJobs[taskId] = job
     }
 
     fun enqueueDownload(
@@ -66,14 +144,29 @@ object TransferManager {
         destFile: File,
         credentials: PeerCredentials?,
         conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
+        remoteEntrySnapshot: WebDavEntry? = null,
+        recordSavedRegistry: Boolean = true,
         onFinished: (Result<File>) -> Unit = {}
     ) {
+        val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
+        val destFolderName = destFile.parentFile?.name ?: "本地目录"
         retryHandlers[taskId] = {
-            enqueueDownload(context, peer, remotePath, fileName, destFile, credentials, conflictPolicy, onFinished)
+            enqueueDownload(
+                appCtx, peer, remotePath, fileName, destFile, credentials,
+                conflictPolicy, remoteEntrySnapshot, recordSavedRegistry, onFinished
+            )
         }
-        addTask(TransferTask(id = taskId, fileName = fileName, direction = TransferDirection.DOWNLOAD))
-        startForegroundIfNeeded(context)
+        addTask(
+            TransferTask(
+                id = taskId,
+                fileName = fileName,
+                direction = TransferDirection.DOWNLOAD,
+                totalBytes = remoteEntrySnapshot?.sizeBytes?.takeIf { it > 0L } ?: -1L,
+                destinationLabel = "已保存到 $destFolderName"
+            )
+        )
+        startForegroundIfNeeded(appCtx)
 
         val job = scope.launch {
             val result = runCatching {
@@ -82,14 +175,30 @@ object TransferManager {
                     return@runCatching destFile
                 }
                 val onProgress: (Long, Long) -> Unit = { copied, total ->
-                    updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
+                    ensureActive()
+                    updateTaskProgressThrottled(taskId, copied, total)
                 }
                 downloadSingle(peer, remotePath, resolvedDest, credentials, onProgress)
+                FolderChildCountCache.invalidate(resolvedDest.parentFile?.absolutePath)
+                runCatching {
+                    MediaScannerConnection.scanFile(appCtx, arrayOf(resolvedDest.absolutePath), null, null)
+                }
+                if (recordSavedRegistry && resolvedDest.exists()) {
+                    val snap = remoteEntrySnapshot ?: WebDavEntry(
+                        name = fileName,
+                        remotePath = remotePath,
+                        isDirectory = false,
+                        sizeBytes = resolvedDest.length(),
+                        lastModified = 0L
+                    )
+                    RemoteSavedRegistry.recordSaved(appCtx, peer.id, snap, resolvedDest)
+                }
                 resolvedDest
             }
             runningJobs.remove(taskId)
+            lastProgressMs.remove(taskId)
             finishTask(taskId, result, "下载失败")
-            stopForegroundIfIdle(context)
+            stopForegroundIfIdle(appCtx)
             if (result.exceptionOrNull() !is CancellationException) {
                 onFinished(result)
             }
@@ -105,22 +214,38 @@ object TransferManager {
         destParentDir: File,
         credentials: PeerCredentials?,
         conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
+        recordSavedRegistry: Boolean = true,
         onFinished: (Result<File>) -> Unit = {}
     ) {
+        val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
         retryHandlers[taskId] = {
-            enqueueDownloadDirectory(context, peer, remoteDirPath, folderName, destParentDir, credentials, conflictPolicy, onFinished)
+            enqueueDownloadDirectory(
+                appCtx, peer, remoteDirPath, folderName, destParentDir,
+                credentials, conflictPolicy, recordSavedRegistry, onFinished
+            )
         }
-        addTask(TransferTask(id = taskId, fileName = "$folderName/", direction = TransferDirection.DOWNLOAD))
-        startForegroundIfNeeded(context)
+        addTask(
+            TransferTask(
+                id = taskId,
+                fileName = "$folderName/",
+                direction = TransferDirection.DOWNLOAD,
+                destinationLabel = "已下载文件夹到 ${destParentDir.name}"
+            )
+        )
+        startForegroundIfNeeded(appCtx)
 
         val job = scope.launch {
             val result = runCatching {
                 val targetDir = File(destParentDir, folderName).apply { mkdirs() }
                 var copiedTotal = 0L
+                val scannedPaths = ArrayList<String>()
+
                 suspend fun walk(curRemote: String, curLocal: File) {
+                    ensureActive()
                     val entries = listRemoteDir(peer, curRemote, credentials)
                     for (entry in entries) {
+                        ensureActive()
                         if (entry.isDirectory) {
                             val subLocal = File(curLocal, entry.name).apply { mkdirs() }
                             walk(entry.remotePath, subLocal)
@@ -129,19 +254,36 @@ object TransferManager {
                             val destFile = resolveLocalDest(rawDest, conflictPolicy) ?: continue
                             val baseCopied = copiedTotal
                             downloadSingle(peer, entry.remotePath, destFile, credentials) { copied, _ ->
-                                updateTask(taskId) { it.copy(bytesTransferred = baseCopied + copied) }
+                                ensureActive()
+                                updateTaskProgressThrottled(taskId, baseCopied + copied, -1L)
                             }
                             copiedTotal += destFile.length()
-                            updateTask(taskId) { it.copy(bytesTransferred = copiedTotal) }
+                            updateTaskProgressThrottled(taskId, copiedTotal, -1L)
+                            scannedPaths += destFile.absolutePath
+                            if (recordSavedRegistry && destFile.exists()) {
+                                RemoteSavedRegistry.recordSaved(appCtx, peer.id, entry, destFile)
+                            }
                         }
                     }
                 }
                 walk(remoteDirPath, targetDir)
+                FolderChildCountCache.invalidate(destParentDir.absolutePath)
+                if (scannedPaths.isNotEmpty()) {
+                    runCatching {
+                        MediaScannerConnection.scanFile(
+                            appCtx,
+                            scannedPaths.take(128).toTypedArray(),
+                            null,
+                            null
+                        )
+                    }
+                }
                 targetDir
             }
             runningJobs.remove(taskId)
+            lastProgressMs.remove(taskId)
             finishTask(taskId, result, "目录下载失败")
-            stopForegroundIfIdle(context)
+            stopForegroundIfIdle(appCtx)
             if (result.exceptionOrNull() !is CancellationException) {
                 onFinished(result)
             }
@@ -149,6 +291,10 @@ object TransferManager {
         runningJobs[taskId] = job
     }
 
+    /**
+     * Zero-double-copy upload: resolves remote conflict names directly in memory and streams
+     * straight from `localFile` to the target `remoteFileName` without creating a temporary disk copy!
+     */
     fun enqueueUpload(
         context: Context,
         peer: LanPeer,
@@ -156,40 +302,40 @@ object TransferManager {
         localFile: File,
         credentials: PeerCredentials?,
         conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
+        explicitRemoteName: String? = null,
         onFinished: (Result<Unit>) -> Unit = {}
     ) {
+        val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
+        val desiredName = explicitRemoteName?.takeIf { it.isNotBlank() } ?: localFile.name
         retryHandlers[taskId] = {
-            enqueueUpload(context, peer, remoteDirPath, localFile, credentials, conflictPolicy, onFinished)
+            enqueueUpload(appCtx, peer, remoteDirPath, localFile, credentials, conflictPolicy, explicitRemoteName, onFinished)
         }
         addTask(
             TransferTask(
                 id = taskId,
-                fileName = localFile.name,
+                fileName = desiredName,
                 direction = TransferDirection.UPLOAD,
-                totalBytes = localFile.length()
+                totalBytes = localFile.length(),
+                destinationLabel = "已上传到 ${peer.deviceName}"
             )
         )
-        startForegroundIfNeeded(context)
+        startForegroundIfNeeded(appCtx)
 
         val job = scope.launch {
             val result = runCatching {
-                val uploadFile = prepareUploadFileForConflict(context, peer, remoteDirPath, localFile, credentials, conflictPolicy)
+                val targetRemoteName = resolveUploadRemoteName(peer, remoteDirPath, desiredName, credentials, conflictPolicy)
                     ?: return@runCatching
-                try {
-                    val onProgress: (Long, Long) -> Unit = { sent, total ->
-                        updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
-                    }
-                    uploadSingle(peer, remoteDirPath, uploadFile, credentials, onProgress)
-                } finally {
-                    if (uploadFile.absolutePath != localFile.absolutePath) {
-                        uploadFile.delete()
-                    }
+                val onProgress: (Long, Long) -> Unit = { sent, total ->
+                    ensureActive()
+                    updateTaskProgressThrottled(taskId, sent, total)
                 }
+                uploadSingle(peer, remoteDirPath, localFile, credentials, onProgress, remoteFileName = targetRemoteName)
             }
             runningJobs.remove(taskId)
+            lastProgressMs.remove(taskId)
             finishTask(taskId, result, "上传失败")
-            stopForegroundIfIdle(context)
+            stopForegroundIfIdle(appCtx)
             if (result.exceptionOrNull() !is CancellationException) {
                 onFinished(result)
             }
@@ -206,9 +352,10 @@ object TransferManager {
         conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
         onFinished: (Result<Unit>) -> Unit = {}
     ) {
+        val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
         retryHandlers[taskId] = {
-            enqueueUploadDirectory(context, peer, remoteParentDirPath, localDir, credentials, conflictPolicy, onFinished)
+            enqueueUploadDirectory(appCtx, peer, remoteParentDirPath, localDir, credentials, conflictPolicy, onFinished)
         }
         val totalSize = localDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
         addTask(
@@ -216,48 +363,48 @@ object TransferManager {
                 id = taskId,
                 fileName = "${localDir.name}/",
                 direction = TransferDirection.UPLOAD,
-                totalBytes = totalSize
+                totalBytes = totalSize,
+                destinationLabel = "已上传文件夹到 ${peer.deviceName}"
             )
         )
-        startForegroundIfNeeded(context)
+        startForegroundIfNeeded(appCtx)
 
         val job = scope.launch {
             val result = runCatching {
                 var sentTotal = 0L
                 suspend fun walk(curLocal: File, curRemoteParent: String) {
+                    ensureActive()
                     runCatching { createRemoteDir(peer, curRemoteParent, curLocal.name, credentials) }
                     val targetRemote = BlinkWebDavClient.joinRemotePath(curRemoteParent, curLocal.name)
                     val existingNames = if (conflictPolicy != ConflictPolicy.OVERWRITE) {
-                        runCatching { listRemoteDir(peer, targetRemote, credentials).map { it.name }.toSet() }.getOrDefault(emptySet())
+                        runCatching { listRemoteDir(peer, targetRemote, credentials).map { it.name }.toMutableSet() }.getOrDefault(mutableSetOf())
                     } else {
-                        emptySet()
+                        mutableSetOf()
                     }
                     val children = curLocal.listFiles().orEmpty()
                     for (child in children) {
+                        ensureActive()
                         if (child.isDirectory) {
                             walk(child, targetRemote)
                         } else if (child.isFile) {
-                            val fileToUpload = resolveUploadAgainstSet(context, child, existingNames, conflictPolicy) ?: continue
-                            try {
-                                val baseSent = sentTotal
-                                uploadSingle(peer, targetRemote, fileToUpload, credentials) { sent, _ ->
-                                    updateTask(taskId) { it.copy(bytesTransferred = baseSent + sent) }
-                                }
-                                sentTotal += child.length()
-                                updateTask(taskId) { it.copy(bytesTransferred = sentTotal) }
-                            } finally {
-                                if (fileToUpload.absolutePath != child.absolutePath) {
-                                    fileToUpload.delete()
-                                }
-                            }
+                            val remoteName = resolveRemoteName(child.name, existingNames, conflictPolicy) ?: continue
+                            existingNames.add(remoteName)
+                            val baseSent = sentTotal
+                            uploadSingle(peer, targetRemote, child, credentials, onProgress = { sent, _ ->
+                                ensureActive()
+                                updateTaskProgressThrottled(taskId, baseSent + sent, totalSize)
+                            }, remoteFileName = remoteName)
+                            sentTotal += child.length()
+                            updateTaskProgressThrottled(taskId, sentTotal, totalSize)
                         }
                     }
                 }
                 walk(localDir, remoteParentDirPath)
             }
             runningJobs.remove(taskId)
+            lastProgressMs.remove(taskId)
             finishTask(taskId, result, "目录上传失败")
-            stopForegroundIfIdle(context)
+            stopForegroundIfIdle(appCtx)
             if (result.exceptionOrNull() !is CancellationException) {
                 onFinished(result)
             }
@@ -284,16 +431,18 @@ object TransferManager {
         conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
         onFinished: (Result<Int>) -> Unit = {}
     ) {
+        val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
         val label = if (entries.size == 1) entries.first().name else "${entries.size} 项"
         addTask(
             TransferTask(
                 id = taskId,
                 fileName = if (isMove) "移动 $label" else "复制 $label",
-                direction = TransferDirection.UPLOAD
+                direction = TransferDirection.UPLOAD,
+                destinationLabel = "已完成远端传输（${destPeer.deviceName}）"
             )
         )
-        startForegroundIfNeeded(context)
+        startForegroundIfNeeded(appCtx)
 
         val job = scope.launch {
             val result = runCatching {
@@ -304,13 +453,13 @@ object TransferManager {
                 val samePeer = srcPeer.id == destPeer.id
 
                 for (entry in entries) {
+                    ensureActive()
                     val targetName = resolveRemoteName(entry.name, existingNames, conflictPolicy) ?: continue
                     val targetPath = BlinkWebDavClient.joinRemotePath(destDirPath, targetName)
                     if (samePeer && entry.remotePath.trimEnd('/') == targetPath.trimEnd('/')) {
                         if (isMove) continue
                     }
 
-                    // Fast path 1: Same peer MOVE -> server-side moveEntry
                     if (samePeer && isMove) {
                         val overwrite = conflictPolicy == ConflictPolicy.OVERWRITE
                         moveRemoteEntry(destPeer, entry.remotePath, destDirPath, targetName, entry.isDirectory, overwrite, destCreds)
@@ -319,7 +468,6 @@ object TransferManager {
                         continue
                     }
 
-                    // Fast path 2: Same peer WebDAV COPY -> server-side COPY
                     if (samePeer && destPeer.protocol == RemoteProtocol.WEBDAV && !isMove) {
                         val overwrite = conflictPolicy == ConflictPolicy.OVERWRITE
                         webDavClient.copyEntry(destPeer, entry.remotePath, destDirPath, targetName, entry.isDirectory, overwrite, destCreds)
@@ -328,19 +476,20 @@ object TransferManager {
                         continue
                     }
 
-                    // General path: streaming relay through temp cache directory
-                    val relayRoot = File(context.cacheDir, "blink_relay_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+                    val relayRoot = File(appCtx.cacheDir, "blink_relay_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
                     try {
                         if (entry.isDirectory) {
                             relayDirectory(srcPeer, srcCreds, entry.remotePath, targetName, destPeer, destDirPath, destCreds, relayRoot, taskId)
                         } else {
-                            val tempFile = File(relayRoot, targetName)
+                            val tempFile = File(relayRoot, "relay.tmp")
                             downloadSingle(srcPeer, entry.remotePath, tempFile, srcCreds) { copied, total ->
-                                updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
+                                ensureActive()
+                                updateTaskProgressThrottled(taskId, copied, total)
                             }
-                            uploadSingle(destPeer, destDirPath, tempFile, destCreds) { sent, total ->
-                                updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
-                            }
+                            uploadSingle(destPeer, destDirPath, tempFile, destCreds, onProgress = { sent, total ->
+                                ensureActive()
+                                updateTaskProgressThrottled(taskId, sent, total)
+                            }, remoteFileName = targetName)
                         }
                         if (isMove) {
                             deleteRemoteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
@@ -354,8 +503,9 @@ object TransferManager {
                 processed
             }
             runningJobs.remove(taskId)
+            lastProgressMs.remove(taskId)
             finishTask(taskId, result, if (isMove) "远端移动失败" else "远端复制失败")
-            stopForegroundIfIdle(context)
+            stopForegroundIfIdle(appCtx)
             if (result.exceptionOrNull() !is CancellationException) {
                 onFinished(result)
             }
@@ -381,14 +531,14 @@ object TransferManager {
             if (child.isDirectory) {
                 relayDirectory(srcPeer, srcCreds, child.remotePath, child.name, destPeer, targetRemoteDir, destCreds, relayRoot, taskId)
             } else {
-                val tmp = File(relayRoot, child.name)
+                val tmp = File(relayRoot, "relay_child.tmp")
                 try {
                     downloadSingle(srcPeer, child.remotePath, tmp, srcCreds) { copied, total ->
-                        updateTask(taskId) { it.copy(bytesTransferred = copied, totalBytes = total) }
+                        updateTaskProgressThrottled(taskId, copied, total)
                     }
-                    uploadSingle(destPeer, targetRemoteDir, tmp, destCreds) { sent, total ->
-                        updateTask(taskId) { it.copy(bytesTransferred = sent, totalBytes = total) }
-                    }
+                    uploadSingle(destPeer, targetRemoteDir, tmp, destCreds, onProgress = { sent, total ->
+                        updateTaskProgressThrottled(taskId, sent, total)
+                    }, remoteFileName = child.name)
                 } finally {
                     tmp.delete()
                 }
@@ -461,42 +611,21 @@ object TransferManager {
         }
     }
 
-    private suspend fun prepareUploadFileForConflict(
-        context: Context,
+    private suspend fun resolveUploadRemoteName(
         peer: LanPeer,
         remoteDirPath: String,
-        localFile: File,
+        desiredName: String,
         creds: PeerCredentials?,
         policy: ConflictPolicy
-    ): File? {
-        if (policy == ConflictPolicy.OVERWRITE) return localFile
+    ): String? {
+        if (policy == ConflictPolicy.OVERWRITE) return desiredName
         val existingNames = runCatching {
             listRemoteDir(peer, remoteDirPath, creds).map { it.name }.toSet()
         }.getOrDefault(emptySet())
-        return resolveUploadAgainstSet(context, localFile, existingNames, policy)
+        return resolveRemoteName(desiredName, existingNames, policy)
     }
 
-    private fun resolveUploadAgainstSet(
-        context: Context,
-        localFile: File,
-        existingNames: Set<String>,
-        policy: ConflictPolicy
-    ): File? {
-        if (localFile.name !in existingNames) return localFile
-        return when (policy) {
-            ConflictPolicy.OVERWRITE -> localFile
-            ConflictPolicy.SKIP -> null
-            ConflictPolicy.AUTO_RENAME -> {
-                val nextName = resolveRemoteName(localFile.name, existingNames, ConflictPolicy.AUTO_RENAME) ?: return null
-                val tmpDir = File(context.cacheDir, "blink_upload_rename").apply { mkdirs() }
-                val renamedCopy = File(tmpDir, nextName)
-                localFile.copyTo(renamedCopy, overwrite = true)
-                renamedCopy
-            }
-        }
-    }
-
-    private fun resolveRemoteName(name: String, existingNames: Set<String>, policy: ConflictPolicy): String? {
+    internal fun resolveRemoteName(name: String, existingNames: Set<String>, policy: ConflictPolicy): String? {
         if (name !in existingNames) return name
         return when (policy) {
             ConflictPolicy.OVERWRITE -> name
@@ -536,13 +665,14 @@ object TransferManager {
         remoteDirPath: String,
         localFile: File,
         credentials: PeerCredentials?,
-        onProgress: (Long, Long) -> Unit
+        onProgress: (Long, Long) -> Unit,
+        remoteFileName: String = localFile.name
     ) {
         when (peer.protocol) {
-            RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
-            RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
-            RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress)
-            RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteDirPath, localFile, onProgress)
+            RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress, remoteFileName)
+            RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress, remoteFileName)
+            RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteDirPath, localFile, credentials, onProgress, remoteFileName)
+            RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteDirPath, localFile, onProgress, remoteFileName)
         }
     }
 
@@ -574,7 +704,7 @@ object TransferManager {
     }
 
     private fun addTask(task: TransferTask) {
-        _tasks.update { list -> (listOf(task) + list).take(20) }
+        _tasks.update { list -> (listOf(task) + list).take(24) }
     }
 
     private fun updateTask(id: String, transform: (TransferTask) -> TransferTask) {

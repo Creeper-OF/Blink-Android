@@ -1,11 +1,15 @@
 package com.creeperof.blink.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cancel
@@ -14,15 +18,24 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -34,22 +47,31 @@ import com.creeperof.blink.data.TransferTask
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.service.TransferManager
 
+/**
+ * Self-contained transfer progress banner that subscribes to `TransferManager.tasks` locally
+ * (avoiding whole-workspace recomposition on progress ticks) and opens a full Transfer Queue
+ * management dialog on tap.
+ */
 @Composable
 fun TransferBanner(
-    tasks: List<TransferTask>,
-    onDismissCompleted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val latest = tasks.firstOrNull()
-    AnimatedVisibility(visible = latest != null, modifier = modifier) {
-        if (latest == null) return@AnimatedVisibility
+    val tasks by TransferManager.tasks.collectAsState()
+    var showQueueDialog by remember { mutableStateOf(false) }
+
+    val runningTasks = tasks.filter { it.status == TransferStatus.RUNNING }
+    val primary = runningTasks.firstOrNull() ?: tasks.firstOrNull()
+
+    AnimatedVisibility(visible = primary != null, modifier = modifier) {
+        if (primary == null) return@AnimatedVisibility
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
+                .clickable { showQueueDialog = true }
         ) {
             Column(
                 modifier = Modifier.padding(12.dp),
@@ -59,70 +81,44 @@ fun TransferBanner(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val icon = when (latest.status) {
-                        TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
-                        TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
-                        TransferStatus.CANCELLED -> Icons.Rounded.Cancel
-                        TransferStatus.RUNNING -> if (latest.direction == TransferDirection.DOWNLOAD) {
-                            Icons.Rounded.CloudDownload
-                        } else {
-                            Icons.Rounded.CloudUpload
-                        }
-                    }
-                    val tint = when (latest.status) {
-                        TransferStatus.COMPLETED -> MaterialTheme.colorScheme.primary
-                        TransferStatus.FAILED -> MaterialTheme.colorScheme.error
-                        TransferStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
-                        TransferStatus.RUNNING -> MaterialTheme.colorScheme.primary
-                    }
+                    val icon = iconForTask(primary)
+                    val tint = tintForTask(primary)
                     Icon(icon, contentDescription = null, tint = tint)
                     Column(modifier = Modifier.weight(1f)) {
+                        val queueSuffix = if (tasks.size > 1) "（队列 ${tasks.size} 项 · 点击查看）" else ""
                         Text(
-                            text = latest.fileName,
+                            text = "${primary.fileName}$queueSuffix",
                             style = MaterialTheme.typography.bodyMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val subtitle = when (latest.status) {
-                            TransferStatus.RUNNING -> {
-                                val verb = if (latest.direction == TransferDirection.DOWNLOAD) "正在下载" else "正在上传"
-                                if (latest.totalBytes > 0) {
-                                    "$verb ${formatFileSize(latest.bytesTransferred)} / ${formatFileSize(latest.totalBytes)}"
-                                } else {
-                                    "$verb ${formatFileSize(latest.bytesTransferred)}"
-                                }
-                            }
-                            TransferStatus.COMPLETED -> if (latest.direction == TransferDirection.DOWNLOAD) "已下载到 Download/Blink" else "上传完成"
-                            TransferStatus.FAILED -> latest.errorMessage ?: "传输失败"
-                            TransferStatus.CANCELLED -> "传输已取消"
-                        }
                         Text(
-                            text = subtitle,
+                            text = subtitleForTask(primary),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (latest.status == TransferStatus.RUNNING) {
-                        IconButton(onClick = { TransferManager.cancelTask(latest.id, context) }) {
+                    if (primary.status == TransferStatus.RUNNING) {
+                        IconButton(onClick = { TransferManager.cancelTask(primary.id, context) }) {
                             Icon(Icons.Rounded.Close, contentDescription = "取消传输")
                         }
                     } else {
-                        if (latest.status == TransferStatus.FAILED || latest.status == TransferStatus.CANCELLED) {
-                            IconButton(onClick = { TransferManager.retryTask(latest.id) }) {
+                        if (primary.status == TransferStatus.FAILED || primary.status == TransferStatus.CANCELLED) {
+                            IconButton(onClick = { TransferManager.retryTask(primary.id) }) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = "重试")
                             }
                         }
-                        IconButton(onClick = onDismissCompleted) {
+                        IconButton(onClick = { TransferManager.dismissCompleted() }) {
                             Icon(Icons.Rounded.Close, contentDescription = "关闭")
                         }
                     }
                 }
-                if (latest.status == TransferStatus.RUNNING) {
-                    if (latest.totalBytes > 0) {
+                if (primary.status == TransferStatus.RUNNING) {
+                    if (primary.totalBytes > 0) {
                         LinearProgressIndicator(
-                            progress = { latest.progress },
+                            progress = { primary.progress },
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
@@ -132,4 +128,126 @@ fun TransferBanner(
             }
         }
     }
+
+    if (showQueueDialog && tasks.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showQueueDialog = false },
+            title = { Text("传输与文件操作队列（${tasks.size}）") },
+            text = {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                ) {
+                    items(tasks, key = { it.id }) { task ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(iconForTask(task), contentDescription = null, tint = tintForTask(task))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = task.fileName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = subtitleForTask(task),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (task.status == TransferStatus.RUNNING) {
+                                    IconButton(onClick = { TransferManager.cancelTask(task.id, context) }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "取消")
+                                    }
+                                } else if (task.status == TransferStatus.FAILED || task.status == TransferStatus.CANCELLED) {
+                                    IconButton(onClick = { TransferManager.retryTask(task.id) }) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "重试")
+                                    }
+                                }
+                            }
+                            if (task.status == TransferStatus.RUNNING && task.totalBytes > 0) {
+                                LinearProgressIndicator(
+                                    progress = { task.progress },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showQueueDialog = false }) { Text("关闭") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (runningTasks.isNotEmpty()) {
+                        TextButton(onClick = { TransferManager.cancelAllRunning(context) }) {
+                            Text("全部取消", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    if (tasks.any { it.status != TransferStatus.RUNNING }) {
+                        TextButton(onClick = {
+                            TransferManager.dismissCompleted()
+                            if (TransferManager.tasks.value.isEmpty()) showQueueDialog = false
+                        }) {
+                            Text("清除已完成")
+                        }
+                    }
+                }
+            }
+        )
+    }
+}
+
+private fun iconForTask(task: TransferTask) = when (task.status) {
+    TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
+    TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
+    TransferStatus.CANCELLED -> Icons.Rounded.Cancel
+    TransferStatus.RUNNING -> when (task.direction) {
+        TransferDirection.DOWNLOAD -> Icons.Rounded.CloudDownload
+        TransferDirection.UPLOAD -> Icons.Rounded.CloudUpload
+        TransferDirection.LOCAL -> Icons.Rounded.FolderCopy
+    }
+}
+
+@Composable
+private fun tintForTask(task: TransferTask) = when (task.status) {
+    TransferStatus.COMPLETED -> MaterialTheme.colorScheme.primary
+    TransferStatus.FAILED -> MaterialTheme.colorScheme.error
+    TransferStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
+    TransferStatus.RUNNING -> MaterialTheme.colorScheme.primary
+}
+
+private fun subtitleForTask(task: TransferTask): String = when (task.status) {
+    TransferStatus.RUNNING -> {
+        val verb = when (task.direction) {
+            TransferDirection.DOWNLOAD -> "正在下载"
+            TransferDirection.UPLOAD -> "正在上传"
+            TransferDirection.LOCAL -> "正在处理"
+        }
+        if (task.totalBytes > 0) {
+            "$verb ${formatFileSize(task.bytesTransferred)} / ${formatFileSize(task.totalBytes)}"
+        } else if (task.bytesTransferred > 0) {
+            "$verb ${formatFileSize(task.bytesTransferred)}"
+        } else {
+            "$verb..."
+        }
+    }
+    TransferStatus.COMPLETED -> task.destinationLabel.ifBlank {
+        when (task.direction) {
+            TransferDirection.DOWNLOAD -> "已保存到本地"
+            TransferDirection.UPLOAD -> "上传完成"
+            TransferDirection.LOCAL -> "操作完成"
+        }
+    }
+    TransferStatus.FAILED -> task.errorMessage ?: "操作失败"
+    TransferStatus.CANCELLED -> "已取消"
 }

@@ -1,39 +1,47 @@
 package com.creeperof.blink
 
-import com.creeperof.blink.data.SavedPeerStore
-import com.creeperof.blink.protocol.ClipboardStormGuard
-import com.creeperof.blink.protocol.ClipboardSyncProtocol
-import com.creeperof.blink.protocol.LanInterfaceInfo
-import java.net.Inet4Address
-import java.net.Socket
 import com.creeperof.blink.data.ConflictPolicy
+import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.LocalFileRepository
 import com.creeperof.blink.data.RemoteSavedRegistry
+import com.creeperof.blink.data.SavedPeerStore
 import com.creeperof.blink.data.SavedRemoteRecord
 import com.creeperof.blink.data.ZipArchiveBrowser
 import com.creeperof.blink.protocol.BlinkLocalWebDavServer
 import com.creeperof.blink.protocol.BlinkWebDavClient
+import com.creeperof.blink.protocol.ClipboardStormGuard
+import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import com.creeperof.blink.protocol.LanDiscoveryClient
+import com.creeperof.blink.protocol.LanInterfaceInfo
 import com.creeperof.blink.protocol.LanNetworkUtils
-import com.creeperof.blink.protocol.PhoneShareConfig
 import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.PeerCredentials
+import com.creeperof.blink.protocol.PhoneShareConfig
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.RemoteStreamProxyServer
 import com.creeperof.blink.protocol.WebDavEntry
+import com.creeperof.blink.protocol.WebDavXmlParser
+import com.creeperof.blink.service.TransferManager
 import com.creeperof.blink.ui.components.BatchRenameMode
 import com.creeperof.blink.ui.components.BatchRenamePlanner
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URL
 import java.nio.charset.Charset
 import java.nio.file.Files
@@ -42,11 +50,7 @@ import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
 
 /**
- * VM-executable loopback integration tests covering:
- * 1. Real HTTP/1.1 206 Partial Content Range streaming via RemoteStreamProxyServer.
- * 2. Real TCP loopback WebDAV PROPFIND / MOVE / COPY requests via BlinkWebDavClient.
- * 3. Windows GBK-encoded CJK ZIP browsing & extraction via ZipArchiveBrowser & LocalFileRepository.
- * 4. Local file creation and conflict policies (AUTO_RENAME, OVERWRITE, SKIP).
+ * VM-executable loopback integration tests covering Blink-Android v0.8.9 end-to-end protocols & features.
  */
 class BlinkIntegrationTest {
 
@@ -55,7 +59,6 @@ class BlinkIntegrationTest {
         val payload = ByteArray(1024) { i -> (i % 251).toByte() }
         val url = RemoteStreamProxyServer.registerLocalBytesForTest("测试视频.mp4", payload)
 
-        // 1. Full GET -> 200 OK
         val fullConn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5000
@@ -66,7 +69,6 @@ class BlinkIntegrationTest {
         assertArrayEquals(payload, fullBody)
         fullConn.disconnect()
 
-        // 2. Partial Range GET -> 206 Partial Content
         val rangeConn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             setRequestProperty("Range", "bytes=100-299")
@@ -79,7 +81,6 @@ class BlinkIntegrationTest {
         assertArrayEquals(payload.copyOfRange(100, 300), slice)
         rangeConn.disconnect()
 
-        // 3. Out-of-bounds Range -> 416
         val badRangeConn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             setRequestProperty("Range", "bytes=2048-4096")
@@ -91,53 +92,124 @@ class BlinkIntegrationTest {
     }
 
     @Test
-    fun webDavClientMoveAndCopyOverLoopback() = runBlocking {
-        val receivedMethods = mutableListOf<String>()
-        val receivedDestinations = mutableListOf<String>()
+    fun remoteStreamProxyProxiesAuthProtectedWebDavWithRange() {
+        val tempRoot = Files.createTempDirectory("blink_dav_proxy_test").toFile()
+        val freePort = ServerSocket(0).use { it.localPort }
+        val videoBytes = ByteArray(4096) { idx -> ((idx * 7) and 0xFF).toByte() }
+        File(tempRoot, "clip.mp4").writeBytes(videoBytes)
 
-        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { ss ->
-            val port = ss.localPort
-            val serverThread = thread(start = true) {
-                repeat(2) {
-                    val sock = ss.accept()
-                    sock.use { s ->
-                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-                        val reqLine = reader.readLine().orEmpty()
-                        receivedMethods += reqLine.substringBefore(' ')
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                            if (line.startsWith("Destination:", ignoreCase = true)) {
-                                receivedDestinations += line.substringAfter(':').trim()
-                            }
-                        }
-                        val resp = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        s.getOutputStream().write(resp.toByteArray(Charsets.US_ASCII))
-                        s.getOutputStream().flush()
-                    }
-                }
-            }
+        val server = BlinkLocalWebDavServer(
+            PhoneShareConfig(
+                rootDir = tempRoot,
+                shareAlias = "Phone",
+                deviceName = "Pixel-Share",
+                port = freePort,
+                readOnly = false,
+                requireAuth = true,
+                username = "blink",
+                password = "secret-pass-99",
+                deviceId = "1122334455667788"
+            )
+        )
+        try {
+            server.start()
+            Thread.sleep(100)
 
             val peer = LanPeer(
-                deviceName = "TestDAV",
+                deviceName = "Pixel-Share",
                 ip = "127.0.0.1",
-                port = port,
+                port = freePort,
+                requireAuth = true,
+                protocol = RemoteProtocol.WEBDAV
+            )
+            val creds = PeerCredentials("blink", "secret-pass-99")
+            val proxyUrl = RemoteStreamProxyServer.registerStream(
+                peer = peer,
+                remotePath = "/Phone/clip.mp4",
+                fileName = "clip.mp4",
+                sizeBytes = videoBytes.size.toLong(),
+                credentials = creds
+            )
+
+            // External player / Stagefright connects to localhost proxy WITHOUT knowing Basic Auth
+            val conn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=500-999")
+                connectTimeout = 5000
+                readTimeout = 5000
+            }
+            assertEquals(206, conn.responseCode)
+            assertEquals("bytes 500-999/4096", conn.getHeaderField("Content-Range"))
+            val body = conn.inputStream.use { it.readBytes() }
+            assertArrayEquals(videoBytes.copyOfRange(500, 1000), body)
+            conn.disconnect()
+        } finally {
+            server.stop()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun webDavClientMoveCopyAndZeroCopyRenamedUploadOverLoopback() = runBlocking {
+        val tempRoot = Files.createTempDirectory("blink_zero_copy_upload").toFile()
+        val freePort = ServerSocket(0).use { it.localPort }
+        val server = BlinkLocalWebDavServer(
+            PhoneShareConfig(
+                rootDir = tempRoot,
+                shareAlias = "Phone",
+                deviceName = "TestPhone",
+                port = freePort,
+                readOnly = false,
+                requireAuth = false
+            )
+        )
+        try {
+            server.start()
+            Thread.sleep(100)
+            val peer = LanPeer(
+                deviceName = "TestPhone",
+                ip = "127.0.0.1",
+                port = freePort,
                 protocol = RemoteProtocol.WEBDAV
             )
             val client = BlinkWebDavClient()
-            val movedPath = client.moveEntry(peer, "/docs/报告.txt", "/archive", "报告.txt", isDirectory = false)
-            assertEquals("/archive/报告.txt", movedPath)
 
-            val copiedPath = client.copyEntry(peer, "/archive/报告.txt", "/backup", "副本.txt", isDirectory = false)
-            assertEquals("/backup/副本.txt", copiedPath)
+            // Zero-double-copy upload with custom remoteFileName
+            val srcLocal = File(tempRoot, "source_local.bin").apply {
+                writeBytes("ZeroCopyPayload2026".toByteArray(Charsets.UTF_8))
+            }
+            val resolvedName = TransferManager.resolveRemoteName(
+                "report.txt",
+                setOf("report.txt"),
+                ConflictPolicy.AUTO_RENAME
+            )
+            assertEquals("report (1).txt", resolvedName)
 
-            serverThread.join(5000)
+            client.uploadFile(
+                peer = peer,
+                remoteDirPath = "/Phone",
+                localFile = srcLocal,
+                credentials = null,
+                remoteFileName = resolvedName!!
+            )
+            val remoteWritten = File(tempRoot, "report (1).txt")
+            assertTrue(remoteWritten.exists())
+            assertEquals("ZeroCopyPayload2026", remoteWritten.readText(Charsets.UTF_8))
+
+            // Native WebDAV COPY & MOVE against BlinkLocalWebDavServer
+            client.createDirectory(peer, "/Phone", "archive")
+            val copied = client.copyEntry(peer, "/Phone/report (1).txt", "/Phone/archive", "backup.txt", isDirectory = false)
+            assertEquals("/Phone/archive/backup.txt", copied)
+            assertEquals("ZeroCopyPayload2026", File(tempRoot, "archive/backup.txt").readText(Charsets.UTF_8))
+
+            val moved = client.moveEntry(peer, "/Phone/archive/backup.txt", "/Phone/archive", "final.txt", isDirectory = false)
+            assertEquals("/Phone/archive/final.txt", moved)
+            assertFalse(File(tempRoot, "archive/backup.txt").exists())
+            assertEquals("ZeroCopyPayload2026", File(tempRoot, "archive/final.txt").readText(Charsets.UTF_8))
+        } finally {
+            server.stop()
+            tempRoot.deleteRecursively()
         }
-
-        assertEquals(listOf("MOVE", "COPY"), receivedMethods)
-        assertEquals(2, receivedDestinations.size)
-        assertTrue(receivedDestinations[0].contains("/dav/archive/"))
-        assertTrue(receivedDestinations[1].contains("/dav/backup/"))
     }
 
     @Test
@@ -173,12 +245,16 @@ class BlinkIntegrationTest {
     }
 
     @Test
-    fun localCreateFileAndConflictPolicies() = runBlocking {
+    fun localCreateFileLazyDirCountAndConflictPolicies() = runBlocking {
         val tempRoot = Files.createTempDirectory("blink_conflict_test").toFile()
         try {
             val srcDir = File(tempRoot, "src").apply { mkdirs() }
             val dstDir = File(tempRoot, "dst").apply { mkdirs() }
             val repo = LocalFileRepository()
+
+            // Verify LocalFileItem.fromFile does NOT synchronously enumerate child directories
+            val dirItem = LocalFileItem.fromFile(srcDir)
+            assertEquals(-1, dirItem.childCount)
 
             val created = repo.createFile(srcDir, "hello.txt")
             assertTrue(created.exists() && created.isFile)
@@ -186,18 +262,15 @@ class BlinkIntegrationTest {
 
             val existing = File(dstDir, "hello.txt").apply { writeText("OLD") }
 
-            // 1. SKIP preserves OLD
             repo.copyFiles(listOf(created), dstDir, ConflictPolicy.SKIP)
             assertEquals("OLD", existing.readText())
 
-            // 2. AUTO_RENAME creates hello (1).txt while keeping OLD
             repo.copyFiles(listOf(created), dstDir, ConflictPolicy.AUTO_RENAME)
             assertEquals("OLD", existing.readText())
             val renamed = File(dstDir, "hello (1).txt")
             assertTrue(renamed.exists())
             assertEquals("NEW", renamed.readText())
 
-            // 3. OVERWRITE replaces OLD with NEW
             repo.copyFiles(listOf(created), dstDir, ConflictPolicy.OVERWRITE)
             assertEquals("NEW", existing.readText())
         } finally {
@@ -222,19 +295,16 @@ class BlinkIntegrationTest {
 
     @Test
     fun lanDiscoveryProtocolAndNicFilteringWorks() {
-        // 1. Virtual / VPN / cellular interfaces must be excluded
         assertTrue(LanNetworkUtils.isVirtualOrCellularInterface("tun0"))
         assertTrue(LanNetworkUtils.isVirtualOrCellularInterface("rmnet_data0"))
         assertTrue(LanNetworkUtils.isVirtualOrCellularInterface("ccmni1"))
         assertTrue(!LanNetworkUtils.isVirtualOrCellularInterface("wlan0"))
 
-        // 2. Clash FakeIP 198.18.0.1 must NOT be treated as private LAN
-        val fakeIp = InetAddress.getByName("198.18.0.1") as java.net.Inet4Address
-        val lanIp = InetAddress.getByName("192.168.1.88") as java.net.Inet4Address
+        val fakeIp = InetAddress.getByName("198.18.0.1") as Inet4Address
+        val lanIp = InetAddress.getByName("192.168.1.88") as Inet4Address
         assertTrue(!LanNetworkUtils.isPrivateLanIpv4(fakeIp))
         assertTrue(LanNetworkUtils.isPrivateLanIpv4(lanIp))
 
-        // 3. Parse Windows WebDAV peer & pure SFTP peer
         val davPeer = LanDiscoveryClient.parseAnnouncePayload(
             "BLINK_PEER_V1|52440|1|1|3|My-PC|192.168.1.50|1|2222",
             "192.168.1.50"
@@ -250,7 +320,6 @@ class BlinkIntegrationTest {
         assertEquals(RemoteProtocol.SFTP, sftpOnlyPeer.protocol)
         assertEquals(2222, sftpOnlyPeer.port)
 
-        // 4. Reusable UDP socket can close & rebind immediately without Address already in use
         val sock1 = LanNetworkUtils.createReusableUdpSocket(0, soTimeoutMs = 200)
         val boundPort = sock1.localPort
         sock1.close()
@@ -279,7 +348,6 @@ class BlinkIntegrationTest {
                 lastModified = 1700000000000L
             )
 
-            // 1. Different folders with identical filename MUST have distinct keys
             val keyA = RemoteSavedRegistry.keyOf("smb:192.168.1.2:445:", entryA.remotePath)
             val keyB = RemoteSavedRegistry.keyOf("smb:192.168.1.2:445:", entryB.remotePath)
             assertTrue(keyA != keyB)
@@ -293,20 +361,16 @@ class BlinkIntegrationTest {
                 localLastModified = savedApk.lastModified()
             )
 
-            // 2. Valid when local exists and remote size/mtime match
             assertEquals(savedApk.absolutePath, RemoteSavedRegistry.validateRecord(rec, entryA)?.absolutePath)
 
-            // 3. Invalidated if remote file size or lastModified changed (server file replaced)
             val updatedRemote = entryA.copy(sizeBytes = 512L)
             assertEquals(null, RemoteSavedRegistry.validateRecord(rec, updatedRemote))
             val newerRemote = entryA.copy(lastModified = 1700000099999L)
             assertEquals(null, RemoteSavedRegistry.validateRecord(rec, newerRemote))
 
-            // 4. Invalidated if local file is modified/corrupted
             savedApk.writeBytes(ByteArray(128) { 1 })
             assertEquals(null, RemoteSavedRegistry.validateRecord(rec, entryA))
 
-            // 5. Invalidated if local file is deleted
             savedApk.delete()
             assertEquals(null, RemoteSavedRegistry.validateRecord(rec, entryA))
         } finally {
@@ -403,9 +467,12 @@ class BlinkIntegrationTest {
     }
 
     @Test
-    fun localWebDavServerSupportsMoveCopyLastModifiedChunkedPutAnd416() {
-        val tempRoot = Files.createTempDirectory("blink_local_dav_v088").toFile()
+    fun localWebDavServerFullRfc4918Class2DynamicHrefKeepAliveAndBrowserUi() {
+        val tempRoot = Files.createTempDirectory("blink_local_dav_v089").toFile()
+        File(tempRoot, ".gitignore").writeText("*.blinktmp\n")
+        File(tempRoot, ".partial.blinktmp").writeText("transient")
         val freePort = ServerSocket(0).use { it.localPort }
+        val mutatedPaths = mutableListOf<String>()
         val server = BlinkLocalWebDavServer(
             PhoneShareConfig(
                 rootDir = tempRoot,
@@ -414,7 +481,8 @@ class BlinkIntegrationTest {
                 port = freePort,
                 readOnly = false,
                 requireAuth = false,
-                deviceId = "fedcba9876543210"
+                deviceId = "fedcba9876543210",
+                onPathsMutated = { mutatedPaths.addAll(it) }
             )
         )
         try {
@@ -424,9 +492,9 @@ class BlinkIntegrationTest {
             assertEquals("fedcba9876543210", fields[8])
 
             server.start()
-            Thread.sleep(150)
+            Thread.sleep(120)
 
-            fun rawHttp(requestText: String): String {
+            fun rawHttpClose(requestText: String): String {
                 Socket("127.0.0.1", freePort).use { sock ->
                     sock.soTimeout = 5000
                     sock.getOutputStream().write(requestText.toByteArray(Charsets.UTF_8))
@@ -435,47 +503,150 @@ class BlinkIntegrationTest {
                 }
             }
 
-            val optResp = rawHttp("OPTIONS /dav/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\n\r\n")
+            // 1. OPTIONS reports Class 1, 2 + LOCK/UNLOCK/PROPPATCH/MOVE/COPY
+            val optResp = rawHttpClose("OPTIONS /dav/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nConnection: close\r\n\r\n")
             assertTrue(optResp.contains("200 OK"))
-            assertTrue(optResp.contains("MOVE") && optResp.contains("COPY"))
+            assertTrue(optResp.contains("DAV: 1, 2"))
+            assertTrue(optResp.contains("LOCK") && optResp.contains("UNLOCK") && optResp.contains("PROPPATCH"))
 
+            // 2. Dynamic <D:href> mount prefix: `/` (Windows Blink LAN discovery) vs `/dav/` (manual mount)
+            val rootPropXml = rawHttpClose(
+                "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nDepth: 1\r\nConnection: close\r\n\r\n"
+            ).substringAfter("\r\n\r\n")
+            assertFalse(rootPropXml.contains("<D:href>/dav"))
+            assertTrue(rootPropXml.contains("<D:href>/</D:href>"))
+            assertTrue(rootPropXml.contains("<D:href>/Phone/</D:href>"))
+            val parsedRoot = WebDavXmlParser.parsePropfindResponse(rootPropXml, "/")
+            assertEquals(1, parsedRoot.size)
+            assertEquals("Phone", parsedRoot[0].name)
+
+            val davPropXml = rawHttpClose(
+                "PROPFIND /dav/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nDepth: 1\r\nConnection: close\r\n\r\n"
+            ).substringAfter("\r\n\r\n")
+            assertTrue(davPropXml.contains("<D:href>/dav/</D:href>"))
+            assertTrue(davPropXml.contains("<D:href>/dav/Phone/</D:href>"))
+            val parsedDav = WebDavXmlParser.parsePropfindResponse(davPropXml, "/")
+            assertEquals(1, parsedDav.size)
+            assertEquals("Phone", parsedDav[0].name)
+
+            // 3. Persistent Keep-Alive socket: PROPFIND with XML body -> LOCK -> PROPPATCH -> UNLOCK -> PUT If-None-Match
+            Socket("127.0.0.1", freePort).use { kaSock ->
+                kaSock.soTimeout = 5000
+                val kaIn = BufferedInputStream(kaSock.getInputStream())
+                val kaOut = kaSock.getOutputStream()
+
+                fun readKeepAliveResponse(input: InputStream): Pair<String, String> {
+                    val hdrBuf = ByteArrayOutputStream()
+                    var state = 0
+                    while (true) {
+                        val b = input.read()
+                        check(b >= 0) { "Unexpected EOF on Keep-Alive socket" }
+                        hdrBuf.write(b)
+                        state = when {
+                            state == 0 && b == '\r'.code -> 1
+                            state == 1 && b == '\n'.code -> 2
+                            state == 2 && b == '\r'.code -> 3
+                            state == 3 && b == '\n'.code -> 4
+                            b == '\r'.code -> 1
+                            else -> 0
+                        }
+                        if (state == 4) break
+                    }
+                    val hdrStr = hdrBuf.toString(Charsets.ISO_8859_1.name())
+                    val lenLine = hdrStr.split("\r\n").firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+                    val len = lenLine?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
+                    val bodyBytes = ByteArray(len)
+                    var off = 0
+                    while (off < len) {
+                        val r = input.read(bodyBytes, off, len - off)
+                        check(r > 0)
+                        off += r
+                    }
+                    return hdrStr to String(bodyBytes, Charsets.UTF_8)
+                }
+
+                // 3a. PROPFIND with non-empty XML body (must be drained cleanly without breaking stream framing!)
+                val propBody = """<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"""
+                val propBytes = propBody.toByteArray(Charsets.UTF_8)
+                kaOut.write(
+                    ("PROPFIND /Phone/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nDepth: 1\r\n" +
+                        "Content-Type: application/xml\r\nContent-Length: ${propBytes.size}\r\n\r\n").toByteArray()
+                )
+                kaOut.write(propBytes)
+                kaOut.flush()
+                val (pHdr, pXml) = readKeepAliveResponse(kaIn)
+                assertTrue(pHdr.contains("207 Multi-Status"))
+                // User dotfile `.gitignore` MUST be visible, while `.partial.blinktmp` MUST be hidden!
+                assertTrue(pXml.contains(".gitignore"))
+                assertFalse(pXml.contains(".blinktmp"))
+
+                // 3b. LOCK on same socket
+                val lockXml = """<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"""
+                val lockBytes = lockXml.toByteArray(Charsets.UTF_8)
+                kaOut.write(
+                    ("LOCK /Phone/locked.txt HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\n" +
+                        "Content-Length: ${lockBytes.size}\r\n\r\n").toByteArray()
+                )
+                kaOut.write(lockBytes)
+                kaOut.flush()
+                val (lHdr, lBody) = readKeepAliveResponse(kaIn)
+                assertTrue(lHdr.contains("200 OK"))
+                assertTrue(lHdr.contains("Lock-Token: <opaquelocktoken:"))
+                assertTrue(lBody.contains("opaquelocktoken:"))
+
+                // 3c. PROPPATCH on same socket
+                val patchBytes = "<D:propertyupdate xmlns:D=\"DAV:\"/>".toByteArray()
+                kaOut.write(
+                    ("PROPPATCH /Phone/locked.txt HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\n" +
+                        "Content-Length: ${patchBytes.size}\r\n\r\n").toByteArray()
+                )
+                kaOut.write(patchBytes)
+                kaOut.flush()
+                val (ppHdr, _) = readKeepAliveResponse(kaIn)
+                assertTrue(ppHdr.contains("207 Multi-Status"))
+
+                // 3d. UNLOCK on same socket
+                kaOut.write(
+                    ("UNLOCK /Phone/locked.txt HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\n" +
+                        "Lock-Token: <opaquelocktoken:test>\r\nContent-Length: 0\r\n\r\n").toByteArray()
+                )
+                kaOut.flush()
+                val (uHdr, _) = readKeepAliveResponse(kaIn)
+                assertTrue(uHdr.contains("204 No Content"))
+            }
+
+            // 4. Chunked PUT -> 201 Created,Overwrite PUT -> 204 No Content, If-None-Match: * -> 412
             val chunk1 = "Hello "
             val chunk2 = "Blink Chunked!"
             val chunkedReq = "PUT /dav/Phone/chunked.txt HTTP/1.1\r\n" +
                 "Host: 127.0.0.1:$freePort\r\n" +
+                "Connection: close\r\n" +
                 "Transfer-Encoding: chunked\r\n\r\n" +
                 "${chunk1.length.toString(16)}\r\n$chunk1\r\n" +
                 "${chunk2.length.toString(16)}\r\n$chunk2\r\n" +
                 "0\r\n\r\n"
-            val putResp = rawHttp(chunkedReq)
-            assertTrue(putResp.contains("201 Created"))
-            val uploaded = File(tempRoot, "chunked.txt")
-            assertEquals("Hello Blink Chunked!", uploaded.readText(Charsets.UTF_8))
+            assertTrue(rawHttpClose(chunkedReq).contains("201 Created"))
+            assertEquals("Hello Blink Chunked!", File(tempRoot, "chunked.txt").readText(Charsets.UTF_8))
+            assertTrue(mutatedPaths.any { it.endsWith("chunked.txt") })
 
-            val propResp = rawHttp("PROPFIND /dav/Phone/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nDepth: 1\r\n\r\n")
-            assertTrue(propResp.contains("207 Multi-Status"))
-            assertTrue(propResp.contains("<D:getlastmodified>") && propResp.contains("GMT</D:getlastmodified>"))
-
-            val copyReq = "COPY /dav/Phone/chunked.txt HTTP/1.1\r\n" +
+            val ifNoneMatchReq = "PUT /dav/Phone/chunked.txt HTTP/1.1\r\n" +
                 "Host: 127.0.0.1:$freePort\r\n" +
-                "Destination: http://127.0.0.1:$freePort/dav/Phone/copied.txt\r\n" +
-                "Overwrite: F\r\n\r\n"
-            assertTrue(rawHttp(copyReq).contains("201 Created"))
-            assertEquals("Hello Blink Chunked!", File(tempRoot, "copied.txt").readText(Charsets.UTF_8))
-            assertTrue(rawHttp(copyReq).contains("412 Precondition Failed"))
+                "If-None-Match: *\r\n" +
+                "Content-Length: 3\r\n" +
+                "Connection: close\r\n\r\nABC"
+            assertTrue(rawHttpClose(ifNoneMatchReq).contains("412 Precondition Failed"))
+            assertEquals("Hello Blink Chunked!", File(tempRoot, "chunked.txt").readText(Charsets.UTF_8))
 
-            val copyOverwriteReq = copyReq.replace("Overwrite: F", "Overwrite: T")
-            assertTrue(rawHttp(copyOverwriteReq).contains("204 No Content"))
+            // 5. HTML5 Browser Share Center on GET / and GET /browse/Phone/
+            val rootHtml = rawHttpClose("GET / HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nConnection: close\r\n\r\n")
+            assertTrue(rootHtml.contains("200 OK") && rootHtml.contains("text/html") && rootHtml.contains("/browse/Phone/"))
+            val dirHtml = rawHttpClose("GET /browse/Phone/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nConnection: close\r\n\r\n")
+            assertTrue(dirHtml.contains("200 OK") && dirHtml.contains("chunked.txt"))
 
-            val moveReq = "MOVE /dav/Phone/copied.txt HTTP/1.1\r\n" +
-                "Host: 127.0.0.1:$freePort\r\n" +
-                "Destination: http://127.0.0.1:$freePort/dav/Phone/moved.txt\r\n" +
-                "Overwrite: F\r\n\r\n"
-            assertTrue(rawHttp(moveReq).contains("201 Created"))
-            assertTrue(!File(tempRoot, "copied.txt").exists())
-            assertEquals("Hello Blink Chunked!", File(tempRoot, "moved.txt").readText(Charsets.UTF_8))
-
-            val range416 = rawHttp("GET /dav/Phone/moved.txt HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nRange: bytes=9999-\r\n\r\n")
+            // 6. Out-of-range GET -> 416
+            val range416 = rawHttpClose(
+                "GET /dav/Phone/chunked.txt HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nRange: bytes=9999-\r\nConnection: close\r\n\r\n"
+            )
             assertTrue(range416.contains("416 Range Not Satisfiable"))
             assertTrue(range416.contains("Content-Range: bytes */20"))
         } finally {

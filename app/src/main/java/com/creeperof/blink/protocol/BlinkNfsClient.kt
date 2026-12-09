@@ -151,12 +151,14 @@ class BlinkNfsClient {
         peer: LanPeer,
         remoteDirPath: String,
         localFile: File,
-        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> }
+        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        remoteFileName: String = localFile.name
     ) = withContext(Dispatchers.IO) {
         require(localFile.exists() && localFile.isFile) { "本地文件不存在" }
+        val cleanRemoteName = remoteFileName.trim().ifEmpty { localFile.name }
         val nfs = openNfs3(peer)
         val parentNorm = BlinkSftpClient.normalizeSftpPath(remoteDirPath)
-        val targetPath = if (parentNorm == "/") "/${localFile.name}" else "$parentNorm/${localFile.name}"
+        val targetPath = if (parentNorm == "/") "/$cleanRemoteName" else "$parentNorm/$cleanRemoteName"
         val remoteFile = Nfs3File(nfs, targetPath)
         val total = localFile.length()
         NfsFileOutputStream(remoteFile).use { output ->

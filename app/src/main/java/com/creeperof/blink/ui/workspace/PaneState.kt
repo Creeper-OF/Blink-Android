@@ -1,19 +1,20 @@
 package com.creeperof.blink.ui.workspace
 
 import com.creeperof.blink.data.AppThemeMode
-import com.creeperof.blink.data.ExternalStorageVolume
 import com.creeperof.blink.data.CategoryFolderGroup
+import com.creeperof.blink.data.ExternalStorageVolume
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.FolderBookmark
-import com.creeperof.blink.data.RemoteBookmark
 import com.creeperof.blink.data.FolderViewPrefs
 import com.creeperof.blink.data.LocalFileItem
+import com.creeperof.blink.data.RemoteBookmark
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.ViewLayoutMode
 import com.creeperof.blink.data.ZipVirtualEntry
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
+import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import java.io.File
 
@@ -44,17 +45,118 @@ data class PendingClipboard(
     val op: ClipboardOp,
     val remotePeer: LanPeer? = null,
     val remoteEntries: List<WebDavEntry> = emptyList(),
-    val remoteCredentials: PeerCredentials? = null
+    val remoteCredentials: PeerCredentials? = null,
+    val zipSourcePath: String? = null,
+    val zipEntryPaths: Set<String> = emptySet()
 ) {
     val isRemote: Boolean get() = remotePeer != null && remoteEntries.isNotEmpty()
-    val itemCount: Int get() = if (isRemote) remoteEntries.size else files.size
+    val isZip: Boolean get() = !zipSourcePath.isNullOrBlank() && zipEntryPaths.isNotEmpty()
+    val itemCount: Int
+        get() = when {
+            isRemote -> remoteEntries.size
+            isZip -> zipEntryPaths.size
+            else -> files.size
+        }
     val summaryLabel: String
-        get() = if (isRemote) {
-            "远端(${remotePeer?.deviceName ?: "远端"}) ${remoteEntries.size} 项"
-        } else {
-            "${files.size} 项"
+        get() = when {
+            isRemote -> "远端(${remotePeer?.deviceName ?: "远端"}) ${remoteEntries.size} 项"
+            isZip -> "压缩包内 ${zipEntryPaths.size} 项"
+            else -> "${files.size} 项"
         }
 }
+
+data class CloudServicePreset(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val seedPeer: LanPeer
+)
+
+val BUILTIN_CLOUD_PRESETS: List<CloudServicePreset> = listOf(
+    CloudServicePreset(
+        id = "jianguoyun",
+        title = "坚果云 WebDAV",
+        subtitle = "HTTPS 443 · /dav（在坚果云安全选项中生成应用密码）",
+        seedPeer = LanPeer(
+            deviceName = "坚果云",
+            ip = "dav.jianguoyun.com",
+            port = 443,
+            useHttps = true,
+            isManual = true,
+            protocol = RemoteProtocol.WEBDAV,
+            basePath = "/dav"
+        )
+    ),
+    CloudServicePreset(
+        id = "alist",
+        title = "AList / OpenList 网盘聚合",
+        subtitle = "挂载百度网盘 / 阿里云盘 / 115 / OneDrive / Google Drive（默认端口 5244，路径 /dav）",
+        seedPeer = LanPeer(
+            deviceName = "AList 网盘",
+            ip = "192.168.1.",
+            port = 5244,
+            useHttps = false,
+            isManual = true,
+            protocol = RemoteProtocol.WEBDAV,
+            basePath = "/dav"
+        )
+    ),
+    CloudServicePreset(
+        id = "nextcloud",
+        title = "Nextcloud / ownCloud 私有云",
+        subtitle = "HTTPS 443 · /remote.php/webdav（支持自签名证书）",
+        seedPeer = LanPeer(
+            deviceName = "Nextcloud",
+            ip = "",
+            port = 443,
+            useHttps = true,
+            allowSelfSigned = true,
+            isManual = true,
+            protocol = RemoteProtocol.WEBDAV,
+            basePath = "/remote.php/webdav"
+        )
+    ),
+    CloudServicePreset(
+        id = "synology_webdav",
+        title = "群晖 Synology / 威联通 QNAP (WebDAV)",
+        subtitle = "HTTPS 5006 · 信任局域网自签证书",
+        seedPeer = LanPeer(
+            deviceName = "群晖 NAS",
+            ip = "192.168.1.",
+            port = 5006,
+            useHttps = true,
+            allowSelfSigned = true,
+            isManual = true,
+            protocol = RemoteProtocol.WEBDAV,
+            basePath = "/"
+        )
+    ),
+    CloudServicePreset(
+        id = "nas_smb",
+        title = "飞牛 fnOS / 极空间 / 绿联 / Windows 共享 (SMB)",
+        subtitle = "SMB2/3 端口 445 · 高速局域网直连流媒体",
+        seedPeer = LanPeer(
+            deviceName = "家庭 NAS (SMB)",
+            ip = "192.168.1.",
+            port = 445,
+            isManual = true,
+            protocol = RemoteProtocol.SMB,
+            basePath = "Public"
+        )
+    ),
+    CloudServicePreset(
+        id = "linux_sftp",
+        title = "Linux 服务器 / 软路由 / VPS (SFTP)",
+        subtitle = "SSH/SFTP 端口 22 · 免配置直连",
+        seedPeer = LanPeer(
+            deviceName = "Linux SFTP",
+            ip = "192.168.1.",
+            port = 22,
+            isManual = true,
+            protocol = RemoteProtocol.SFTP
+        )
+    )
+)
 
 data class PaneState(
     val mode: PaneMode = PaneMode.Home,
@@ -62,6 +164,7 @@ data class PaneState(
     val categoryGroups: List<CategoryFolderGroup> = emptyList(),
     val openedCategoryFolderPath: String? = null,
     val remoteEntries: List<WebDavEntry> = emptyList(),
+    val savedRemoteFiles: Map<String, File> = emptyMap(),
     val zipEntries: List<ZipVirtualEntry> = emptyList(),
     val selectedKeys: Set<String> = emptySet(),
     val isLoading: Boolean = false,
@@ -100,14 +203,9 @@ data class PaneState(
             }
             PaneMode.RemoteHub -> "远端存储"
             is PaneMode.RemoteDir -> "${m.peer.deviceName} · ${m.remotePath}"
-            PaneMode.CloudPlaceholder -> "云服务"
+            PaneMode.CloudPlaceholder -> "云服务与 NAS 接入"
         }
 
-    /**
-     * Every non-Home mode can step up:
-     * - LocalDir steps /storage/emulated/0 -> /storage/emulated -> /storage -> / -> Home
-     * - RemoteDir steps /a/b -> /a -> / -> Home
-     */
     val canStepUp: Boolean
         get() = mode != PaneMode.Home
 }
@@ -156,10 +254,6 @@ data class WorkspaceUiState(
         }
 }
 
-/**
- * Steps one real filesystem level up:
- *   /storage/emulated/0 -> /storage/emulated -> /storage -> / -> null (caller returns to Home).
- */
 fun stepUpLocalPath(path: String): String? {
     val normalized = path.trimEnd('/').ifEmpty { "/" }
     if (normalized == "/") return null

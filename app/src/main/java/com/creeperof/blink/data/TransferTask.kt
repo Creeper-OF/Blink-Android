@@ -2,7 +2,8 @@ package com.creeperof.blink.data
 
 enum class TransferDirection {
     DOWNLOAD,
-    UPLOAD
+    UPLOAD,
+    LOCAL
 }
 
 enum class TransferStatus {
@@ -19,7 +20,8 @@ data class TransferTask(
     val bytesTransferred: Long = 0L,
     val totalBytes: Long = -1L,
     val status: TransferStatus = TransferStatus.RUNNING,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val destinationLabel: String = ""
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) {

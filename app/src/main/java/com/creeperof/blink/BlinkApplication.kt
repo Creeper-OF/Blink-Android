@@ -6,18 +6,30 @@ import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.creeperof.blink.data.CacheManager
 import com.creeperof.blink.data.MediaThumbnailFetcher
 import com.creeperof.blink.data.RemoteMediaThumbnailFetcher
+import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanNetworkUtils
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class BlinkApplication : Application(), ImageLoaderFactory {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         LanNetworkUtils.init(this)
+        appScope.launch {
+            runCatching { CacheManager.cleanupStartupOrphansAndEnforceLru(this@BlinkApplication) }
+        }
     }
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
+            .okHttpClient { BlinkWebDavClient.sharedLanHttpClient }
             .memoryCache {
                 MemoryCache.Builder(this)
                     .maxSizePercent(0.25)

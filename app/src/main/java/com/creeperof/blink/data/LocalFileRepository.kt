@@ -2,11 +2,13 @@ package com.creeperof.blink.data
 
 import android.content.ContentUris
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -14,7 +16,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.PriorityQueue
 import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 enum class SortField(val label: String) {
@@ -59,6 +60,15 @@ class LocalFileRepository(
     private val context: Context? = null
 ) {
 
+    private fun notifyMediaScanner(paths: Collection<String>) {
+        val ctx = context?.applicationContext ?: return
+        if (paths.isEmpty()) return
+        val capped = if (paths.size > 128) paths.take(128) else paths.toList()
+        runCatching {
+            MediaScannerConnection.scanFile(ctx, capped.toTypedArray(), null, null)
+        }
+    }
+
     suspend fun listDirectory(
         dir: File,
         showHidden: Boolean = false,
@@ -72,11 +82,6 @@ class LocalFileRepository(
         sortItems(raw, sortSpec)
     }
 
-    /**
-     * Ultra-fast bucket-only scan for IMAGE / VIDEO / AUDIO using MediaStore BUCKET_ID.
-     * Avoids per-row File.exists() FUSE syscalls and avoids instantiating thousands of LocalFileItems
-     * until the user actually taps into a specific album folder.
-     */
     /**
      * Unified fast MediaStore folder-group scan for ALL indexable categories:
      * - IMAGE / VIDEO / AUDIO: single-pass MediaStore BUCKET_ID scan
@@ -188,9 +193,6 @@ class LocalFileRepository(
             .sortedByDescending { it.latestModifiedMs }
     }
 
-    /**
-     * Ultra-fast single-album MediaStore query when the user opens a specific folder group.
-     */
     @Suppress("DEPRECATION")
     suspend fun scanMediaBucketItems(
         category: FileCategory,
@@ -297,7 +299,6 @@ class LocalFileRepository(
             return@withContext scanRecentFiles(rootDir, showHidden = showHidden, maxResults = 150)
         }
 
-        // Unified Android MediaStore index for ALL categories regardless of showHidden (never fall back to slow FUSE disk walk!)
         if (context != null) {
             val mediaUri = mediaUriForCategory(category)
             if (mediaUri != null) {
@@ -316,7 +317,6 @@ class LocalFileRepository(
             }
         }
 
-        // Full disk walk fallback (for Documents / APKs / Archives / Hidden files)
         val matches = mutableListOf<LocalFileItem>()
         val stack = ArrayDeque<File>()
         if (rootDir.exists() && rootDir.isDirectory) stack.add(rootDir)
@@ -358,7 +358,6 @@ class LocalFileRepository(
             if (fromMediaStore.isNotEmpty()) return@withContext fromMediaStore
         }
 
-        // Min-heap of size maxResults across the ENTIRE storage so truly newest files are never missed
         val topHeap = PriorityQueue<LocalFileItem>(maxResults + 1, compareBy { it.lastModified })
         val stack = ArrayDeque<File>()
         if (rootDir.exists() && rootDir.isDirectory) stack.add(rootDir)
@@ -376,7 +375,7 @@ class LocalFileRepository(
                     val mod = child.lastModified()
                     if (topHeap.size < maxResults) {
                         topHeap.offer(LocalFileItem.fromFile(child))
-                    } else if (mod > topHeap.peek().lastModified) {
+                    } else if ((topHeap.peek()?.lastModified ?: Long.MAX_VALUE) < mod) {
                         topHeap.poll()
                         topHeap.offer(LocalFileItem.fromFile(child))
                     }
@@ -606,6 +605,7 @@ class LocalFileRepository(
         stack.add(rootDir)
         var visited = 0
         while (stack.isNotEmpty() && matches.size < maxResults && visited < 30_000) {
+            currentCoroutineContext().ensureActive()
             val cur = stack.removeLast()
             val children = cur.listFiles() ?: continue
             for (child in children) {
@@ -626,6 +626,7 @@ class LocalFileRepository(
         val target = File(parent, clean)
         if (target.exists()) throw IOException("同名文件或文件夹已存在：$clean")
         if (!target.mkdirs()) throw IOException("无法创建文件夹：$clean")
+        FolderChildCountCache.invalidate(parent.absolutePath)
         target
     }
 
@@ -634,32 +635,83 @@ class LocalFileRepository(
         val target = File(parent, clean)
         if (target.exists()) throw IOException("同名文件或文件夹已存在：$clean")
         if (!target.createNewFile()) throw IOException("无法创建文件：$clean")
+        FolderChildCountCache.invalidate(parent.absolutePath)
+        notifyMediaScanner(listOf(target.absolutePath))
         target
     }
 
     suspend fun renameFile(target: File, newName: String): File = withContext(Dispatchers.IO) {
         val clean = sanitizeName(newName)
+        val oldPath = target.absolutePath
         val dest = File(target.parentFile, clean)
         if (dest.exists()) throw IOException("目标名称已存在：$clean")
         if (!target.renameTo(dest)) throw IOException("重命名失败")
+        FolderChildCountCache.invalidate(target.parentFile?.absolutePath)
+        notifyMediaScanner(listOf(oldPath, dest.absolutePath))
         dest
     }
 
     suspend fun deleteFiles(targets: List<File>) = withContext(Dispatchers.IO) {
+        val deletedPaths = ArrayList<String>(targets.size)
         for (file in targets) {
+            currentCoroutineContext().ensureActive()
             if (!file.exists()) continue
+            val abs = file.absolutePath
+            val parentAbs = file.parentFile?.absolutePath
             val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
             if (!ok) throw IOException("删除失败：${file.name}")
+            deletedPaths += abs
+            FolderChildCountCache.invalidate(parentAbs)
         }
+        notifyMediaScanner(deletedPaths)
     }
 
     suspend fun copyFiles(
         sources: List<File>,
         destDir: File,
-        conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME
+        conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
+        onProgress: (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.IO) {
         require(destDir.exists() && destDir.isDirectory) { "目标目录不存在" }
+        val totalBytes = sources.sumOf { estimateTreeBytes(it) }
+        var copiedTotal = 0L
+        val touched = ArrayList<String>()
+
+        suspend fun streamCopyFile(srcFile: File, dstFile: File, overwrite: Boolean) {
+            currentCoroutineContext().ensureActive()
+            if (dstFile.exists() && !overwrite) return
+            dstFile.parentFile?.mkdirs()
+            FileInputStream(srcFile).use { input ->
+                FileOutputStream(dstFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        copiedTotal += read
+                        onProgress(copiedTotal, totalBytes)
+                    }
+                    output.flush()
+                }
+            }
+            touched += dstFile.absolutePath
+        }
+
+        suspend fun copyTree(srcNode: File, dstNode: File, overwrite: Boolean) {
+            currentCoroutineContext().ensureActive()
+            if (srcNode.isDirectory) {
+                dstNode.mkdirs()
+                srcNode.listFiles()?.forEach { child ->
+                    copyTree(child, File(dstNode, child.name), overwrite)
+                }
+            } else if (srcNode.isFile) {
+                streamCopyFile(srcNode, dstNode, overwrite)
+            }
+        }
+
         for (src in sources) {
+            currentCoroutineContext().ensureActive()
             if (!src.exists()) continue
             val direct = File(destDir, src.name)
             val target = when {
@@ -675,22 +727,33 @@ class LocalFileRepository(
                 if (target.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
                     throw IOException("不能将文件夹复制到其自身子目录中")
                 }
-                src.copyRecursively(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
+                copyTree(src, target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
             } else {
-                src.copyTo(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
+                streamCopyFile(src, target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
             }
         }
+        FolderChildCountCache.invalidate(destDir.absolutePath)
+        notifyMediaScanner(touched)
     }
 
     suspend fun moveFiles(
         sources: List<File>,
         destDir: File,
-        conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME
+        conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
+        onProgress: (bytesMoved: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.IO) {
         require(destDir.exists() && destDir.isDirectory) { "目标目录不存在" }
+        val totalBytes = sources.sumOf { estimateTreeBytes(it) }
+        var movedBytes = 0L
+        val touched = ArrayList<String>()
+
         for (src in sources) {
+            currentCoroutineContext().ensureActive()
             if (!src.exists()) continue
             if (src.parentFile?.canonicalPath == destDir.canonicalPath) continue
+            val srcSize = estimateTreeBytes(src)
+            val oldPath = src.absolutePath
+            val oldParent = src.parentFile?.absolutePath
             val direct = File(destDir, src.name)
             val target = when {
                 !direct.exists() -> direct
@@ -704,37 +767,102 @@ class LocalFileRepository(
             if (src.isDirectory && target.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
                 throw IOException("不能将文件夹移动到其自身子目录中")
             }
-            if (!src.renameTo(target)) {
-                if (src.isDirectory) {
-                    src.copyRecursively(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
-                    src.deleteRecursively()
-                } else {
-                    src.copyTo(target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
-                    src.delete()
+            if (src.renameTo(target)) {
+                movedBytes += srcSize
+                onProgress(movedBytes, totalBytes)
+                touched += oldPath
+                touched += target.absolutePath
+            } else {
+                val baseMoved = movedBytes
+                copyFiles(listOf(src), destDir, conflictPolicy) { subCopied, _ ->
+                    onProgress(baseMoved + subCopied, totalBytes)
                 }
+                if (src.isDirectory) src.deleteRecursively() else src.delete()
+                movedBytes = baseMoved + srcSize
+                onProgress(movedBytes, totalBytes)
+                touched += oldPath
+                touched += target.absolutePath
             }
+            FolderChildCountCache.invalidate(oldParent)
         }
+        FolderChildCountCache.invalidate(destDir.absolutePath)
+        notifyMediaScanner(touched)
     }
 
-    suspend fun zipFiles(sources: List<File>, destZip: File): File = withContext(Dispatchers.IO) {
+    suspend fun zipFiles(
+        sources: List<File>,
+        destZip: File,
+        onProgress: (bytesProcessed: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): File = withContext(Dispatchers.IO) {
         require(sources.isNotEmpty()) { "未选择要压缩的文件" }
         destZip.parentFile?.mkdirs()
-        ZipOutputStream(BufferedOutputStream(FileOutputStream(destZip))).use { zos ->
-            for (src in sources) {
-                if (!src.exists()) continue
-                addToZip(zos, src, src.name)
+        val totalBytes = sources.sumOf { estimateTreeBytes(it) }
+        var processed = 0L
+
+        suspend fun addNode(zos: ZipOutputStream, file: File, entryName: String) {
+            currentCoroutineContext().ensureActive()
+            if (file.isDirectory) {
+                val dirEntryName = if (entryName.endsWith("/")) entryName else "$entryName/"
+                zos.putNextEntry(ZipEntry(dirEntryName))
+                zos.closeEntry()
+                file.listFiles()?.forEach { child ->
+                    addNode(zos, child, "$dirEntryName${child.name}")
+                }
+            } else {
+                zos.putNextEntry(ZipEntry(entryName))
+                FileInputStream(file).use { fis ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = fis.read(buf)
+                        if (read <= 0) break
+                        zos.write(buf, 0, read)
+                        processed += read
+                        onProgress(processed, totalBytes)
+                    }
+                }
+                zos.closeEntry()
             }
         }
+
+        try {
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(destZip))).use { zos ->
+                for (src in sources) {
+                    if (!src.exists()) continue
+                    addNode(zos, src, src.name)
+                }
+            }
+        } catch (e: Throwable) {
+            runCatching { destZip.delete() }
+            throw e
+        }
+        FolderChildCountCache.invalidate(destZip.parentFile?.absolutePath)
+        notifyMediaScanner(listOf(destZip.absolutePath))
         destZip
     }
 
-    suspend fun unzipFile(zipFile: File, destDir: File): File = withContext(Dispatchers.IO) {
+    suspend fun unzipFile(
+        zipFile: File,
+        destDir: File,
+        onProgress: (bytesExtracted: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): File = withContext(Dispatchers.IO) {
         require(zipFile.exists() && zipFile.isFile) { "压缩包不存在" }
         destDir.mkdirs()
         val destCanonical = destDir.canonicalPath + File.separator
+        val touched = ArrayList<String>()
+        var extractedBytes = 0L
+
         ZipArchiveBrowser.openZipWithCharsetFallback(zipFile).use { zf ->
+            var totalUncompressed = 0L
+            val countEnum = zf.entries()
+            while (countEnum.hasMoreElements()) {
+                val e = countEnum.nextElement()
+                if (!e.isDirectory && e.size > 0L) totalUncompressed += e.size
+            }
+
             val entries = zf.entries()
             while (entries.hasMoreElements()) {
+                currentCoroutineContext().ensureActive()
                 val entry = entries.nextElement()
                 val safeName = entry.name.replace('\\', '/').trimStart('/')
                 if (safeName.isEmpty()) continue
@@ -747,27 +875,34 @@ class LocalFileRepository(
                 } else {
                     outFile.parentFile?.mkdirs()
                     zf.getInputStream(entry).use { input ->
-                        FileOutputStream(outFile).use { fos -> input.copyTo(fos) }
+                        FileOutputStream(outFile).use { fos ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                fos.write(buf, 0, read)
+                                extractedBytes += read
+                                onProgress(extractedBytes, totalUncompressed)
+                            }
+                        }
                     }
+                    touched += outFile.absolutePath
                 }
             }
         }
+        FolderChildCountCache.invalidate(destDir.parentFile?.absolutePath)
+        FolderChildCountCache.invalidate(destDir.absolutePath)
+        notifyMediaScanner(touched)
         destDir
     }
 
-    private fun addToZip(zos: ZipOutputStream, file: File, entryName: String) {
-        if (file.isDirectory) {
-            val dirEntryName = if (entryName.endsWith("/")) entryName else "$entryName/"
-            zos.putNextEntry(ZipEntry(dirEntryName))
-            zos.closeEntry()
-            file.listFiles()?.forEach { child ->
-                addToZip(zos, child, "$dirEntryName${child.name}")
-            }
-        } else {
-            zos.putNextEntry(ZipEntry(entryName))
-            FileInputStream(file).use { fis -> fis.copyTo(zos) }
-            zos.closeEntry()
-        }
+    private fun estimateTreeBytes(node: File): Long {
+        if (!node.exists()) return 0L
+        if (node.isFile) return node.length()
+        var sum = 0L
+        node.walkTopDown().filter { it.isFile }.forEach { sum += it.length() }
+        return sum
     }
 
     private fun resolveUniqueDestination(destDir: File, fileName: String): File {

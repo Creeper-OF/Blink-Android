@@ -158,11 +158,13 @@ class BlinkSftpClient {
         remoteDirPath: String,
         localFile: File,
         credentials: PeerCredentials?,
-        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> }
+        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        remoteFileName: String = localFile.name
     ) = withContext(Dispatchers.IO) {
         require(localFile.exists() && localFile.isFile) { "本地文件不存在" }
+        val cleanRemoteName = remoteFileName.trim().ifEmpty { localFile.name }
         val base = normalizeSftpPath(remoteDirPath)
-        val target = if (base == "/") "/${localFile.name}" else "$base/${localFile.name}"
+        val target = if (base == "/") "/$cleanRemoteName" else "$base/$cleanRemoteName"
         val total = localFile.length()
         withSftpChannel(peer, credentials) { sftp ->
             FileInputStream(localFile).use { fis ->

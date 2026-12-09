@@ -3,11 +3,12 @@ package com.creeperof.blink.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Environment
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -49,6 +50,7 @@ import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.service.ClipboardSyncManager
 import com.creeperof.blink.service.PhoneShareManager
+import java.io.File
 
 @Composable
 fun TextInputDialog(
@@ -148,21 +150,26 @@ fun PeerAuthDialog(
 @Composable
 fun AddManualPeerDialog(
     editingPeer: LanPeer? = null,
+    presetPeer: LanPeer? = null,
     initialCredentials: PeerCredentials? = null,
     onDismiss: () -> Unit,
     onConfirm: (LanPeer, PeerCredentials?) -> Unit
 ) {
-    var protocol by remember(editingPeer) { mutableStateOf(editingPeer?.protocol ?: RemoteProtocol.WEBDAV) }
-    var name by remember(editingPeer) { mutableStateOf(editingPeer?.deviceName ?: "") }
-    var host by remember(editingPeer) { mutableStateOf(editingPeer?.ip ?: "") }
-    var port by remember(editingPeer) { mutableStateOf((editingPeer?.port ?: 52440).toString()) }
-    var basePath by remember(editingPeer) { mutableStateOf(editingPeer?.basePath ?: "") }
-    var useHttps by remember(editingPeer) { mutableStateOf(editingPeer?.useHttps ?: false) }
-    var allowSelfSigned by remember(editingPeer) { mutableStateOf(editingPeer?.allowSelfSigned ?: false) }
-    var username by remember(editingPeer, initialCredentials) {
-        mutableStateOf(initialCredentials?.username ?: if (editingPeer == null) "blink" else "")
+    val seed = editingPeer ?: presetPeer
+    var protocol by remember(seed) { mutableStateOf(seed?.protocol ?: RemoteProtocol.WEBDAV) }
+    var name by remember(seed) { mutableStateOf(seed?.deviceName ?: "") }
+    var host by remember(seed) { mutableStateOf(seed?.ip ?: "") }
+    var port by remember(seed) { mutableStateOf((seed?.port ?: 52440).toString()) }
+    var basePath by remember(seed) { mutableStateOf(seed?.basePath ?: "") }
+    var useHttps by remember(seed) { mutableStateOf(seed?.useHttps ?: false) }
+    var allowSelfSigned by remember(seed) { mutableStateOf(seed?.allowSelfSigned ?: false) }
+    var username by remember(seed, initialCredentials) {
+        mutableStateOf(
+            initialCredentials?.username
+                ?: if (editingPeer == null && presetPeer == null) "blink" else ""
+        )
     }
-    var password by remember(editingPeer, initialCredentials) {
+    var password by remember(seed, initialCredentials) {
         mutableStateOf(initialCredentials?.password ?: "")
     }
 
@@ -181,7 +188,7 @@ fun AddManualPeerDialog(
                             onClick = {
                                 protocol = proto
                                 port = when (proto) {
-                                    RemoteProtocol.WEBDAV -> "52440"
+                                    RemoteProtocol.WEBDAV -> if (useHttps) "443" else "52440"
                                     RemoteProtocol.SFTP -> "22"
                                     RemoteProtocol.SMB -> "445"
                                     RemoteProtocol.NFS -> "2049"
@@ -212,7 +219,7 @@ fun AddManualPeerDialog(
                     label = {
                         Text(
                             when (protocol) {
-                                RemoteProtocol.WEBDAV -> "端口 (默认 52440)"
+                                RemoteProtocol.WEBDAV -> "端口 (Blink 52440 / HTTPS 443)"
                                 RemoteProtocol.SFTP -> "端口 (默认 22 / Blink 2222)"
                                 RemoteProtocol.SMB -> "端口 (默认 445)"
                                 RemoteProtocol.NFS -> "端口 (默认 2049)"
@@ -232,7 +239,14 @@ fun AddManualPeerDialog(
                             modifier = Modifier.fillMaxWidth()
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = useHttps, onCheckedChange = { useHttps = it })
+                            Checkbox(
+                                checked = useHttps,
+                                onCheckedChange = { checked ->
+                                    useHttps = checked
+                                    if (checked && port == "52440") port = "443"
+                                    else if (!checked && port == "443") port = "52440"
+                                }
+                            )
                             Text("使用 HTTPS")
                         }
                         if (useHttps) {
@@ -433,7 +447,7 @@ fun ClipboardSyncDialog(
                 OutlinedTextField(
                     value = portText,
                     onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
-                    label = { Text("UDP 同步端口（默认 52442，需与电脑端一致）") },
+                    label = { Text("UDP / TCP 同步端口（默认 52442，需与电脑端一致）") },
                     singleLine = true,
                     enabled = !state.isRunning,
                     isError = parsedPort == null,
@@ -516,6 +530,7 @@ fun ClipboardSyncDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PhoneShareDialog(
     onDismiss: () -> Unit,
@@ -524,19 +539,47 @@ fun PhoneShareDialog(
     val context = LocalContext.current
     val settings = remember(context) { AppSettingsStore(context) }
     val state by PhoneShareManager.state.collectAsState()
-    var portText by remember { mutableStateOf((if (state.isRunning) state.port else settings.phoneSharePort).toString()) }
-    var readOnly by remember { mutableStateOf(state.readOnly) }
-    var requireAuth by remember { mutableStateOf(state.requireAuth) }
-    var password by remember { mutableStateOf(state.password) }
+    val storageRoot = remember { Environment.getExternalStorageDirectory().absolutePath }
+
+    var portText by remember {
+        mutableStateOf((if (state.isRunning) state.port else settings.phoneSharePort).toString())
+    }
+    var rootPath by remember {
+        mutableStateOf(if (state.isRunning) state.rootPath else settings.phoneShareRootPath)
+    }
+    var readOnly by remember {
+        mutableStateOf(if (state.isRunning) state.readOnly else settings.phoneShareReadOnly)
+    }
+    var requireAuth by remember {
+        mutableStateOf(if (state.isRunning) state.requireAuth else settings.phoneShareRequireAuth)
+    }
+    var username by remember {
+        mutableStateOf(if (state.isRunning) state.username else settings.phoneShareUsername)
+    }
+    var password by remember {
+        mutableStateOf(if (state.isRunning) state.password else settings.phoneSharePassword)
+    }
     val parsedPort = portText.toIntOrNull()?.takeIf { it in 1..65535 }
+
+    val quickFolders = remember(storageRoot) {
+        listOf(
+            "全部主存" to storageRoot,
+            "Download" to "$storageRoot/Download",
+            "DCIM" to "$storageRoot/DCIM",
+            "Movies" to "$storageRoot/Movies"
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("手机反向共享给电脑") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
                 Text(
-                    text = "开启后将在局域网启动轻量 WebDAV 服务并响应 52441 发现包，电脑端 Blink 可直接扫描并挂载手机存储。",
+                    text = "开启后启动标准 RFC 4918 WebDAV 服务（兼容电脑端 Blink 自动发现、Windows 资源管理器映射与任意浏览器网页直传）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -551,19 +594,29 @@ fun PhoneShareDialog(
                         onCheckedChange = { enable ->
                             if (enable) {
                                 val targetPort = parsedPort
-                                if (targetPort == null) {
-                                    onNotice("请输入有效的端口号 (1 - 65535)")
-                                } else if (requireAuth && password.isEmpty()) {
-                                    onNotice("启用密码保护时请先设置访问密码")
-                                } else {
-                                    settings.phoneSharePort = targetPort
-                                    PhoneShareManager.start(
-                                        context = context,
-                                        port = targetPort,
-                                        readOnly = readOnly,
-                                        requireAuth = requireAuth,
-                                        password = password
-                                    )
+                                val targetDir = File(rootPath.trim().ifEmpty { storageRoot })
+                                when {
+                                    targetPort == null -> onNotice("请输入有效的端口号 (1 - 65535)")
+                                    requireAuth && password.isEmpty() -> onNotice("启用密码保护时请先设置访问密码")
+                                    !targetDir.exists() || !targetDir.isDirectory -> onNotice("所选共享目录不存在")
+                                    else -> {
+                                        val cleanUser = username.trim().ifEmpty { "blink" }
+                                        settings.phoneSharePort = targetPort
+                                        settings.phoneShareRootPath = targetDir.absolutePath
+                                        settings.phoneShareReadOnly = readOnly
+                                        settings.phoneShareRequireAuth = requireAuth
+                                        settings.phoneShareUsername = cleanUser
+                                        settings.phoneSharePassword = password
+                                        PhoneShareManager.start(
+                                            context = context,
+                                            port = targetPort,
+                                            rootDir = targetDir,
+                                            readOnly = readOnly,
+                                            requireAuth = requireAuth,
+                                            username = cleanUser,
+                                            password = password
+                                        )
+                                    }
                                 }
                             } else {
                                 PhoneShareManager.stop(context)
@@ -580,15 +633,51 @@ fun PhoneShareDialog(
                         isError = parsedPort == null,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Text("共享根目录：", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        quickFolders.forEach { (label, path) ->
+                            FilterChip(
+                                selected = rootPath.trimEnd('/') == path.trimEnd('/'),
+                                onClick = { rootPath = path },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = rootPath,
+                        onValueChange = { rootPath = it },
+                        label = { Text("共享目录路径") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = readOnly, onCheckedChange = { readOnly = it })
+                        Checkbox(
+                            checked = readOnly,
+                            onCheckedChange = {
+                                readOnly = it
+                                settings.phoneShareReadOnly = it
+                            }
+                        )
                         Text("只读共享（禁止电脑端写入删除）")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = requireAuth, onCheckedChange = { requireAuth = it })
-                        Text("启用密码保护（用户名 blink）")
+                        Checkbox(
+                            checked = requireAuth,
+                            onCheckedChange = {
+                                requireAuth = it
+                                settings.phoneShareRequireAuth = it
+                            }
+                        )
+                        Text("启用密码保护")
                     }
                     if (requireAuth) {
+                        OutlinedTextField(
+                            value = username,
+                            onValueChange = { username = it },
+                            label = { Text("访问用户名（默认 blink）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         OutlinedTextField(
                             value = password,
                             onValueChange = { password = it },
@@ -616,6 +705,28 @@ fun PhoneShareDialog(
                             Text(state.davUrl, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Blink Web URL", state.webUrl))
+                                onNotice("已复制浏览器直传网页地址")
+                            }
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("浏览器网页直传中心（任意设备浏览器打开，点击复制）", style = MaterialTheme.typography.labelSmall)
+                            Spacer(Modifier.height(2.dp))
+                            Text(state.webUrl, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    Text(
+                        text = "当前共享目录：${state.rootPath}" + if (state.readOnly) "（只读）" else "（可读写）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 state.error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)

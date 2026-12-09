@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -29,20 +30,31 @@ class TransferForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification("Blink 文件传输中...", 0, true))
+        val notif = buildNotification("Blink 文件传输中...", 0, true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
         if (observerJob == null) {
             observerJob = serviceScope.launch {
                 TransferManager.tasks.collectLatest { tasks ->
-                    val active = tasks.firstOrNull { it.status == TransferStatus.RUNNING }
+                    val runningList = tasks.filter { it.status == TransferStatus.RUNNING }
+                    val active = runningList.firstOrNull()
                     if (active == null) {
                         stopSelf()
                     } else {
-                        val verb = if (active.direction == TransferDirection.DOWNLOAD) "正在下载" else "正在上传"
+                        val verb = when (active.direction) {
+                            TransferDirection.DOWNLOAD -> "正在下载"
+                            TransferDirection.UPLOAD -> "正在上传"
+                            TransferDirection.LOCAL -> "正在处理"
+                        }
+                        val queueSuffix = if (runningList.size > 1) "（共 ${runningList.size} 项）" else ""
                         val pct = (active.progress * 100).toInt()
                         val nm = getSystemService(NotificationManager::class.java)
                         nm?.notify(
                             NOTIFICATION_ID,
-                            buildNotification("$verb：${active.fileName}", pct, active.totalBytes <= 0)
+                            buildNotification("$verb：${active.fileName}$queueSuffix", pct, active.totalBytes <= 0)
                         )
                     }
                 }
@@ -65,7 +77,7 @@ class TransferForegroundService : Service() {
                 "Blink 文件传输",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "显示手机与电脑端 Blink 的文件上传下载进度"
+                description = "显示本地与远端文件复制、移动、压缩及上传下载进度"
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }

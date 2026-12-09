@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import okhttp3.Request
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -31,9 +32,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Localhost-only (127.0.0.1) HTTP/1.1 Range streaming proxy for SFTP / SMB / NFS media playback.
- * Enables Media3 ExoPlayer (and external players like MX Player / VLC) to stream multi-GB NAS
- * videos immediately with instant 206 Partial Content seeking and zero local cache bloat.
+ * Localhost-only (127.0.0.1) HTTP/1.1 Range streaming proxy for ALL 4 remote protocols
+ * (WebDAV / SFTP / SMB / NFS).
+ * Enables Media3 ExoPlayer, Android MediaMetadataRetriever, and external players (MX Player / VLC)
+ * to stream multi-GB NAS media over LAN-bound Wi-Fi, Basic Auth, and self-signed HTTPS with instant
+ * 206 Partial Content seeking and zero local cache bloat.
  */
 object RemoteStreamProxyServer {
 
@@ -48,6 +51,7 @@ object RemoteStreamProxyServer {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val targets = ConcurrentHashMap<String, StreamTarget>()
+    private val webDavHelper = BlinkWebDavClient()
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var boundPort: Int = -1
 
@@ -60,7 +64,6 @@ object RemoteStreamProxyServer {
     ): String {
         ensureStarted()
         val token = UUID.randomUUID().toString().replace("-", "").take(16)
-        // Keep registered stream tokens bounded
         if (targets.size > 256) targets.clear()
         targets[token] = StreamTarget(peer, remotePath, fileName, sizeBytes, credentials)
         val encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
@@ -168,6 +171,14 @@ object RemoteStreamProxyServer {
     private fun resolveContentLength(target: StreamTarget): Long {
         if (target.sizeBytes > 0L) return target.sizeBytes
         return when (target.peer.protocol) {
+            RemoteProtocol.WEBDAV -> runCatching {
+                val url = webDavHelper.buildDavUrl(target.peer, target.remotePath, isDirectory = false)
+                val reqBuilder = Request.Builder().url(url).head()
+                webDavHelper.buildAuthHeader(target.credentials)?.let { reqBuilder.header("Authorization", it) }
+                BlinkWebDavClient.httpClientForPeer(target.peer).newCall(reqBuilder.build()).execute().use { resp ->
+                    resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
+                }
+            }.getOrDefault(-1L)
             RemoteProtocol.NFS -> runCatching {
                 val exportPath = target.peer.basePath.trim().let { if (it.startsWith("/")) it else "/$it" }
                 val nfs = Nfs3(target.peer.ip, exportPath, CredentialUnix(0, 0, null), 3)
@@ -191,10 +202,50 @@ object RemoteStreamProxyServer {
             return
         }
         when (target.peer.protocol) {
+            RemoteProtocol.WEBDAV -> streamWebDavRange(target, startOffset, bytesToSend, out)
             RemoteProtocol.SMB -> streamSmbRange(target, startOffset, bytesToSend, out)
             RemoteProtocol.SFTP -> streamSftpRange(target, startOffset, bytesToSend, out)
             RemoteProtocol.NFS -> streamNfsRange(target, startOffset, bytesToSend, out)
-            RemoteProtocol.WEBDAV -> Unit
+        }
+    }
+
+    private fun streamWebDavRange(target: StreamTarget, startOffset: Long, bytesToSend: Long, out: OutputStream) {
+        val url = webDavHelper.buildDavUrl(target.peer, target.remotePath, isDirectory = false)
+        val reqBuilder = Request.Builder().url(url).get()
+        webDavHelper.buildAuthHeader(target.credentials)?.let { reqBuilder.header("Authorization", it) }
+        if (startOffset > 0L || bytesToSend > 0L) {
+            val endSpec = if (bytesToSend > 0L) (startOffset + bytesToSend - 1L).toString() else ""
+            reqBuilder.header("Range", "bytes=$startOffset-$endSpec")
+        }
+        BlinkWebDavClient.httpClientForPeer(target.peer).newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code !in 200..299) return
+            val body = resp.body ?: return
+            body.byteStream().use { input ->
+                // If upstream ignored Range and returned 200 OK when startOffset > 0, skip forward
+                if (resp.code == 200 && startOffset > 0L) {
+                    var toSkip = startOffset
+                    val skipBuf = ByteArray(64 * 1024)
+                    while (toSkip > 0L) {
+                        val skipped = input.skip(toSkip)
+                        if (skipped > 0L) {
+                            toSkip -= skipped
+                        } else {
+                            val read = input.read(skipBuf, 0, minOf(skipBuf.size.toLong(), toSkip).toInt())
+                            if (read <= 0) return
+                            toSkip -= read
+                        }
+                    }
+                }
+                val buf = ByteArray(128 * 1024)
+                var remaining = if (bytesToSend >= 0L) bytesToSend else Long.MAX_VALUE
+                while (remaining > 0L) {
+                    val chunk = minOf(buf.size.toLong(), remaining).toInt()
+                    val read = input.read(buf, 0, chunk)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    remaining -= read
+                }
+            }
         }
     }
 
@@ -335,11 +386,19 @@ object RemoteStreamProxyServer {
         "avi" -> "video/x-msvideo"
         "ts" -> "video/mp2t"
         "flv" -> "video/x-flv"
+        "3gp" -> "video/3gpp"
         "mp3" -> "audio/mpeg"
         "flac" -> "audio/flac"
         "wav" -> "audio/wav"
         "m4a", "aac" -> "audio/mp4"
         "ogg", "opus" -> "audio/ogg"
+        "srt" -> "application/x-subrip"
+        "vtt" -> "text/vtt"
+        "ass", "ssa" -> "text/x-ssa"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
         else -> "application/octet-stream"
     }
 }

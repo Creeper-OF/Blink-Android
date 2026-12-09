@@ -93,14 +93,13 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.creeperof.blink.protocol.BlinkWebDavClient
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import okhttp3.OkHttpClient
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 private object PlaybackPositionCache {
@@ -161,7 +160,6 @@ fun MxMediaPlayerView(
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var clockText by remember { mutableStateOf(formatClockNow()) }
 
-    // Immersive full-screen bars + keep screen on + restore orientation on exit
     DisposableEffect(activity) {
         val window = activity?.window
         if (window != null) {
@@ -183,12 +181,11 @@ fun MxMediaPlayerView(
     val exoPlayer = remember(currentItem) {
         val builder = ExoPlayer.Builder(context)
         if (currentItem.remoteUrl != null) {
-            val httpClient = OkHttpClient.Builder()
-                .connectTimeout(12, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .build()
+            val httpClient = if (currentItem.allowSelfSigned) {
+                BlinkWebDavClient.sharedSelfSignedHttpClient
+            } else {
+                BlinkWebDavClient.sharedLanHttpClient
+            }
             val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
             if (!currentItem.authHeader.isNullOrBlank()) {
                 dataSourceFactory.setDefaultRequestProperties(
@@ -249,7 +246,6 @@ fun MxMediaPlayerView(
         }
     }
 
-    // Periodic progress & clock updater
     LaunchedEffect(exoPlayer) {
         while (isActive) {
             if (!isScrubbing) {
@@ -262,7 +258,6 @@ fun MxMediaPlayerView(
         }
     }
 
-    // Auto-hide controls after 3.5s while playing
     LaunchedEffect(controlsVisible, isPlaying, isScrubbing, isLocked) {
         if (controlsVisible && isPlaying && !isScrubbing && !isLocked) {
             delay(3500L)
@@ -270,7 +265,6 @@ fun MxMediaPlayerView(
         }
     }
 
-    // Auto-clear transient HUD text
     LaunchedEffect(hudText) {
         if (hudText != null && hudType == MxGestureKind.NONE) {
             delay(1100L)
@@ -284,7 +278,6 @@ fun MxMediaPlayerView(
             .background(Color.Black)
             .onSizeChanged { containerSize = it }
     ) {
-        // Video surface (custom controls, default PlayerView controller disabled!)
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -304,7 +297,6 @@ fun MxMediaPlayerView(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Gesture capture layer (brightness / volume / seek / double-tap / long-press 2x)
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -435,7 +427,6 @@ fun MxMediaPlayerView(
                 }
         )
 
-        // Buffering spinner
         if (isBuffering && errorText == null) {
             CircularProgressIndicator(
                 color = Color.White,
@@ -443,7 +434,6 @@ fun MxMediaPlayerView(
             )
         }
 
-        // 2x temporary boost top pill
         if (isTempBoost) {
             Surface(
                 color = Color.Black.copy(alpha = 0.68f),
@@ -463,7 +453,6 @@ fun MxMediaPlayerView(
             }
         }
 
-        // Center gesture HUD (brightness / volume / seek / double-tap feedback)
         if (hudText != null) {
             Surface(
                 color = Color.Black.copy(alpha = 0.72f),
@@ -485,7 +474,6 @@ fun MxMediaPlayerView(
             }
         }
 
-        // Locked-screen floating unlock button
         AnimatedVisibility(
             visible = isLocked && controlsVisible,
             enter = fadeIn(),
@@ -505,7 +493,6 @@ fun MxMediaPlayerView(
             }
         }
 
-        // Top MX control bar
         AnimatedVisibility(
             visible = !isLocked && controlsVisible,
             enter = fadeIn(),
@@ -547,7 +534,6 @@ fun MxMediaPlayerView(
             }
         }
 
-        // Bottom MX control bar
         AnimatedVisibility(
             visible = !isLocked && controlsVisible,
             enter = fadeIn(),
@@ -562,7 +548,6 @@ fun MxMediaPlayerView(
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                // Seekbar row
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -589,18 +574,15 @@ fun MxMediaPlayerView(
                     Text(formatPlayerTime(durationMs), color = Color.White, fontSize = 11.sp)
                 }
 
-                // Action buttons row
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    // Lock
                     IconButton(onClick = { isLocked = true }) {
                         Icon(Icons.Rounded.LockOpen, contentDescription = "锁定屏幕", tint = Color.White)
                     }
 
-                    // Prev / Play-Pause / Next
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (playlist.size > 1) {
                             IconButton(
@@ -636,7 +618,6 @@ fun MxMediaPlayerView(
                         }
                     }
 
-                    // Speed / Aspect Ratio / Rotate
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(
                             onClick = {
@@ -676,7 +657,6 @@ fun MxMediaPlayerView(
             }
         }
 
-        // Error overlay with 1-tap External Player handoff
         if (errorText != null) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -698,7 +678,6 @@ fun MxMediaPlayerView(
         }
     }
 
-    // Audio & Embedded Subtitle track selector dialog
     if (showTracksDialog) {
         val currentTracks = exoPlayer.currentTracks
         val audioTracks = mutableListOf<TrackOption>()

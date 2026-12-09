@@ -34,13 +34,13 @@ data class PeerCredentials(
 )
 
 class BlinkWebDavClient(
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    private val httpClient: OkHttpClient = sharedLanHttpClient
 ) {
     private val selfSignedHttpClient: OkHttpClient by lazy {
-        buildSelfSignedClient(httpClient)
+        if (httpClient === sharedLanHttpClient) sharedSelfSignedHttpClient else buildSelfSignedClient(httpClient)
     }
 
-    private fun clientFor(peer: LanPeer): OkHttpClient {
+    fun clientFor(peer: LanPeer): OkHttpClient {
         return if (peer.useHttps && peer.allowSelfSigned) selfSignedHttpClient else httpClient
     }
 
@@ -254,10 +254,12 @@ class BlinkWebDavClient(
         remoteDirPath: String,
         localFile: File,
         credentials: PeerCredentials? = null,
-        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> }
+        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        remoteFileName: String = localFile.name
     ) = withContext(Dispatchers.IO) {
         require(localFile.exists() && localFile.isFile) { "本地文件不存在" }
-        val targetPath = joinRemotePath(remoteDirPath, localFile.name)
+        val cleanRemoteName = remoteFileName.trim().ifEmpty { localFile.name }
+        val targetPath = joinRemotePath(remoteDirPath, cleanRemoteName)
         val totalBytes = localFile.length()
 
         val body = object : RequestBody() {
@@ -327,6 +329,12 @@ class BlinkWebDavClient(
     }
 
     companion object {
+        val sharedLanHttpClient: OkHttpClient by lazy { defaultHttpClient() }
+        val sharedSelfSignedHttpClient: OkHttpClient by lazy { buildSelfSignedClient(sharedLanHttpClient) }
+
+        fun httpClientForPeer(peer: LanPeer): OkHttpClient =
+            if (peer.useHttps && peer.allowSelfSigned) sharedSelfSignedHttpClient else sharedLanHttpClient
+
         fun joinRemotePath(parent: String, child: String): String {
             val base = WebDavXmlParser.normalizeDavPath(parent)
             val cleanChild = child.trim('/')
@@ -341,7 +349,7 @@ class BlinkWebDavClient(
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
 
-        private fun buildSelfSignedClient(base: OkHttpClient): OkHttpClient {
+        fun buildSelfSignedClient(base: OkHttpClient): OkHttpClient {
             val trustManager = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
                 override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit

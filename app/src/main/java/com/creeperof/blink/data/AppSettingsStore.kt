@@ -2,8 +2,9 @@ package com.creeperof.blink.data
 
 import android.content.Context
 import android.os.Build
-import android.os.storage.StorageManager
+import android.os.Environment
 import android.os.StatFs
+import android.os.storage.StorageManager
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import org.json.JSONObject
 import java.io.File
@@ -239,7 +240,6 @@ class AppSettingsStore(context: Context) {
 
     private fun savePrefsMap(key: String, map: Map<String, FolderViewPrefs>) {
         val root = JSONObject()
-        // Cap stored overrides to last 200 entries so SharedPreferences stays tiny
         val trimmed = if (map.size > 200) map.entries.toList().takeLast(200) else map.entries
         for ((k, v) in trimmed) {
             root.put(
@@ -285,6 +285,29 @@ class AppSettingsStore(context: Context) {
             if (value in 1..65535) prefs.edit().putInt(KEY_PHONE_SHARE_PORT, value).apply()
         }
 
+    var phoneShareReadOnly: Boolean
+        get() = prefs.getBoolean(KEY_PHONE_SHARE_READ_ONLY, false)
+        set(value) { prefs.edit().putBoolean(KEY_PHONE_SHARE_READ_ONLY, value).apply() }
+
+    var phoneShareRequireAuth: Boolean
+        get() = prefs.getBoolean(KEY_PHONE_SHARE_REQUIRE_AUTH, false)
+        set(value) { prefs.edit().putBoolean(KEY_PHONE_SHARE_REQUIRE_AUTH, value).apply() }
+
+    var phoneShareUsername: String
+        get() = prefs.getString(KEY_PHONE_SHARE_USERNAME, "blink").orEmpty().ifBlank { "blink" }
+        set(value) { prefs.edit().putString(KEY_PHONE_SHARE_USERNAME, value.ifBlank { "blink" }).apply() }
+
+    var phoneSharePassword: String
+        get() = prefs.getString(KEY_PHONE_SHARE_PASSWORD, "").orEmpty()
+        set(value) { prefs.edit().putString(KEY_PHONE_SHARE_PASSWORD, value).apply() }
+
+    var phoneShareRootPath: String
+        get() {
+            val saved = prefs.getString(KEY_PHONE_SHARE_ROOT_PATH, "").orEmpty().trim()
+            return saved.ifEmpty { Environment.getExternalStorageDirectory().absolutePath }
+        }
+        set(value) { prefs.edit().putString(KEY_PHONE_SHARE_ROOT_PATH, value.trim()).apply() }
+
     companion object {
         private const val KEY_SHOW_SYSTEM = "show_system_storage"
         private const val KEY_SHOW_HIDDEN = "show_hidden_files"
@@ -301,6 +324,11 @@ class AppSettingsStore(context: Context) {
         private const val KEY_CLIPBOARD_PORT = "clipboard_port"
         private const val KEY_CLIPBOARD_ROOM = "clipboard_room_key"
         private const val KEY_PHONE_SHARE_PORT = "phone_share_port"
+        private const val KEY_PHONE_SHARE_READ_ONLY = "phone_share_read_only"
+        private const val KEY_PHONE_SHARE_REQUIRE_AUTH = "phone_share_require_auth"
+        private const val KEY_PHONE_SHARE_USERNAME = "phone_share_username"
+        private const val KEY_PHONE_SHARE_PASSWORD = "phone_share_password"
+        private const val KEY_PHONE_SHARE_ROOT_PATH = "phone_share_root_path"
         private const val KEY_HOME_TILE_ORDER = "home_tile_order_v1"
 
         fun queryExternalVolumes(context: Context): List<ExternalStorageVolume> {
@@ -332,7 +360,6 @@ class AppSettingsStore(context: Context) {
                     }
                 }
             }
-            // Fallback scan of /storage/* for removable mounts not surfaced via StorageVolume
             runCatching {
                 val storageRoot = File("/storage")
                 storageRoot.listFiles()?.forEach { child ->

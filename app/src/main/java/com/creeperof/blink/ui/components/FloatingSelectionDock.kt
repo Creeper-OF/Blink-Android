@@ -18,9 +18,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -57,9 +55,9 @@ data class SelectionMenuAction(
 
 /**
  * Text-first collapsible floating selection dock & paste capsule.
- * - Replaces crowded TopAppBar action icons with clear Chinese text buttons at thumb height.
  * - Single-pane shows: 复制 · 剪切 · 删除 · 更多 (with collapse-to-pill toggle).
  * - Dual-pane shows: 复制到对侧 · 移动到对侧 · 删除 · 更多.
+ * - Zip mode shows: 提取选中 · 复制 / 提取到对侧.
  * - When clipboard is active (and not selecting), transforms into a clean bottom-right Paste pill.
  */
 @Composable
@@ -82,7 +80,6 @@ fun FloatingSelectionDock(
     var collapsedToBall by remember { mutableStateOf(false) }
     var moreExpanded by remember { mutableStateOf(false) }
 
-    // Reset collapsed/menu state whenever selection exits
     LaunchedEffect(isSelectionMode) {
         if (!isSelectionMode) {
             collapsedToBall = false
@@ -90,7 +87,6 @@ fun FloatingSelectionDock(
         }
     }
 
-    // Back press closes the "More" popup first before exiting selection mode
     BackHandler(enabled = isSelectionMode && moreExpanded) {
         moreExpanded = false
     }
@@ -101,7 +97,6 @@ fun FloatingSelectionDock(
             .padding(horizontal = 14.dp, vertical = 14.dp),
         contentAlignment = Alignment.BottomEnd
     ) {
-        // 1. Selection floating capsule / ball
         AnimatedVisibility(
             visible = isSelectionMode,
             enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),
@@ -111,7 +106,6 @@ fun FloatingSelectionDock(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // "More" pure-text floating menu above the capsule
                 AnimatedVisibility(
                     visible = moreExpanded && !collapsedToBall && moreActions.isNotEmpty(),
                     enter = fadeIn() + scaleIn(initialScale = 0.92f),
@@ -126,7 +120,7 @@ fun FloatingSelectionDock(
                             width = 0.8.dp,
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                         ),
-                        modifier = Modifier.widthIn(min = 164.dp, max = 230.dp)
+                        modifier = Modifier.widthIn(min = 164.dp, max = 240.dp)
                     ) {
                         Column(modifier = Modifier.padding(vertical = 6.dp)) {
                             moreActions.forEachIndexed { idx, action ->
@@ -163,7 +157,6 @@ fun FloatingSelectionDock(
                     }
                 }
 
-                // Collapsible capsule <-> floating ball
                 AnimatedContent(
                     targetState = collapsedToBall,
                     transitionSpec = {
@@ -210,9 +203,13 @@ fun FloatingSelectionDock(
                             ) {
                                 if (isZipMode) {
                                     DockTextAction(
-                                        label = "提取选中",
+                                        label = "提取到同目录",
                                         color = MaterialTheme.colorScheme.primary,
                                         onClick = onExtractZip
+                                    )
+                                    DockTextAction(
+                                        label = if (isDualPane) "提取到对侧" else "复制",
+                                        onClick = onCopy
                                     )
                                 } else {
                                     if (canCopyOrMove) {
@@ -268,7 +265,6 @@ fun FloatingSelectionDock(
             }
         }
 
-        // 2. Floating Paste pill (when not selecting and clipboard is active)
         AnimatedVisibility(
             visible = !isSelectionMode && pasteLabel != null,
             enter = fadeIn() + slideInVertically(initialOffsetY = { it / 2 }),

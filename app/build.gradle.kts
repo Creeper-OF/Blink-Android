@@ -12,8 +12,10 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.8.8"
+        versionCode = 30
+        versionName = "0.8.9"
+
+        resourceConfigurations += listOf("zh", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.MediaScannerConnection
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -19,11 +21,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.io.File
 
 data class PhoneShareState(
     val isRunning: Boolean = false,
     val ip: String = "",
     val port: Int = 52440,
+    val rootPath: String = Environment.getExternalStorageDirectory().absolutePath,
     val readOnly: Boolean = false,
     val requireAuth: Boolean = false,
     val username: String = "blink",
@@ -31,6 +35,7 @@ data class PhoneShareState(
     val error: String? = null
 ) {
     val davUrl: String get() = if (ip.isNotEmpty()) "http://$ip:$port/dav/" else ""
+    val webUrl: String get() = if (ip.isNotEmpty()) "http://$ip:$port/" else ""
 }
 
 object PhoneShareManager {
@@ -38,34 +43,73 @@ object PhoneShareManager {
     val state: StateFlow<PhoneShareState> = _state.asStateFlow()
     private var server: BlinkLocalWebDavServer? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
+    @Suppress("DEPRECATION")
     fun start(
         context: Context,
         port: Int = 52440,
+        rootDir: File = Environment.getExternalStorageDirectory(),
         readOnly: Boolean = false,
         requireAuth: Boolean = false,
         username: String = "blink",
         password: String = ""
     ) {
-        stop(context)
+        val appCtx = context.applicationContext
+        stop(appCtx)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            _state.update {
+                it.copy(
+                    isRunning = false,
+                    error = "未授予“所有文件访问权限”，请先授权后再开启手机共享"
+                )
+            }
+            return
+        }
+
+        val resolvedRoot = rootDir.takeIf { it.exists() && it.isDirectory }
+            ?: Environment.getExternalStorageDirectory()
+        val alias = if (resolvedRoot.absolutePath == Environment.getExternalStorageDirectory().absolutePath) {
+            "Phone"
+        } else {
+            resolvedRoot.name.replace('/', '_').replace('\\', '_').ifBlank { "Phone" }
+        }
+
         val cfg = PhoneShareConfig(
-            rootDir = Environment.getExternalStorageDirectory(),
-            shareAlias = "Phone",
+            rootDir = resolvedRoot,
+            shareAlias = alias,
             deviceName = Build.MODEL.ifBlank { "Blink-Android" },
             port = port,
             readOnly = readOnly,
             requireAuth = requireAuth,
-            username = username,
+            username = username.ifBlank { "blink" },
             password = password,
-            deviceId = LanNetworkUtils.getDeviceId(context)
+            deviceId = LanNetworkUtils.getDeviceId(appCtx),
+            onPathsMutated = { paths ->
+                if (paths.isNotEmpty()) {
+                    runCatching {
+                        MediaScannerConnection.scanFile(appCtx, paths.toTypedArray(), null, null)
+                    }
+                }
+            }
         )
         val srv = BlinkLocalWebDavServer(cfg)
         runCatching { srv.start() }.fold(
             onSuccess = {
                 server = srv
                 runCatching {
-                    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                    multicastLock = wm?.createMulticastLock("blink_phone_share")?.apply {
+                    val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    multicastLock = wm?.createMulticastLock("blink_phone_share_mcast")?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                    val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm?.createWifiLock(lockMode, "blink:phone_share_wifi")?.apply {
                         setReferenceCounted(false)
                         acquire()
                     }
@@ -75,17 +119,19 @@ object PhoneShareManager {
                     isRunning = true,
                     ip = ip,
                     port = port,
+                    rootPath = resolvedRoot.absolutePath,
                     readOnly = readOnly,
                     requireAuth = requireAuth,
-                    username = username,
-                    password = password
+                    username = username.ifBlank { "blink" },
+                    password = password,
+                    error = null
                 )
                 runCatching {
-                    val intent = Intent(context.applicationContext, PhoneShareService::class.java)
+                    val intent = Intent(appCtx, PhoneShareService::class.java)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.applicationContext.startForegroundService(intent)
+                        appCtx.startForegroundService(intent)
                     } else {
-                        context.applicationContext.startService(intent)
+                        appCtx.startService(intent)
                     }
                 }
             },
@@ -100,6 +146,8 @@ object PhoneShareManager {
         server = null
         runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
         multicastLock = null
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
         _state.update { it.copy(isRunning = false, error = null) }
         runCatching {
             context.applicationContext.stopService(Intent(context.applicationContext, PhoneShareService::class.java))
@@ -116,25 +164,31 @@ class PhoneShareService : Service() {
                 "Blink 手机反向共享",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "允许电脑端 Blink 在局域网中发现并挂载手机文件"
+                description = "允许电脑端 Blink 或浏览器在局域网中发现并访问手机文件"
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification())
+        val notif = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
         return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun buildNotification(): Notification {
-        val url = PhoneShareManager.state.value.davUrl.ifEmpty { "局域网 WebDAV 服务" }
+        val st = PhoneShareManager.state.value
+        val url = st.davUrl.ifEmpty { "局域网 WebDAV 服务" }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Blink 手机共享已开启")
-            .setContentText("电脑端 Blink 可直接挂载：$url")
+            .setContentTitle("Blink 手机共享运行中")
+            .setContentText("WebDAV：$url（浏览器可直接打开 ${st.webUrl}）")
             .setOngoing(true)
             .build()
     }

@@ -14,24 +14,22 @@ import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
 import com.creeperof.blink.data.BookmarkStore
 import com.creeperof.blink.data.CacheManager
-import com.creeperof.blink.data.ConflictPolicy
-import com.creeperof.blink.data.RemoteBookmark
-import com.creeperof.blink.data.RemoteSavedRegistry
 import com.creeperof.blink.data.CategoryFolderGroup
+import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.FolderViewPrefs
-import com.creeperof.blink.data.ViewApplyScope
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.LocalFileRepository
+import com.creeperof.blink.data.RemoteBookmark
+import com.creeperof.blink.data.RemoteSavedRegistry
 import com.creeperof.blink.data.SavedPeerStore
 import com.creeperof.blink.data.SortField
 import com.creeperof.blink.data.SortSpec
+import com.creeperof.blink.data.ViewApplyScope
 import com.creeperof.blink.data.ViewLayoutMode
 import com.creeperof.blink.data.WaterfallOrientation
 import com.creeperof.blink.data.ZipArchiveBrowser
 import com.creeperof.blink.data.ZipVirtualEntry
-import com.creeperof.blink.ui.components.BatchRenameEntry
-import com.creeperof.blink.ui.components.RemoteBatchRenameEntry
 import com.creeperof.blink.protocol.BlinkNfsClient
 import com.creeperof.blink.protocol.BlinkRemoteException
 import com.creeperof.blink.protocol.BlinkSftpClient
@@ -43,18 +41,22 @@ import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.service.TransferManager
+import com.creeperof.blink.ui.components.BatchRenameEntry
+import com.creeperof.blink.ui.components.RemoteBatchRenameEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
@@ -118,6 +120,44 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         registerMediaObservers()
         prewarmMediaCategories()
         scanLanPeers()
+        // Keep savedRemoteFiles map synchronized off the UI thread whenever RemoteSavedRegistry mutates
+        viewModelScope.launch(Dispatchers.IO) {
+            RemoteSavedRegistry.version.collectLatest {
+                refreshSavedRemoteMapsOffUiThread()
+            }
+        }
+    }
+
+    private fun computeSavedRemoteMap(peerId: String, entries: List<WebDavEntry>): Map<String, File> {
+        if (entries.isEmpty()) return emptyMap()
+        val app = getApplication<Application>()
+        val result = HashMap<String, File>()
+        for (entry in entries) {
+            if (entry.isDirectory) continue
+            val local = RemoteSavedRegistry.resolveValidLocalFile(app, peerId, entry)
+            if (local != null) {
+                result[entry.remotePath] = local
+            }
+        }
+        return result
+    }
+
+    fun refreshSavedRemoteMapsOffUiThread() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val st = _uiState.value
+            val leftMode = st.leftPane.mode as? PaneMode.RemoteDir
+            if (leftMode != null) {
+                val map = computeSavedRemoteMap(leftMode.peer.id, st.leftPane.remoteEntries)
+                updatePane(PaneId.LEFT) { if (it.mode == leftMode) it.copy(savedRemoteFiles = map) else it }
+            }
+            if (st.isDualPane) {
+                val rightMode = st.rightPane.mode as? PaneMode.RemoteDir
+                if (rightMode != null) {
+                    val map = computeSavedRemoteMap(rightMode.peer.id, st.rightPane.remoteEntries)
+                    updatePane(PaneId.RIGHT) { if (it.mode == rightMode) it.copy(savedRemoteFiles = map) else it }
+                }
+            }
+        }
     }
 
     private fun registerMediaObservers() {
@@ -136,7 +176,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun prewarmMediaCategories() {
         val showHidden = _uiState.value.showHiddenFiles
-        // Stage 1: Highest priority (Images, Videos, Audio, Download) in parallel for instant tap!
         viewModelScope.launch(Dispatchers.IO) {
             listOf(FileCategory.IMAGE, FileCategory.VIDEO, FileCategory.AUDIO).forEach { cat ->
                 launch {
@@ -153,7 +192,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
-        // Stage 2: Secondary categories (Document, APK, Recent) after 200ms so Stage 1 never contends on MediaProvider lock
         viewModelScope.launch(Dispatchers.IO) {
             delay(200L)
             listOf(FileCategory.DOCUMENT, FileCategory.APK, FileCategory.ARCHIVE).forEach { cat ->
@@ -179,7 +217,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setActivePane(id: PaneId) {
         if (_uiState.value.activePane != id) {
-            _uiState.update { it.copy(activePane = id, searchQuery = "") }
+            _uiState.update {
+                it.copy(
+                    activePane = id,
+                    searchQuery = "",
+                    recursiveSearchResults = null,
+                    remoteRecursiveSearchResults = null
+                )
+            }
         }
     }
 
@@ -188,15 +233,19 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             if (!state.isDualPane) {
                 state.copy(
                     isDualPane = true,
-                    rightPane = PaneState(mode = PaneMode.Home),
-                    searchQuery = ""
+                    rightPane = PaneState(mode = PaneMode.Home, viewPrefs = settingsStore.globalViewPrefs()),
+                    searchQuery = "",
+                    recursiveSearchResults = null,
+                    remoteRecursiveSearchResults = null
                 )
             } else {
                 state.copy(
                     isDualPane = false,
                     isDiffMode = false,
                     activePane = PaneId.LEFT,
-                    searchQuery = ""
+                    searchQuery = "",
+                    recursiveSearchResults = null,
+                    remoteRecursiveSearchResults = null
                 )
             }
         }
@@ -330,7 +379,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun swapPanes() {
         _uiState.update { st ->
             if (!st.isDualPane) st
-            else st.copy(leftPane = st.rightPane, rightPane = st.leftPane, searchQuery = "")
+            else st.copy(
+                leftPane = st.rightPane,
+                rightPane = st.leftPane,
+                searchQuery = "",
+                recursiveSearchResults = null,
+                remoteRecursiveSearchResults = null
+            )
         }
     }
 
@@ -364,6 +419,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         updateFocusedPaneViewPrefs(reload = true) { it.copy(sortSpec = spec) }
     }
 
+    private var recursiveSearchJob: Job? = null
+
     fun setSearchQuery(q: String) {
         _uiState.update { it.copy(searchQuery = q) }
         triggerRecursiveSearchIfNeeded()
@@ -381,6 +438,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun triggerRecursiveSearchIfNeeded() {
+        recursiveSearchJob?.cancel()
         val st = _uiState.value
         if (!st.searchRecursive || st.searchQuery.isBlank()) {
             _uiState.update { it.copy(recursiveSearchResults = null, remoteRecursiveSearchResults = null) }
@@ -390,7 +448,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val hidden = st.showHiddenFiles
         when (val mode = st.activePaneState.mode) {
             is PaneMode.LocalDir -> {
-                viewModelScope.launch {
+                recursiveSearchJob = viewModelScope.launch {
+                    delay(220L)
                     val results = localRepo.searchRecursive(File(mode.path), q, showHidden = hidden)
                     if (_uiState.value.searchQuery.trim() == q && _uiState.value.searchRecursive) {
                         _uiState.update { it.copy(recursiveSearchResults = results, remoteRecursiveSearchResults = null) }
@@ -399,7 +458,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is PaneMode.RemoteDir -> {
                 val creds = st.activePaneState.credentials
-                viewModelScope.launch(Dispatchers.IO) {
+                recursiveSearchJob = viewModelScope.launch(Dispatchers.IO) {
+                    delay(250L)
                     val qLower = q.lowercase()
                     val queue = ArrayDeque<String>()
                     queue.add(mode.remotePath)
@@ -527,15 +587,18 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun refreshStorageSpace() {
-        val info = AppSettingsStore.queryStorageSpace(File(internalStoragePath))
-        val extVols = AppSettingsStore.queryExternalVolumes(getApplication())
-        _uiState.update { it.copy(storageSpace = info, externalVolumes = extVols) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = AppSettingsStore.queryStorageSpace(File(internalStoragePath))
+            val extVols = AppSettingsStore.queryExternalVolumes(getApplication())
+            _uiState.update { it.copy(storageSpace = info, externalVolumes = extVols) }
+        }
+        refreshSavedRemoteMapsOffUiThread()
     }
 
     // ---- Navigation ----
 
     fun navigateHome(paneId: PaneId = _uiState.value.activePane) {
-        updatePane(paneId) { PaneState(mode = PaneMode.Home) }
+        updatePane(paneId) { PaneState(mode = PaneMode.Home, viewPrefs = settingsStore.globalViewPrefs()) }
         refreshStorageSpace()
     }
 
@@ -586,15 +649,24 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         if (selected.isEmpty()) return
         val zipFile = File(mode.zipPath)
         val destDir = File(zipFile.parentFile ?: File(internalStoragePath), zipFile.nameWithoutExtension)
-        viewModelScope.launch {
-            runCatching { ZipArchiveBrowser.extractSelectedEntries(zipFile, selected, destDir) }.fold(
-                onSuccess = { count ->
-                    clearSelection(paneId)
-                    showMessage("已提取 $count 个文件到 ${destDir.name}/")
-                },
-                onFailure = { showMessage(it.message ?: "提取失败") }
-            )
-        }
+        clearSelection(paneId)
+        TransferManager.enqueueLocalOperation(
+            context = getApplication(),
+            title = "提取 ${zipFile.name} (${selected.size}项)",
+            destinationLabel = "已提取到 ${destDir.name}/",
+            block = { _ ->
+                ZipArchiveBrowser.extractSelectedEntries(zipFile, selected, destDir)
+            },
+            onFinished = { res ->
+                res.fold(
+                    onSuccess = {
+                        invalidateMediaCaches()
+                        showMessage("已提取选中内容到 ${destDir.name}/")
+                    },
+                    onFailure = { showMessage(it.message ?: "提取失败") }
+                )
+            }
+        )
     }
 
     fun openCategory(category: FileCategory, paneId: PaneId = _uiState.value.activePane) {
@@ -619,12 +691,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val pane = state.pane(paneId)
         val group = pane.categoryGroups.firstOrNull { it.folderPath == folderPath }
         val category = (pane.mode as? PaneMode.LocalCategory)?.category
+        val folderScopeKey = if (category != null) "cat:${category.name}|$folderPath" else pane.viewScopeKey
+        val resolvedPrefs = settingsStore.resolveViewPrefs(folderScopeKey)
 
         if (group != null && group.items.isNotEmpty()) {
             updatePane(paneId) {
                 it.copy(
                     openedCategoryFolderPath = folderPath,
-                    localItems = LocalFileRepository.sortItems(group.items, pane.viewPrefs.sortSpec),
+                    viewPrefs = resolvedPrefs,
+                    localItems = LocalFileRepository.sortItems(group.items, resolvedPrefs.sortSpec),
                     isLoading = false,
                     selectedKeys = emptySet()
                 )
@@ -632,10 +707,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        // Fast on-demand MediaStore single-bucket query
         updatePane(paneId) {
             it.copy(
                 openedCategoryFolderPath = folderPath,
+                viewPrefs = resolvedPrefs,
                 localItems = emptyList(),
                 isLoading = true,
                 selectedKeys = emptySet(),
@@ -649,7 +724,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         category = category,
                         bucketId = group?.bucketId,
                         folderPath = folderPath,
-                        sortSpec = state.sortSpec
+                        sortSpec = resolvedPrefs.sortSpec,
+                        showHidden = state.showHiddenFiles
                     )
                 }
                 res.fold(
@@ -670,13 +746,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openRemoteHub(paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
-        updatePane(paneId) { PaneState(mode = PaneMode.RemoteHub) }
+        updatePane(paneId) { PaneState(mode = PaneMode.RemoteHub, viewPrefs = settingsStore.globalViewPrefs()) }
         scanLanPeers()
     }
 
     fun openCloudPlaceholder(paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
-        updatePane(paneId) { PaneState(mode = PaneMode.CloudPlaceholder) }
+        updatePane(paneId) { PaneState(mode = PaneMode.CloudPlaceholder, viewPrefs = settingsStore.globalViewPrefs()) }
     }
 
     fun openRemotePeer(peer: LanPeer, remotePath: String = "/", paneId: PaneId = _uiState.value.activePane, fromHub: Boolean = false) {
@@ -698,12 +774,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         refreshPane(paneId)
     }
 
-    /**
-     * Exact File Manager+ / MT hybrid Back/Up navigation:
-     * - LocalDir: /storage/emulated/0 -> /storage/emulated -> /storage -> / -> Home
-     * - RemoteDir: /a/b -> /a -> / -> Home (never exits app!)
-     * - LocalCategory: inside folder -> category groups -> Home
-     */
     fun stepUp(paneId: PaneId = _uiState.value.activePane): Boolean {
         val pane = _uiState.value.pane(paneId)
         if (pane.isSelectionMode) {
@@ -741,7 +811,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is PaneMode.LocalCategory -> {
                 if (pane.openedCategoryFolderPath != null) {
-                    updatePane(paneId) { it.copy(openedCategoryFolderPath = null, selectedKeys = emptySet()) }
+                    val catKey = "cat:${mode.category.name}"
+                    updatePane(paneId) {
+                        it.copy(
+                            openedCategoryFolderPath = null,
+                            viewPrefs = settingsStore.resolveViewPrefs(catKey),
+                            selectedKeys = emptySet()
+                        )
+                    }
                     refreshPane(paneId)
                 } else {
                     navigateHome(paneId)
@@ -785,7 +862,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 val panePrefs = pane.viewPrefs
                 val isFastIndexedGroupable = mode.category != FileCategory.RECENT &&
                     mode.category != FileCategory.DOWNLOAD
-                val isFastMedia = true
                 val openedFolder = pane.openedCategoryFolderPath
 
                 if (isFastIndexedGroupable && panePrefs.categoryGrouped && openedFolder == null) {
@@ -813,7 +889,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                                     rootDir = File(internalStoragePath),
                                     category = mode.category,
                                     showHidden = false,
-                                    sortSpec = state.sortSpec
+                                    sortSpec = panePrefs.sortSpec
                                 )
                                 LocalFileRepository.groupByParentFolder(fallback)
                             }
@@ -842,7 +918,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     if (group != null && group.items.isNotEmpty()) {
                         updatePane(paneId) {
                             it.copy(
-                                localItems = LocalFileRepository.sortItems(group.items, state.sortSpec),
+                                localItems = LocalFileRepository.sortItems(group.items, panePrefs.sortSpec),
                                 isLoading = false,
                                 error = null,
                                 selectedKeys = emptySet()
@@ -897,7 +973,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     val effectiveSort = if (!panePrefs.categoryGrouped && mode.category == FileCategory.RECENT) {
                         SortSpec(SortField.TIME, ascending = false)
                     } else {
-                        state.sortSpec
+                        panePrefs.sortSpec
                     }
                     val res = runCatching {
                         localRepo.scanByCategory(
@@ -909,15 +985,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     res.fold(
                         onSuccess = { list ->
-                            if (isFastMedia) {
-                                mediaFlatCache[mode.category] = list
-                            }
+                            mediaFlatCache[mode.category] = list
                             val groups = LocalFileRepository.groupByParentFolder(list)
                             val curOpened = _uiState.value.pane(paneId).openedCategoryFolderPath
                             val visibleList = if (curOpened != null) {
                                 LocalFileRepository.sortItems(
                                     groups.firstOrNull { it.folderPath == curOpened }?.items.orEmpty(),
-                                    state.sortSpec
+                                    panePrefs.sortSpec
                                 )
                             } else {
                                 list
@@ -966,19 +1040,26 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 val cached = remoteDirCache[cacheKey]
                 val hasFreshCache = cached != null && (System.currentTimeMillis() - cached.first) <= 30_000L
                 if (hasFreshCache) {
-                    updatePane(paneId) {
-                        it.copy(
-                            remoteEntries = filterAndSortRemoteEntries(cached!!.second, pane.viewPrefs),
-                            isLoading = false,
-                            error = null,
-                            needsAuth = false
-                        )
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val sorted = filterAndSortRemoteEntries(cached!!.second, pane.viewPrefs)
+                        val savedMap = computeSavedRemoteMap(mode.peer.id, sorted)
+                        updatePane(paneId) {
+                            if (it.mode == mode) {
+                                it.copy(
+                                    remoteEntries = sorted,
+                                    savedRemoteFiles = savedMap,
+                                    isLoading = false,
+                                    error = null,
+                                    needsAuth = false
+                                )
+                            } else it
+                        }
                     }
                 } else if (!silent || pane.remoteEntries.isEmpty()) {
                     updatePane(paneId) { it.copy(isLoading = true, error = null, needsAuth = false) }
                 }
 
-                viewModelScope.launch {
+                viewModelScope.launch(Dispatchers.IO) {
                     val creds = _uiState.value.pane(paneId).credentials
                     val res = runCatching {
                         withTimeout(15_000L) {
@@ -994,10 +1075,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         onSuccess = { list ->
                             if (creds != null) peerStore.saveCredentials(mode.peer.id, creds)
                             remoteDirCache[cacheKey] = System.currentTimeMillis() to list
+                            val curPrefs = _uiState.value.pane(paneId).viewPrefs
+                            val sorted = filterAndSortRemoteEntries(list, curPrefs)
+                            val savedMap = computeSavedRemoteMap(mode.peer.id, sorted)
                             updatePane(paneId) {
                                 if (it.mode == mode) {
                                     it.copy(
-                                        remoteEntries = filterAndSortRemoteEntries(list, it.viewPrefs),
+                                        remoteEntries = sorted,
+                                        savedRemoteFiles = savedMap,
                                         isLoading = false,
                                         error = null,
                                         selectedKeys = emptySet()
@@ -1191,7 +1276,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-
     fun batchRenameRemoteEntries(plan: List<RemoteBatchRenameEntry>, paneId: PaneId = _uiState.value.activePane) {
         val pane = _uiState.value.pane(paneId)
         val mode = pane.mode as? PaneMode.RemoteDir ?: return
@@ -1219,6 +1303,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
     }
+
     fun createFolderInActivePane(name: String) {
         val paneId = _uiState.value.activePane
         val pane = _uiState.value.pane(paneId)
@@ -1289,14 +1374,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 viewModelScope.launch {
                     runCatching {
                         val tmpDir = File(getApplication<Application>().cacheDir, "blink_new_file").apply { mkdirs() }
-                        val tmpFile = File(tmpDir, clean)
+                        val tmpFile = File(tmpDir, "empty.tmp")
                         try {
                             tmpFile.writeBytes(ByteArray(0))
                             when (mode.peer.protocol) {
-                                RemoteProtocol.WEBDAV -> webDavClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials)
-                                RemoteProtocol.SFTP -> sftpClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials)
-                                RemoteProtocol.SMB -> smbClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials)
-                                RemoteProtocol.NFS -> nfsClient.uploadFile(mode.peer, mode.remotePath, tmpFile)
+                                RemoteProtocol.WEBDAV -> webDavClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials, remoteFileName = clean)
+                                RemoteProtocol.SFTP -> sftpClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials, remoteFileName = clean)
+                                RemoteProtocol.SMB -> smbClient.uploadFile(mode.peer, mode.remotePath, tmpFile, pane.credentials, remoteFileName = clean)
+                                RemoteProtocol.NFS -> nfsClient.uploadFile(mode.peer, mode.remotePath, tmpFile, remoteFileName = clean)
                             }
                         } finally {
                             tmpFile.delete()
@@ -1325,7 +1410,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     updatePane(paneId) { pane ->
                         val replaced = pane.localItems.map { if (it.path == oldPath) updatedItem else it }
                         pane.copy(
-                            localItems = LocalFileRepository.sortItems(replaced, _uiState.value.sortSpec),
+                            localItems = LocalFileRepository.sortItems(replaced, pane.viewPrefs.sortSpec),
                             selectedKeys = pane.selectedKeys - oldPath
                         )
                     }
@@ -1357,7 +1442,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                             if (it.remotePath == entry.remotePath) it.copy(name = cleanName, remotePath = newRemotePath) else it
                         }
                         cur.copy(
-                            remoteEntries = sortRemoteEntries(updated, _uiState.value.sortSpec),
+                            remoteEntries = sortRemoteEntries(updated, cur.viewPrefs.sortSpec),
                             selectedKeys = cur.selectedKeys - entry.remotePath
                         )
                     }
@@ -1376,10 +1461,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         subDir: String = "blink_remote_preview"
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val cacheRoot = File(getApplication<Application>().cacheDir, subDir).apply { mkdirs() }
-            val safeKey = "${peer.id}_${entry.remotePath}".hashCode().toUInt().toString(16)
+            val app = getApplication<Application>()
+            val cacheRoot = File(app.cacheDir, subDir).apply { mkdirs() }
+            val safeKey = "${peer.id}_${entry.remotePath}_${entry.lastModified}".hashCode().toUInt().toString(16)
             val destFile = File(cacheRoot, "${safeKey}_${entry.name}")
             if (subDir == "blink_remote_preview" && destFile.exists() && entry.sizeBytes > 0L && destFile.length() == entry.sizeBytes) {
+                destFile.setLastModified(System.currentTimeMillis())
                 return@runCatching destFile
             }
             when (peer.protocol) {
@@ -1388,10 +1475,43 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 RemoteProtocol.SMB -> smbClient.downloadFile(peer, entry.remotePath, destFile, credentials)
                 RemoteProtocol.NFS -> nfsClient.downloadFile(peer, entry.remotePath, destFile)
             }
+            if (subDir == "blink_remote_preview") {
+                viewModelScope.launch(Dispatchers.IO) { CacheManager.enforceLruLimit(app) }
+            }
             destFile
         }
     }
 
+    /**
+     * Direct auto-save for small remote images (`<= 20 MB`) into `Download/Blink/` with instant
+     * `RemoteSavedRegistry` registration so the bottom-right saved badge lights up immediately
+     * and subsequent opens are 0ms zero-network!
+     */
+    suspend fun downloadSmallRemoteFileToLocalSaved(
+        peer: LanPeer,
+        entry: WebDavEntry,
+        credentials: PeerCredentials?
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val app = getApplication<Application>()
+            RemoteSavedRegistry.resolveValidLocalFile(app, peer.id, entry)?.let { return@runCatching it }
+            val destDir = defaultBlinkDownloadDir().apply { mkdirs() }
+            val destFile = resolveUniqueLocalFile(destDir, entry.name)
+            when (peer.protocol) {
+                RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, entry.remotePath, destFile, credentials)
+                RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, entry.remotePath, destFile, credentials)
+                RemoteProtocol.SMB -> smbClient.downloadFile(peer, entry.remotePath, destFile, credentials)
+                RemoteProtocol.NFS -> nfsClient.downloadFile(peer, entry.remotePath, destFile)
+            }
+            RemoteSavedRegistry.recordSaved(app, peer.id, entry, destFile)
+            invalidateMediaCaches()
+            destFile
+        }
+    }
+
+    /**
+     * Zero-double-copy upload of edited remote text files straight from `localFile` to `remoteFileName`!
+     */
     suspend fun uploadCachedFileToRemote(
         peer: LanPeer,
         remoteParentDir: String,
@@ -1400,20 +1520,41 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         credentials: PeerCredentials?
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val uploadFile = if (localFile.name == remoteFileName) {
-                localFile
-            } else {
-                val staged = File(localFile.parentFile, remoteFileName)
-                localFile.copyTo(staged, overwrite = true)
-                staged
-            }
             when (peer.protocol) {
-                RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteParentDir, uploadFile, credentials)
-                RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteParentDir, uploadFile, credentials)
-                RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteParentDir, uploadFile, credentials)
-                RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteParentDir, uploadFile)
+                RemoteProtocol.WEBDAV -> webDavClient.uploadFile(peer, remoteParentDir, localFile, credentials, remoteFileName = remoteFileName)
+                RemoteProtocol.SFTP -> sftpClient.uploadFile(peer, remoteParentDir, localFile, credentials, remoteFileName = remoteFileName)
+                RemoteProtocol.SMB -> smbClient.uploadFile(peer, remoteParentDir, localFile, credentials, remoteFileName = remoteFileName)
+                RemoteProtocol.NFS -> nfsClient.uploadFile(peer, remoteParentDir, localFile, remoteFileName = remoteFileName)
             }
             invalidateRemoteCache(peer.id)
+        }
+    }
+
+    fun deleteRemoteSingleEntry(peer: LanPeer, entry: WebDavEntry, credentials: PeerCredentials?) {
+        viewModelScope.launch {
+            runCatching {
+                when (peer.protocol) {
+                    RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(peer, entry.remotePath, credentials)
+                    RemoteProtocol.SFTP -> sftpClient.deleteEntry(peer, entry.remotePath, entry.isDirectory, credentials)
+                    RemoteProtocol.SMB -> smbClient.deleteEntry(peer, entry.remotePath, entry.isDirectory, credentials)
+                    RemoteProtocol.NFS -> nfsClient.deleteEntry(peer, entry.remotePath, entry.isDirectory)
+                }
+            }.fold(
+                onSuccess = {
+                    invalidateRemoteCache(peer.id)
+                    val paneId = _uiState.value.activePane
+                    updatePane(paneId) { cur ->
+                        cur.copy(
+                            remoteEntries = cur.remoteEntries.filterNot { it.remotePath == entry.remotePath },
+                            savedRemoteFiles = cur.savedRemoteFiles - entry.remotePath,
+                            selectedKeys = cur.selectedKeys - entry.remotePath
+                        )
+                    }
+                    showMessage("已删除远端文件：${entry.name}")
+                    refreshPane(paneId, silent = true)
+                },
+                onFailure = { showMessage(it.message ?: "远端删除失败") }
+            )
         }
     }
 
@@ -1465,6 +1606,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         updatePane(paneId) { cur ->
                             cur.copy(
                                 remoteEntries = cur.remoteEntries.filterNot { it.remotePath in removedPaths },
+                                savedRemoteFiles = cur.savedRemoteFiles - removedPaths,
                                 selectedKeys = cur.selectedKeys - removedPaths
                             )
                         }
@@ -1484,32 +1626,51 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val targets = pane.localItems.filter { it.path in pane.selectedKeys }.map { it.file }
         if (targets.isEmpty()) return
         val finalName = if (archiveName.lowercase().endsWith(".zip")) archiveName else "$archiveName.zip"
-        viewModelScope.launch {
-            runCatching { localRepo.zipFiles(targets, File(dirPath, finalName)) }.fold(
-                onSuccess = {
-                    showMessage("已压缩为 $finalName")
-                    refreshPane(paneId, silent = true)
-                },
-                onFailure = { showMessage(it.message ?: "压缩失败") }
-            )
-        }
+        clearSelection(paneId)
+        TransferManager.enqueueLocalOperation(
+            context = getApplication(),
+            title = "正在压缩 $finalName",
+            destinationLabel = "已压缩为 $finalName",
+            block = { onProgress ->
+                localRepo.zipFiles(targets, File(dirPath, finalName), onProgress)
+            },
+            onFinished = { res ->
+                res.fold(
+                    onSuccess = {
+                        invalidateMediaCaches()
+                        showMessage("已压缩为 $finalName")
+                        refreshPane(paneId, silent = true)
+                    },
+                    onFailure = { showMessage(it.message ?: "压缩失败") }
+                )
+            }
+        )
     }
 
     fun unzipLocalFile(zipFile: File, paneId: PaneId = _uiState.value.activePane) {
         val destDir = File(zipFile.parentFile ?: File(internalStoragePath), zipFile.nameWithoutExtension)
-        viewModelScope.launch {
-            runCatching { localRepo.unzipFile(zipFile, destDir) }.fold(
-                onSuccess = {
-                    invalidateMediaCaches()
-                    showMessage("已解压到 ${destDir.name}")
-                    refreshPane(paneId, silent = true)
-                },
-                onFailure = { showMessage(it.message ?: "解压失败") }
-            )
-        }
+        clearSelection(paneId)
+        TransferManager.enqueueLocalOperation(
+            context = getApplication(),
+            title = "正在解压 ${zipFile.name}",
+            destinationLabel = "已解压到 ${destDir.name}/",
+            block = { onProgress ->
+                localRepo.unzipFile(zipFile, destDir, onProgress)
+            },
+            onFinished = { res ->
+                res.fold(
+                    onSuccess = {
+                        invalidateMediaCaches()
+                        showMessage("已解压到 ${destDir.name}")
+                        refreshPane(paneId, silent = true)
+                    },
+                    onFailure = { showMessage(it.message ?: "解压失败") }
+                )
+            }
+        )
     }
 
-    // ---- Unified Local & Remote Clipboard ----
+    // ---- Unified Local, Remote & ZIP Clipboard ----
 
     fun startClipboard(op: ClipboardOp) {
         val paneId = _uiState.value.activePane
@@ -1522,6 +1683,21 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         clipboard = PendingClipboard(files = files, op = op),
                         message = "已${if (op == ClipboardOp.COPY) "复制" else "剪切"} ${files.size} 项，可粘贴到本地或远端目录"
+                    )
+                }
+                clearSelection(paneId)
+            }
+            is PaneMode.LocalZip -> {
+                val entries = pane.selectedKeys
+                if (entries.isEmpty()) return
+                _uiState.update {
+                    it.copy(
+                        clipboard = PendingClipboard(
+                            op = ClipboardOp.COPY,
+                            zipSourcePath = mode.zipPath,
+                            zipEntryPaths = entries
+                        ),
+                        message = "已复制压缩包内 ${entries.size} 项，可粘贴提取到任意本地或远端目录"
                     )
                 }
                 clearSelection(paneId)
@@ -1552,6 +1728,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun findClipboardConflictsInActivePane(): List<String> {
         val clip = _uiState.value.clipboard ?: return emptyList()
+        if (clip.isZip) return emptyList()
         val pane = _uiState.value.activePaneState
         val srcNames = if (clip.isRemote) {
             clip.remoteEntries.map { it.name }
@@ -1580,74 +1757,106 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         when (val destMode = pane.mode) {
             is PaneMode.LocalDir -> {
                 val destDir = File(destMode.path)
-                if (!clip.isRemote) {
-                    // Local -> Local
-                    viewModelScope.launch {
-                        runCatching {
-                            when (clip.op) {
-                                ClipboardOp.COPY -> localRepo.copyFiles(clip.files, destDir, conflictPolicy)
-                                ClipboardOp.MOVE -> localRepo.moveFiles(clip.files, destDir, conflictPolicy)
-                            }
-                        }.fold(
-                            onSuccess = {
-                                invalidateMediaCaches()
-                                _uiState.update { it.copy(clipboard = null, message = if (clip.op == ClipboardOp.COPY) "复制完成" else "移动完成") }
-                                refreshPane(paneId, silent = true)
+                when {
+                    clip.isZip -> {
+                        val zipFile = File(clip.zipSourcePath!!)
+                        _uiState.update { it.copy(clipboard = null) }
+                        TransferManager.enqueueLocalOperation(
+                            context = app,
+                            title = "提取 ${zipFile.name} (${clip.zipEntryPaths.size}项)",
+                            destinationLabel = "已提取到 ${destDir.name}",
+                            block = { _ ->
+                                ZipArchiveBrowser.extractSelectedEntries(zipFile, clip.zipEntryPaths, destDir)
                             },
-                            onFailure = { showMessage(it.message ?: "粘贴失败") }
+                            onFinished = { res ->
+                                res.fold(
+                                    onSuccess = {
+                                        invalidateMediaCaches()
+                                        showMessage("已提取压缩包内容到 ${destDir.name}")
+                                        refreshPane(paneId, silent = true)
+                                    },
+                                    onFailure = { showMessage(it.message ?: "提取失败") }
+                                )
+                            }
                         )
                     }
-                } else {
-                    // Remote -> Local
-                    val srcPeer = clip.remotePeer ?: return
-                    val srcCreds = clip.remoteCredentials
-                    _uiState.update { it.copy(clipboard = null, message = "开始从远端${if (clip.op == ClipboardOp.MOVE) "移动" else "复制"} ${clip.remoteEntries.size} 项到本地") }
-                    for (entry in clip.remoteEntries) {
-                        val onDone: (Result<File>) -> Unit = { res ->
-                            val savedFile = res.getOrNull()
-                            if (savedFile != null) {
-                                if (!entry.isDirectory && clip.op == ClipboardOp.COPY) {
-                                    RemoteSavedRegistry.recordSaved(app, srcPeer.id, entry, savedFile)
-                                }
-                                invalidateMediaCaches()
-                                if (clip.op == ClipboardOp.MOVE) {
-                                    viewModelScope.launch {
-                                        runCatching {
-                                            when (srcPeer.protocol) {
-                                                RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(srcPeer, entry.remotePath, srcCreds)
-                                                RemoteProtocol.SFTP -> sftpClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
-                                                RemoteProtocol.SMB -> smbClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
-                                                RemoteProtocol.NFS -> nfsClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory)
-                                            }
+                    !clip.isRemote -> {
+                        val isMove = clip.op == ClipboardOp.MOVE
+                        _uiState.update { it.copy(clipboard = null) }
+                        TransferManager.enqueueLocalOperation(
+                            context = app,
+                            title = "${if (isMove) "移动" else "复制"} ${clip.files.size} 项",
+                            destinationLabel = "已${if (isMove) "移动" else "复制"}到 ${destDir.name}",
+                            block = { onProgress ->
+                                if (isMove) localRepo.moveFiles(clip.files, destDir, conflictPolicy, onProgress)
+                                else localRepo.copyFiles(clip.files, destDir, conflictPolicy, onProgress)
+                            },
+                            onFinished = { res ->
+                                res.fold(
+                                    onSuccess = {
+                                        if (isMove) {
+                                            RemoteSavedRegistry.purgeDeletedLocalPaths(app, clip.files.map { it.absolutePath })
                                         }
-                                        invalidateRemoteCache(srcPeer.id)
-                                    }
-                                }
-                                refreshPane(paneId, silent = true)
+                                        invalidateMediaCaches()
+                                        showMessage(if (isMove) "移动完成" else "复制完成")
+                                        refreshPane(paneId, silent = true)
+                                    },
+                                    onFailure = { showMessage(it.message ?: "粘贴失败") }
+                                )
                             }
-                        }
-                        if (entry.isDirectory) {
-                            TransferManager.enqueueDownloadDirectory(
-                                context = app,
-                                peer = srcPeer,
-                                remoteDirPath = entry.remotePath,
-                                folderName = entry.name,
-                                destParentDir = destDir,
-                                credentials = srcCreds,
-                                conflictPolicy = conflictPolicy,
-                                onFinished = onDone
-                            )
-                        } else {
-                            TransferManager.enqueueDownload(
-                                context = app,
-                                peer = srcPeer,
-                                remotePath = entry.remotePath,
-                                fileName = entry.name,
-                                destFile = File(destDir, entry.name),
-                                credentials = srcCreds,
-                                conflictPolicy = conflictPolicy,
-                                onFinished = onDone
-                            )
+                        )
+                    }
+                    else -> {
+                        val srcPeer = clip.remotePeer ?: return
+                        val srcCreds = clip.remoteCredentials
+                        _uiState.update { it.copy(clipboard = null, message = "开始从远端${if (clip.op == ClipboardOp.MOVE) "移动" else "复制"} ${clip.remoteEntries.size} 项到本地") }
+                        for (entry in clip.remoteEntries) {
+                            val onDone: (Result<File>) -> Unit = { res ->
+                                val savedFile = res.getOrNull()
+                                if (savedFile != null) {
+                                    invalidateMediaCaches()
+                                    if (clip.op == ClipboardOp.MOVE) {
+                                        viewModelScope.launch {
+                                            runCatching {
+                                                when (srcPeer.protocol) {
+                                                    RemoteProtocol.WEBDAV -> webDavClient.deleteEntry(srcPeer, entry.remotePath, srcCreds)
+                                                    RemoteProtocol.SFTP -> sftpClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
+                                                    RemoteProtocol.SMB -> smbClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
+                                                    RemoteProtocol.NFS -> nfsClient.deleteEntry(srcPeer, entry.remotePath, entry.isDirectory)
+                                                }
+                                            }
+                                            invalidateRemoteCache(srcPeer.id)
+                                        }
+                                    }
+                                    refreshPane(paneId, silent = true)
+                                }
+                            }
+                            if (entry.isDirectory) {
+                                TransferManager.enqueueDownloadDirectory(
+                                    context = app,
+                                    peer = srcPeer,
+                                    remoteDirPath = entry.remotePath,
+                                    folderName = entry.name,
+                                    destParentDir = destDir,
+                                    credentials = srcCreds,
+                                    conflictPolicy = conflictPolicy,
+                                    recordSavedRegistry = clip.op == ClipboardOp.COPY,
+                                    onFinished = onDone
+                                )
+                            } else {
+                                TransferManager.enqueueDownload(
+                                    context = app,
+                                    peer = srcPeer,
+                                    remotePath = entry.remotePath,
+                                    fileName = entry.name,
+                                    destFile = File(destDir, entry.name),
+                                    credentials = srcCreds,
+                                    conflictPolicy = conflictPolicy,
+                                    remoteEntrySnapshot = entry,
+                                    recordSavedRegistry = clip.op == ClipboardOp.COPY,
+                                    onFinished = onDone
+                                )
+                            }
                         }
                     }
                 }
@@ -1658,71 +1867,104 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     showMessage("请先进入电脑端具体共享目录再粘贴")
                     return
                 }
-                if (!clip.isRemote) {
-                    // Local -> Remote
-                    _uiState.update { it.copy(clipboard = null, message = "开始${if (clip.op == ClipboardOp.MOVE) "移动" else "上传"} ${clip.files.size} 项到远端") }
-                    for (file in clip.files) {
-                        val onDone: (Result<Unit>) -> Unit = { res ->
-                            if (res.isSuccess) {
-                                if (clip.op == ClipboardOp.MOVE) {
-                                    viewModelScope.launch(Dispatchers.IO) {
-                                        runCatching {
-                                            if (file.isDirectory) file.deleteRecursively() else file.delete()
+                when {
+                    clip.isZip -> {
+                        val zipFile = File(clip.zipSourcePath!!)
+                        _uiState.update { it.copy(clipboard = null, message = "正在从压缩包提取并上传到远端...") }
+                        viewModelScope.launch(Dispatchers.IO) {
+                            val relayDir = File(app.cacheDir, "blink_relay_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+                            runCatching {
+                                ZipArchiveBrowser.extractSelectedEntries(zipFile, clip.zipEntryPaths, relayDir)
+                                val extractedChildren = relayDir.listFiles().orEmpty().toList()
+                                if (extractedChildren.isEmpty()) return@runCatching
+                                var remaining = extractedChildren.size
+                                for (child in extractedChildren) {
+                                    val doneCallback: (Result<Unit>) -> Unit = {
+                                        synchronized(relayDir) {
+                                            remaining--
+                                            if (remaining <= 0) relayDir.deleteRecursively()
                                         }
-                                        invalidateMediaCaches()
+                                        invalidateRemoteCache(destMode.peer.id)
+                                        refreshPane(paneId, silent = true)
+                                    }
+                                    if (child.isDirectory) {
+                                        TransferManager.enqueueUploadDirectory(app, destMode.peer, destMode.remotePath, child, pane.credentials, conflictPolicy, doneCallback)
+                                    } else {
+                                        TransferManager.enqueueUpload(app, destMode.peer, destMode.remotePath, child, pane.credentials, conflictPolicy, onFinished = doneCallback)
                                     }
                                 }
-                                invalidateRemoteCache(destMode.peer.id)
-                                refreshPane(paneId, silent = true)
+                            }.onFailure {
+                                relayDir.deleteRecursively()
+                                showMessage(it.message ?: "提取上传失败")
                             }
                         }
-                        if (file.isDirectory) {
-                            TransferManager.enqueueUploadDirectory(
-                                context = app,
-                                peer = destMode.peer,
-                                remoteParentDirPath = destMode.remotePath,
-                                localDir = file,
-                                credentials = pane.credentials,
-                                conflictPolicy = conflictPolicy,
-                                onFinished = onDone
-                            )
-                        } else {
-                            TransferManager.enqueueUpload(
-                                context = app,
-                                peer = destMode.peer,
-                                remoteDirPath = destMode.remotePath,
-                                localFile = file,
-                                credentials = pane.credentials,
-                                conflictPolicy = conflictPolicy,
-                                onFinished = onDone
-                            )
+                    }
+                    !clip.isRemote -> {
+                        _uiState.update { it.copy(clipboard = null, message = "开始${if (clip.op == ClipboardOp.MOVE) "移动" else "上传"} ${clip.files.size} 项到远端") }
+                        for (file in clip.files) {
+                            val onDone: (Result<Unit>) -> Unit = { res ->
+                                if (res.isSuccess) {
+                                    if (clip.op == ClipboardOp.MOVE) {
+                                        viewModelScope.launch(Dispatchers.IO) {
+                                            runCatching {
+                                                if (file.isDirectory) file.deleteRecursively() else file.delete()
+                                            }
+                                            RemoteSavedRegistry.purgeDeletedLocalPaths(app, listOf(file.absolutePath))
+                                            invalidateMediaCaches()
+                                        }
+                                    }
+                                    invalidateRemoteCache(destMode.peer.id)
+                                    refreshPane(paneId, silent = true)
+                                }
+                            }
+                            if (file.isDirectory) {
+                                TransferManager.enqueueUploadDirectory(
+                                    context = app,
+                                    peer = destMode.peer,
+                                    remoteParentDirPath = destMode.remotePath,
+                                    localDir = file,
+                                    credentials = pane.credentials,
+                                    conflictPolicy = conflictPolicy,
+                                    onFinished = onDone
+                                )
+                            } else {
+                                TransferManager.enqueueUpload(
+                                    context = app,
+                                    peer = destMode.peer,
+                                    remoteDirPath = destMode.remotePath,
+                                    localFile = file,
+                                    credentials = pane.credentials,
+                                    conflictPolicy = conflictPolicy,
+                                    onFinished = onDone
+                                )
+                            }
                         }
                     }
-                } else {
-                    // Remote -> Remote
-                    val srcPeer = clip.remotePeer ?: return
-                    val isMove = clip.op == ClipboardOp.MOVE
-                    _uiState.update { it.copy(clipboard = null, message = "正在远端${if (isMove) "移动" else "复制"} ${clip.remoteEntries.size} 项...") }
-                    TransferManager.enqueueRemoteToRemote(
-                        context = app,
-                        srcPeer = srcPeer,
-                        srcCreds = clip.remoteCredentials,
-                        entries = clip.remoteEntries,
-                        destPeer = destMode.peer,
-                        destDirPath = destMode.remotePath,
-                        destCreds = pane.credentials,
-                        isMove = isMove,
-                        conflictPolicy = conflictPolicy,
-                        onFinished = { res ->
-                            invalidateRemoteCache(srcPeer.id)
-                            invalidateRemoteCache(destMode.peer.id)
-                            refreshPane(paneId, silent = true)
-                            res.fold(
-                                onSuccess = { count -> showMessage("远端${if (isMove) "移动" else "复制"}完成（$count 项）") },
-                                onFailure = { showMessage(it.message ?: "远端粘贴失败") }
-                            )
-                        }
-                    )
+                    else -> {
+                        val srcPeer = clip.remotePeer ?: return
+                        val isMove = clip.op == ClipboardOp.MOVE
+                        _uiState.update { it.copy(clipboard = null, message = "正在远端${if (isMove) "移动" else "复制"} ${clip.remoteEntries.size} 项...") }
+                        TransferManager.enqueueRemoteToRemote(
+                            context = app,
+                            srcPeer = srcPeer,
+                            srcCreds = clip.remoteCredentials,
+                            entries = clip.remoteEntries,
+                            destPeer = destMode.peer,
+                            destDirPath = destMode.remotePath,
+                            destCreds = pane.credentials,
+                            isMove = isMove,
+                            conflictPolicy = conflictPolicy,
+                            onFinished = { res ->
+                                invalidateRemoteCache(srcPeer.id)
+                                invalidateRemoteCache(destMode.peer.id)
+                                refreshPane(paneId, silent = true)
+                                res.fold(
+                                    onSuccess = { count -> showMessage("远端${if (isMove) "移动" else "复制"}完成（$count 项）") },
+                                    onFailure = { showMessage(it.message ?: "远端粘贴失败") }
+                                )
+                            }
+                        )
+                    }
                 }
             }
 
@@ -1735,52 +1977,103 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         entry: WebDavEntry,
         credentials: PeerCredentials?
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cacheRoot = File(getApplication<Application>().cacheDir, "blink_remote_preview").apply { mkdirs() }
-            val safeKey = "${peer.id}_${entry.remotePath}_${entry.lastModified}".hashCode().toUInt().toString(16)
-            val dest = File(cacheRoot, "${safeKey}_${entry.name}")
-            if (!dest.exists() || (entry.sizeBytes > 0L && dest.length() != entry.sizeBytes)) {
-                when (peer.protocol) {
-                    RemoteProtocol.WEBDAV -> webDavClient.downloadFile(peer, entry.remotePath, dest, credentials)
-                    RemoteProtocol.SFTP -> sftpClient.downloadFile(peer, entry.remotePath, dest, credentials)
-                    RemoteProtocol.SMB -> smbClient.downloadFile(peer, entry.remotePath, dest, credentials)
-                    RemoteProtocol.NFS -> nfsClient.downloadFile(peer, entry.remotePath, dest)
-                }
+        val app = getApplication<Application>()
+        RemoteSavedRegistry.resolveValidLocalFile(app, peer.id, entry)?.let { return@withContext Result.success(it) }
+        downloadRemoteToCache(peer, entry, credentials, subDir = "blink_remote_preview")
+    }
+
+    // ---- Dual-pane direct cross-pane Copy / Move / Upload / Download / Zip Extract ----
+
+    fun findDualPaneTransferConflicts(): List<String> {
+        val state = _uiState.value
+        if (!state.isDualPane) return emptyList()
+        val srcPane = state.activePaneState
+        val dstPane = state.otherPaneState
+        val srcNames: List<String> = when (srcPane.mode) {
+            is PaneMode.LocalDir, is PaneMode.LocalCategory ->
+                srcPane.localItems.filter { it.path in srcPane.selectedKeys }.map { it.name }
+            is PaneMode.RemoteDir ->
+                srcPane.remoteEntries.filter { it.remotePath in srcPane.selectedKeys }.map { it.name }
+            else -> return emptyList()
+        }
+        return when (val dstMode = dstPane.mode) {
+            is PaneMode.LocalDir -> {
+                val destDir = File(dstMode.path)
+                srcNames.filter { File(destDir, it).exists() }
             }
-            dest
+            is PaneMode.RemoteDir -> {
+                val existing = dstPane.remoteEntries.map { it.name }.toSet()
+                srcNames.filter { it in existing }
+            }
+            else -> emptyList()
         }
     }
 
-    // ---- Dual-pane direct cross-pane Copy / Move / Upload / Download ----
-
-    fun transferToOtherPane(move: Boolean) {
+    fun transferToOtherPane(move: Boolean, conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME) {
         val state = _uiState.value
         if (!state.isDualPane) return
         val srcId = state.activePane
         val dstId = srcId.opposite()
         val srcPane = state.pane(srcId)
         val dstPane = state.pane(dstId)
+        val app = getApplication<Application>()
 
         val srcMode = srcPane.mode
         val dstMode = dstPane.mode
 
+        if (srcMode is PaneMode.LocalZip && dstMode is PaneMode.LocalDir) {
+            val selected = srcPane.selectedKeys
+            if (selected.isEmpty()) return
+            val zipFile = File(srcMode.zipPath)
+            val destDir = File(dstMode.path)
+            clearSelection(srcId)
+            TransferManager.enqueueLocalOperation(
+                context = app,
+                title = "提取 ${zipFile.name} 到另一侧",
+                destinationLabel = "已提取到 ${destDir.name}",
+                block = { _ -> ZipArchiveBrowser.extractSelectedEntries(zipFile, selected, destDir) },
+                onFinished = { res ->
+                    res.fold(
+                        onSuccess = {
+                            invalidateMediaCaches()
+                            showMessage("已提取选中内容到另一侧窗口")
+                            refreshPane(dstId, silent = true)
+                        },
+                        onFailure = { showMessage(it.message ?: "提取失败") }
+                    )
+                }
+            )
+            return
+        }
+
         if ((srcMode is PaneMode.LocalDir || srcMode is PaneMode.LocalCategory) && dstMode is PaneMode.LocalDir) {
             val files = srcPane.localItems.filter { it.path in srcPane.selectedKeys }.map { it.file }
             if (files.isEmpty()) return
-            viewModelScope.launch {
-                runCatching {
-                    if (move) localRepo.moveFiles(files, File(dstMode.path))
-                    else localRepo.copyFiles(files, File(dstMode.path))
-                }.fold(
-                    onSuccess = {
-                        invalidateMediaCaches()
-                    showMessage(if (move) "已移动 ${files.size} 项到另一侧" else "已复制 ${files.size} 项到另一侧")
-                        refreshPane(srcId, silent = true)
-                        refreshPane(dstId, silent = true)
-                    },
-                    onFailure = { showMessage(it.message ?: "操作失败") }
-                )
-            }
+            val destDir = File(dstMode.path)
+            clearSelection(srcId)
+            TransferManager.enqueueLocalOperation(
+                context = app,
+                title = "${if (move) "移动" else "复制"} ${files.size} 项到另一侧",
+                destinationLabel = "已${if (move) "移动" else "复制"}到 ${destDir.name}",
+                block = { onProgress ->
+                    if (move) localRepo.moveFiles(files, destDir, conflictPolicy, onProgress)
+                    else localRepo.copyFiles(files, destDir, conflictPolicy, onProgress)
+                },
+                onFinished = { res ->
+                    res.fold(
+                        onSuccess = {
+                            if (move) {
+                                RemoteSavedRegistry.purgeDeletedLocalPaths(app, files.map { it.absolutePath })
+                            }
+                            invalidateMediaCaches()
+                            showMessage(if (move) "已移动 ${files.size} 项到另一侧" else "已复制 ${files.size} 项到另一侧")
+                            refreshPane(srcId, silent = true)
+                            refreshPane(dstId, silent = true)
+                        },
+                        onFailure = { showMessage(it.message ?: "操作失败") }
+                    )
+                }
+            )
             return
         }
 
@@ -1796,7 +2089,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 showMessage("请选择本地文件或文件夹进行上传")
                 return
             }
-            val app = getApplication<Application>()
             clearSelection(srcId)
             for (file in files) {
                 if (file.isDirectory) {
@@ -1805,13 +2097,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         peer = dstMode.peer,
                         remoteParentDirPath = dstMode.remotePath,
                         localDir = file,
-                        credentials = dstPane.credentials
+                        credentials = dstPane.credentials,
+                        conflictPolicy = conflictPolicy
                     ) { res ->
                         res.fold(
                             onSuccess = {
                                 if (move) {
                                     viewModelScope.launch(Dispatchers.IO) {
                                         runCatching { file.deleteRecursively() }
+                                        RemoteSavedRegistry.purgeDeletedLocalPaths(app, listOf(file.absolutePath))
                                         invalidateMediaCaches()
                                         refreshPane(srcId, silent = true)
                                     }
@@ -1829,13 +2123,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         peer = dstMode.peer,
                         remoteDirPath = dstMode.remotePath,
                         localFile = file,
-                        credentials = dstPane.credentials
+                        credentials = dstPane.credentials,
+                        conflictPolicy = conflictPolicy
                     ) { res ->
                         res.fold(
                             onSuccess = {
                                 if (move) {
                                     viewModelScope.launch(Dispatchers.IO) {
                                         runCatching { file.delete() }
+                                        RemoteSavedRegistry.purgeDeletedLocalPaths(app, listOf(file.absolutePath))
                                         invalidateMediaCaches()
                                         refreshPane(srcId, silent = true)
                                     }
@@ -1858,7 +2154,6 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 showMessage("请选择远端文件或文件夹进行下载")
                 return
             }
-            val app = getApplication<Application>()
             clearSelection(srcId)
             for (entry in entries) {
                 if (entry.isDirectory) {
@@ -1868,10 +2163,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         remoteDirPath = entry.remotePath,
                         folderName = entry.name,
                         destParentDir = File(dstMode.path),
-                        credentials = srcPane.credentials
+                        credentials = srcPane.credentials,
+                        conflictPolicy = conflictPolicy,
+                        recordSavedRegistry = !move
                     ) { res ->
                         res.fold(
                             onSuccess = {
+                                invalidateMediaCaches()
                                 if (move) {
                                     viewModelScope.launch {
                                         runCatching {
@@ -1900,10 +2198,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         remotePath = entry.remotePath,
                         fileName = entry.name,
                         destFile = destFile,
-                        credentials = srcPane.credentials
+                        credentials = srcPane.credentials,
+                        conflictPolicy = conflictPolicy,
+                        remoteEntrySnapshot = entry,
+                        recordSavedRegistry = !move
                     ) { res ->
                         res.fold(
                             onSuccess = {
+                                invalidateMediaCaches()
                                 if (move) {
                                     viewModelScope.launch {
                                         runCatching {
@@ -1938,7 +2240,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             if (entries.isEmpty()) return
             clearSelection(srcId)
             TransferManager.enqueueRemoteToRemote(
-                context = getApplication(),
+                context = app,
                 srcPeer = srcMode.peer,
                 srcCreds = srcPane.credentials,
                 entries = entries,
@@ -1946,6 +2248,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 destDirPath = dstMode.remotePath,
                 destCreds = dstPane.credentials,
                 isMove = move,
+                conflictPolicy = conflictPolicy,
                 onFinished = { res ->
                     invalidateRemoteCache(srcMode.peer.id)
                     invalidateRemoteCache(dstMode.peer.id)
@@ -1967,14 +2270,39 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         return RemoteSavedRegistry.resolveValidLocalFile(getApplication(), peerId, entry)
     }
 
-    fun downloadRemoteEntryToDefaultDir(paneId: PaneId, entry: WebDavEntry) {
+    fun defaultBlinkDownloadDir(): File = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        "Blink"
+    )
+
+    private fun resolveUniqueLocalFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var idx = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$base ($idx)$ext")
+            idx++
+        }
+        return candidate
+    }
+
+    /**
+     * Downloads one or more remote entries into `Download/Blink`, automatically registering every
+     * downloaded file in `RemoteSavedRegistry` (lighting up the bottom-right saved badge!), and
+     * invokes `onSaved` on the Main thread when a single file completes!
+     */
+    fun downloadRemoteEntryToDefaultDir(
+        paneId: PaneId,
+        entry: WebDavEntry,
+        onSaved: ((File) -> Unit)? = null
+    ) {
         val pane = _uiState.value.pane(paneId)
         val mode = pane.mode as? PaneMode.RemoteDir ?: return
         val app = getApplication<Application>()
-        val destDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "Blink"
-        )
+        val destDir = defaultBlinkDownloadDir()
         if (entry.isDirectory) {
             TransferManager.enqueueDownloadDirectory(
                 context = app,
@@ -1982,10 +2310,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 remoteDirPath = entry.remotePath,
                 folderName = entry.name,
                 destParentDir = destDir,
-                credentials = pane.credentials
+                credentials = pane.credentials,
+                recordSavedRegistry = true
             ) { res ->
                 res.fold(
-                    onSuccess = { showMessage("已下载文件夹到 Download/Blink/${entry.name}") },
+                    onSuccess = { savedDir ->
+                        invalidateMediaCaches()
+                        showMessage("已保存文件夹到 Download/Blink/${savedDir.name}")
+                    },
                     onFailure = { err -> showMessage(err.message ?: "目录下载失败") }
                 )
             }
@@ -1996,16 +2328,33 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 remotePath = entry.remotePath,
                 fileName = entry.name,
                 destFile = File(destDir, entry.name),
-                credentials = pane.credentials
+                credentials = pane.credentials,
+                remoteEntrySnapshot = entry,
+                recordSavedRegistry = true
             ) { res ->
                 res.fold(
                     onSuccess = { savedFile ->
-                        RemoteSavedRegistry.recordSaved(app, mode.peer.id, entry, savedFile)
-                        showMessage("已保存到 Download/Blink/${savedFile.name}")
+                        invalidateMediaCaches()
+                        if (onSaved != null) {
+                            viewModelScope.launch(Dispatchers.Main) { onSaved(savedFile) }
+                        } else {
+                            showMessage("已保存到 Download/Blink/${savedFile.name}")
+                        }
                     },
                     onFailure = { err -> showMessage(err.message ?: "下载失败") }
                 )
             }
+        }
+    }
+
+    fun downloadSelectedRemoteToDefaultDir(paneId: PaneId = _uiState.value.activePane) {
+        val pane = _uiState.value.pane(paneId)
+        if (pane.mode !is PaneMode.RemoteDir) return
+        val targets = pane.remoteEntries.filter { it.remotePath in pane.selectedKeys }
+        if (targets.isEmpty()) return
+        clearSelection(paneId)
+        for (entry in targets) {
+            downloadRemoteEntryToDefaultDir(paneId, entry)
         }
     }
 
@@ -2019,8 +2368,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val app = getApplication<Application>()
         viewModelScope.launch {
-            val tempFile = withContext(Dispatchers.IO) { copyUriToTempFile(app, uri) }
-            if (tempFile == null) {
+            val (tempFile, displayName) = withContext(Dispatchers.IO) { copyUriToTempFile(app, uri) } ?: run {
                 showMessage("无法读取所选本地文件")
                 return@launch
             }
@@ -2029,12 +2377,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 peer = mode.peer,
                 remoteDirPath = mode.remotePath,
                 localFile = tempFile,
-                credentials = pane.credentials
+                credentials = pane.credentials,
+                explicitRemoteName = displayName
             ) { res ->
                 tempFile.delete()
+                invalidateRemoteCache(mode.peer.id)
                 res.fold(
                     onSuccess = {
-                        showMessage("已上传：${tempFile.name}")
+                        showMessage("已上传：$displayName")
                         refreshPane(paneId, silent = true)
                     },
                     onFailure = { err -> showMessage(err.message ?: "上传失败") }
@@ -2064,7 +2414,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun copyUriToTempFile(app: Application, uri: Uri): File? {
+    private fun copyUriToTempFile(app: Application, uri: Uri): Pair<File, String>? {
         return runCatching {
             var name: String? = null
             app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -2073,13 +2423,19 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     if (idx >= 0) name = c.getString(idx)
                 }
             }
-            val finalName = name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "upload_${System.currentTimeMillis()}"
+            val finalName = (name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "upload_${System.currentTimeMillis()}")
+                .replace('/', '_').replace('\\', '_')
             val cacheDir = File(app.cacheDir, "blink_uploads").apply { mkdirs() }
-            val outFile = File(cacheDir, finalName)
+            val outFile = File(cacheDir, "saf_${UUID.randomUUID().toString().take(8)}.tmp")
             app.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(outFile).use { output -> input.copyTo(output) }
             } ?: return null
-            outFile
+            outFile to finalName
         }.getOrNull()
+    }
+
+    companion object {
+        /** Small files (`<= 20 MB`) save directly to local `Download/Blink` and open locally. */
+        const val AUTO_SAVE_REMOTE_THRESHOLD_BYTES = 20L * 1024L * 1024L
     }
 }

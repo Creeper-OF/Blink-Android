@@ -2,6 +2,7 @@ package com.creeperof.blink.data
 
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 enum class FileCategory(val label: String) {
     IMAGE("图像"),
@@ -14,6 +15,46 @@ enum class FileCategory(val label: String) {
     DOWNLOAD("下载")
 }
 
+/**
+ * Asynchronous in-memory directory item-count cache so `listDirectory` never calls `file.list()`
+ * synchronously on every child folder (eliminating 100ms–800ms FUSE directory open stalls).
+ */
+object FolderChildCountCache {
+    private val cache = ConcurrentHashMap<String, Pair<Long, Int>>()
+
+    fun peek(path: String, lastModified: Long): Int? {
+        val hit = cache[path] ?: return null
+        return if (hit.first == lastModified) hit.second else null
+    }
+
+    fun resolve(dir: File, showHidden: Boolean = true): Int {
+        val mod = dir.lastModified()
+        val key = "${dir.absolutePath}|$showHidden"
+        val hit = cache[key]
+        if (hit != null && hit.first == mod) return hit.second
+        val names = runCatching { dir.list() }.getOrNull()
+        val count = if (names == null) {
+            0
+        } else if (showHidden) {
+            names.size
+        } else {
+            names.count { !it.startsWith(".") }
+        }
+        if (cache.size > 4096) cache.clear()
+        cache[key] = mod to count
+        return count
+    }
+
+    fun invalidate(path: String? = null) {
+        if (path == null) {
+            cache.clear()
+        } else {
+            val prefix = path.trimEnd('/')
+            cache.keys.removeIf { it.startsWith(prefix) }
+        }
+    }
+}
+
 data class LocalFileItem(
     val file: File,
     val name: String = file.name,
@@ -21,7 +62,7 @@ data class LocalFileItem(
     val isDirectory: Boolean = file.isDirectory,
     val sizeBytes: Long = if (file.isDirectory) 0L else file.length(),
     val lastModified: Long = file.lastModified(),
-    val childCount: Int = 0,
+    val childCount: Int = if (file.isDirectory) -1 else 0,
     val contentUri: String? = null,
     val width: Int = 0,
     val height: Int = 0,
@@ -37,6 +78,7 @@ data class LocalFileItem(
             return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
             else String.format(Locale.US, "%02d:%02d", m, sec)
         }
+
     /** Prefer MediaStore content:// URI for fast thumbnail decoding when available. */
     val thumbnailModel: Any
         get() = contentUri ?: file
@@ -78,7 +120,6 @@ data class LocalFileItem(
 
         fun fromFile(file: File): LocalFileItem {
             val isDir = file.isDirectory
-            val count = if (isDir) file.list()?.size ?: 0 else 0
             return LocalFileItem(
                 file = file,
                 name = file.name,
@@ -86,7 +127,7 @@ data class LocalFileItem(
                 isDirectory = isDir,
                 sizeBytes = if (isDir) 0L else file.length(),
                 lastModified = file.lastModified(),
-                childCount = count
+                childCount = if (isDir) -1 else 0
             )
         }
     }

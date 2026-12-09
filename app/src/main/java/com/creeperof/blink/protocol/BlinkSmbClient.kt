@@ -1,11 +1,11 @@
 package com.creeperof.blink.protocol
 
 import com.hierynomus.msdtyp.AccessMask
+import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
-import com.hierynomus.mserref.NtStatus
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
@@ -223,11 +223,13 @@ class BlinkSmbClient {
         remoteDirPath: String,
         localFile: File,
         credentials: PeerCredentials?,
-        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> }
+        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        remoteFileName: String = localFile.name
     ) = withContext(Dispatchers.IO) {
         require(localFile.exists() && localFile.isFile) { "本地文件不存在" }
+        val cleanRemoteName = remoteFileName.trim().ifEmpty { localFile.name }
         val parentNorm = BlinkSftpClient.normalizeSftpPath(remoteDirPath)
-        val childRemote = if (parentNorm == "/") "/${localFile.name}" else "$parentNorm/${localFile.name}"
+        val childRemote = if (parentNorm == "/") "/$cleanRemoteName" else "$parentNorm/$cleanRemoteName"
         val smbPath = toSmbPath(childRemote)
         val total = localFile.length()
 

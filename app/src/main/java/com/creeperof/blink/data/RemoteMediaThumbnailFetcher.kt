@@ -6,7 +6,9 @@ import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
 import android.os.Build
+import android.util.Size
 import coil.ImageLoader
 import coil.decode.DataSource
 import coil.fetch.DrawableResult
@@ -22,6 +24,7 @@ import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.RemoteStreamProxyServer
+import com.creeperof.blink.protocol.WebDavEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -45,13 +48,14 @@ data class RemoteThumbRequest(
 }
 
 /**
- * All-protocol remote image & video thumbnail fetcher (WebDAV / SFTP / SMB / NFS):
- * 1. Persistent JPEG disk cache under cacheDir/blink_remote_thumbs (~1ms hit on revisit/restart).
- * 2. Concurrency capped at 3 simultaneous image fetches (and 2 simultaneous video frame decodes)
- *    so browsing large NAS media folders never floods the NAS or stalls directory navigation.
- * 3. For JPEG photos, reads only the first 64 KB to extract the embedded EXIF thumbnail first.
- * 4. For videos, extracts a single keyframe over HTTP Range streaming (direct WebDAV or localhost
- *    RemoteStreamProxyServer for SFTP/SMB/NFS) without downloading the full video file.
+ * All-protocol remote image, video & locally-saved APK thumbnail fetcher (WebDAV / SFTP / SMB / NFS):
+ * 1. If the remote entry is already saved locally (`RemoteSavedRegistry`), decodes directly from
+ *    the local file (including real Android `.apk` app icon extraction) with zero network traffic!
+ * 2. Persistent JPEG disk cache under `cacheDir/blink_remote_thumbs` (~1ms hit on revisit/restart).
+ * 3. Concurrency capped at 3 simultaneous image fetches and 2 simultaneous video frame decodes.
+ * 4. For JPEG photos, reads only the first 64 KB to extract the embedded EXIF thumbnail first.
+ * 5. For videos across ALL 4 protocols (including WebDAV), extracts a single keyframe through
+ *    `RemoteStreamProxyServer` so LAN socket binding, Basic Auth, and self-signed HTTPS work 100%.
  */
 class RemoteMediaThumbnailFetcher(
     private val context: Context,
@@ -65,9 +69,71 @@ class RemoteMediaThumbnailFetcher(
             options.size.height.pxOrElse { 256 }
         ).coerceIn(96, 480)
 
+        val fileName = request.remotePath.substringAfterLast('/').ifEmpty { "file" }
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val isVideo = ext in LocalFileItem.VIDEO_EXTS
+        val isApk = ext == "apk"
+
+        // 0. Zero-network fast path when remote file is already saved locally!
+        val savedLocal = RemoteSavedRegistry.resolveValidLocalFile(
+            context,
+            request.peer.id,
+            WebDavEntry(
+                name = fileName,
+                remotePath = request.remotePath,
+                isDirectory = false,
+                sizeBytes = request.sizeBytes,
+                lastModified = request.lastModified
+            )
+        )
+        if (savedLocal != null && savedLocal.exists()) {
+            if (isApk) {
+                val pm = context.packageManager
+                @Suppress("DEPRECATION")
+                val pkgInfo = runCatching { pm.getPackageArchiveInfo(savedLocal.absolutePath, 0) }.getOrNull()
+                val appInfo = pkgInfo?.applicationInfo
+                if (appInfo != null) {
+                    appInfo.sourceDir = savedLocal.absolutePath
+                    appInfo.publicSourceDir = savedLocal.absolutePath
+                    val icon = runCatching { appInfo.loadIcon(pm) }.getOrNull()
+                    if (icon != null) {
+                        return@withContext DrawableResult(
+                            drawable = icon,
+                            isSampled = false,
+                            dataSource = DataSource.DISK
+                        )
+                    }
+                }
+            } else if (isVideo) {
+                val localVideoBmp = decodeLocalVideoFrame(savedLocal, targetPx)
+                if (localVideoBmp != null) {
+                    return@withContext DrawableResult(
+                        drawable = BitmapDrawable(context.resources, localVideoBmp),
+                        isSampled = true,
+                        dataSource = DataSource.DISK
+                    )
+                }
+            } else {
+                val localImgBmp = decodeSampledFile(savedLocal, targetPx, preserveAlpha = ext == "png" || ext == "webp")
+                if (localImgBmp != null) {
+                    return@withContext DrawableResult(
+                        drawable = BitmapDrawable(context.resources, localImgBmp),
+                        isSampled = true,
+                        dataSource = DataSource.DISK
+                    )
+                }
+            }
+        }
+
+        if (isApk) {
+            throw IOException("远端未保存 APK 不预拉取整包图标")
+        }
+
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
+        val preserveAlpha = ext == "png" || ext == "webp"
+        val cacheExt = if (preserveAlpha) "png" else "jpg"
         val keyHash = sha1("${request.peer.id}|${request.remotePath}|${request.sizeBytes}|${request.lastModified}|$targetPx")
-        val cacheFile = File(cacheDir, "$keyHash.jpg")
+        val cacheFile = File(cacheDir, "$keyHash.$cacheExt")
 
         // 1. Persistent disk cache hit (~1 ms)
         if (cacheFile.exists() && cacheFile.length() > 0L) {
@@ -81,16 +147,13 @@ class RemoteMediaThumbnailFetcher(
             }
         }
 
-        val ext = request.remotePath.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        val isVideo = ext in LocalFileItem.VIDEO_EXTS
-
-        // 2a. Remote video thumbnail via HTTP Range stream + MediaMetadataRetriever (2-permit cap)
+        // 2a. Remote video thumbnail via unified localhost RemoteStreamProxyServer (all 4 protocols!)
         if (isVideo) {
             val videoBmp = remoteVideoThumbSemaphore.withPermit {
                 if (cacheFile.exists() && cacheFile.length() > 0L) {
                     return@withPermit runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
                 }
-                decodeRemoteVideoFrame(request, targetPx)?.also { persistJpeg(it, cacheFile) }
+                decodeRemoteVideoFrame(request, targetPx)?.also { persistBitmap(it, cacheFile, asPng = false) }
             } ?: throw IOException("无法生成远端视频缩略图：${request.remotePath}")
 
             return@withContext DrawableResult(
@@ -107,8 +170,6 @@ class RemoteMediaThumbnailFetcher(
             }
 
             val isJpeg = ext == "jpg" || ext == "jpeg"
-
-            // Fast EXIF path: read only first 64 KB for embedded JPEG thumbnail
             if (isJpeg) {
                 val headBytes = readHeadBytes(request, EXIF_HEAD_BYTES)
                 if (headBytes != null && headBytes.isNotEmpty()) {
@@ -116,28 +177,26 @@ class RemoteMediaThumbnailFetcher(
                         ExifInterface(ByteArrayInputStream(headBytes)).thumbnailBitmap
                     }.getOrNull()
                     if (exifBmp != null && exifBmp.width >= 64 && exifBmp.height >= 64) {
-                        persistJpeg(exifBmp, cacheFile)
+                        persistBitmap(exifBmp, cacheFile, asPng = false)
                         return@withPermit exifBmp
                     }
-                    // If the entire JPEG itself fits inside the 64 KB read, decode directly!
                     if (request.sizeBytes in 1L..EXIF_HEAD_BYTES.toLong()) {
                         val direct = decodeSampledBytes(headBytes, targetPx)
                         if (direct != null) {
-                            persistJpeg(direct, cacheFile)
+                            persistBitmap(direct, cacheFile, asPng = false)
                             return@withPermit direct
                         }
                     }
                 }
             }
 
-            // Fallback: download small/medium image (<= 12 MB) into temp file & decode downsampled
             if (request.sizeBytes > MAX_FALLBACK_DOWNLOAD_BYTES) return@withPermit null
             val tmpDownload = File(cacheDir, "${keyHash}.dl.tmp")
             try {
                 downloadToTemp(request, tmpDownload)
-                val decoded = decodeSampledFile(tmpDownload, targetPx)
+                val decoded = decodeSampledFile(tmpDownload, targetPx, preserveAlpha = preserveAlpha)
                 if (decoded != null) {
-                    persistJpeg(decoded, cacheFile)
+                    persistBitmap(decoded, cacheFile, asPng = preserveAlpha)
                 }
                 decoded
             } catch (_: Throwable) {
@@ -154,27 +213,41 @@ class RemoteMediaThumbnailFetcher(
         )
     }
 
+    private fun decodeLocalVideoFrame(videoFile: File, targetPx: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bmp = runCatching {
+                ThumbnailUtils.createVideoThumbnail(videoFile, Size(targetPx, targetPx), null)
+            }.getOrNull()
+            if (bmp != null) return bmp
+        }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(videoFile.absolutePath)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetPx, targetPx)
+            } else {
+                retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     private fun decodeRemoteVideoFrame(req: RemoteThumbRequest, targetPx: Int): Bitmap? {
         val fileName = req.remotePath.substringAfterLast('/').ifEmpty { "video.mp4" }
-        val (url, headers) = if (req.peer.protocol == RemoteProtocol.WEBDAV) {
-            val u = webDavClient.buildDavUrl(req.peer, req.remotePath, isDirectory = false)
-            val auth = webDavClient.buildAuthHeader(req.credentials)
-            val h = if (auth != null) mapOf("Authorization" to auth) else emptyMap()
-            u to h
-        } else {
-            val proxyUrl = RemoteStreamProxyServer.registerStream(
-                peer = req.peer,
-                remotePath = req.remotePath,
-                fileName = fileName,
-                sizeBytes = req.sizeBytes,
-                credentials = req.credentials
-            )
-            proxyUrl to emptyMap()
-        }
+        val proxyUrl = RemoteStreamProxyServer.registerStream(
+            peer = req.peer,
+            remotePath = req.remotePath,
+            fileName = fileName,
+            sizeBytes = req.sizeBytes,
+            credentials = req.credentials
+        )
 
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(url, headers)
+            retriever.setDataSource(proxyUrl, emptyMap())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
                     1_000_000L,
@@ -227,13 +300,13 @@ class RemoteMediaThumbnailFetcher(
         return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
     }
 
-    private fun decodeSampledFile(file: File, targetPx: Int): Bitmap? {
+    private fun decodeSampledFile(file: File, targetPx: Int, preserveAlpha: Boolean = false): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, targetPx)
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = if (preserveAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         }
         return runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
     }
@@ -248,10 +321,12 @@ class RemoteMediaThumbnailFetcher(
         return sample
     }
 
-    private fun persistJpeg(bitmap: Bitmap, dest: File) {
+    private fun persistBitmap(bitmap: Bitmap, dest: File, asPng: Boolean) {
         runCatching {
             val tmp = File(dest.parentFile, "${dest.name}.tmp")
-            FileOutputStream(tmp).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out) }
+            val fmt = if (asPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+            val quality = if (asPng) 90 else 82
+            FileOutputStream(tmp).use { out -> bitmap.compress(fmt, quality, out) }
             if (!tmp.renameTo(dest)) tmp.delete()
         }
     }

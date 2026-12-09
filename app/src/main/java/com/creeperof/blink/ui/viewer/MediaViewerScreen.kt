@@ -5,10 +5,9 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.ExifInterface
 import android.net.Uri
-import android.view.ViewGroup
+import android.os.Environment
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -21,20 +20,19 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -45,7 +43,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -53,6 +50,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,22 +65,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.creeperof.blink.data.RemoteSavedRegistry
 import com.creeperof.blink.data.formatFileSize
-import okhttp3.OkHttpClient
+import com.creeperof.blink.protocol.LanPeer
+import com.creeperof.blink.protocol.PeerCredentials
+import com.creeperof.blink.protocol.WebDavEntry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 data class ExternalSubtitleTrack(
     val label: String,
@@ -96,12 +90,16 @@ data class MediaViewerPayload(
     val localFile: File? = null,
     val remoteUrl: String? = null,
     val authHeader: String? = null,
+    val allowSelfSigned: Boolean = false,
     val isVideo: Boolean = false,
     val isAudio: Boolean = false,
     val galleryItems: List<MediaViewerPayload> = emptyList(),
     val initialIndex: Int = 0,
     val lazyFileLoader: (suspend () -> File?)? = null,
-    val externalSubtitles: List<ExternalSubtitleTrack> = emptyList()
+    val externalSubtitles: List<ExternalSubtitleTrack> = emptyList(),
+    val remotePeer: LanPeer? = null,
+    val remoteEntry: WebDavEntry? = null,
+    val remoteCredentials: PeerCredentials? = null
 )
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
@@ -109,11 +107,13 @@ data class MediaViewerPayload(
 fun MediaViewerScreen(
     payload: MediaViewerPayload,
     onLocalFileDeleted: (File) -> Unit = {},
+    onRemoteEntryDeleted: (LanPeer, WebDavEntry, PeerCredentials?) -> Unit = { _, _, _ -> },
     onBack: () -> Unit
 ) {
     BackHandler(enabled = true) { onBack() }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isImageGallery = !payload.isVideo && !payload.isAudio
     val gallery = remember(payload) {
         val initial = if (isImageGallery && payload.galleryItems.isNotEmpty()) payload.galleryItems else listOf(payload)
@@ -127,13 +127,16 @@ fun MediaViewerScreen(
     var barsVisible by remember { mutableStateOf(true) }
     var showInfoDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    val resolvedFiles = remember(payload) { HashMap<Int, File>() }
+    var savedTick by remember { mutableStateOf(0) }
 
     LaunchedEffect(pagerState.currentPage) {
         currentZoomed = false
     }
 
+    val currentIdx = pagerState.currentPage.coerceIn(0, (gallery.size - 1).coerceAtLeast(0))
     val activeItem = if (isImageGallery && gallery.isNotEmpty()) {
-        gallery[pagerState.currentPage.coerceIn(0, gallery.lastIndex)]
+        gallery[currentIdx]
     } else {
         payload
     }
@@ -145,6 +148,17 @@ fun MediaViewerScreen(
             onBack = onBack
         )
         return
+    }
+
+    val activeResolvedFile = activeItem.localFile ?: resolvedFiles[currentIdx]
+    val activeSavedLocal = remember(activeItem, savedTick, activeResolvedFile) {
+        val rPeer = activeItem.remotePeer
+        val rEntry = activeItem.remoteEntry
+        if (rPeer != null && rEntry != null) {
+            RemoteSavedRegistry.resolveValidLocalFile(context, rPeer.id, rEntry)
+        } else {
+            activeItem.localFile
+        }
     }
 
     Box(
@@ -163,6 +177,7 @@ fun MediaViewerScreen(
                 ZoomableImagePage(
                     payload = item,
                     isCurrentPage = page == pagerState.currentPage,
+                    onResolvedFile = { file -> resolvedFiles[page] = file },
                     onSingleTap = { barsVisible = !barsVisible },
                     onZoomStateChange = { zoomed ->
                         if (page == pagerState.currentPage) {
@@ -175,7 +190,7 @@ fun MediaViewerScreen(
 
         // Top overlay bar (auto-hides in immersive photo mode)
         AnimatedVisibility(
-            visible = barsVisible || payload.isVideo || payload.isAudio,
+            visible = barsVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter)
@@ -207,18 +222,57 @@ fun MediaViewerScreen(
                             modifier = Modifier.padding(end = 4.dp)
                         )
                     }
-                    if (payload.isVideo || payload.isAudio) {
-                        IconButton(onClick = { openInExternalPlayer(context, payload) }) {
-                            Icon(Icons.Rounded.OpenInNew, contentDescription = "外部播放器", tint = Color.White)
+                    // Remote image Save-to-Local button (lights up as DownloadDone once saved!)
+                    if (activeItem.remotePeer != null && activeItem.remoteEntry != null) {
+                        val alreadySaved = activeSavedLocal != null
+                        IconButton(
+                            onClick = {
+                                if (alreadySaved) {
+                                    Toast.makeText(context, "已保存在：${activeSavedLocal!!.absolutePath}", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    scope.launch {
+                                        val srcFile = activeResolvedFile ?: activeItem.lazyFileLoader?.invoke()
+                                        if (srcFile != null && srcFile.exists()) {
+                                            val saved = withContext(Dispatchers.IO) {
+                                                val peerFolder = activeItem.remotePeer.deviceName
+                                                    .replace('/', '_').replace('\\', '_').ifBlank { "Remote" }
+                                                val destDir = File(
+                                                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                                                    "Blink/$peerFolder"
+                                                ).apply { mkdirs() }
+                                                val dest = resolveUniqueMediaDest(destDir, activeItem.remoteEntry.name)
+                                                srcFile.copyTo(dest, overwrite = true)
+                                                RemoteSavedRegistry.recordSaved(context, activeItem.remotePeer.id, activeItem.remoteEntry, dest)
+                                                dest
+                                            }
+                                            savedTick++
+                                            Toast.makeText(context, "已保存到 Download/Blink/${saved.name}", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "图片仍在加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = if (alreadySaved) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                                contentDescription = if (alreadySaved) "已保存到本地" else "保存到本地",
+                                tint = if (alreadySaved) Color(0xFF4ADE80) else Color.White
+                            )
                         }
                     }
-                    if (isImageGallery && activeItem.localFile != null) {
+
+                    if (activeResolvedFile != null || activeItem.remoteEntry != null) {
                         IconButton(onClick = { showInfoDialog = true }) {
                             Icon(Icons.Rounded.Info, contentDescription = "图片详情", tint = Color.White)
                         }
-                        IconButton(onClick = { shareSingleFile(context, activeItem.localFile) }) {
+                    }
+                    if (activeResolvedFile != null) {
+                        IconButton(onClick = { shareSingleFile(context, activeResolvedFile) }) {
                             Icon(Icons.Rounded.Share, contentDescription = "分享", tint = Color.White)
                         }
+                    }
+                    if (activeItem.localFile != null || (activeItem.remotePeer != null && activeItem.remoteEntry != null)) {
                         IconButton(onClick = { showDeleteConfirm = true }) {
                             Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = Color.White)
                         }
@@ -231,9 +285,19 @@ fun MediaViewerScreen(
         }
     }
 
-    if (showInfoDialog && activeItem.localFile != null) {
-        val file = activeItem.localFile
-        val infoLines = remember(file) { readPhotoMetadataLines(file) }
+    if (showInfoDialog) {
+        val infoLines = remember(activeItem, activeResolvedFile) {
+            if (activeResolvedFile != null && activeResolvedFile.exists()) {
+                readPhotoMetadataLines(activeResolvedFile, remoteEntry = activeItem.remoteEntry, remotePeer = activeItem.remotePeer)
+            } else if (activeItem.remoteEntry != null) {
+                listOf(
+                    "名称" to activeItem.remoteEntry.name,
+                    "大小" to formatFileSize(activeItem.remoteEntry.sizeBytes),
+                    "远端设备" to (activeItem.remotePeer?.deviceName ?: ""),
+                    "远端路径" to activeItem.remoteEntry.remotePath
+                )
+            } else emptyList()
+        }
         AlertDialog(
             onDismissRequest = { showInfoDialog = false },
             title = { Text("图片详情", style = MaterialTheme.typography.titleMedium) },
@@ -250,12 +314,14 @@ fun MediaViewerScreen(
         )
     }
 
-    if (showDeleteConfirm && activeItem.localFile != null) {
-        val targetFile = activeItem.localFile
+    if (showDeleteConfirm) {
+        val rPeer = activeItem.remotePeer
+        val rEntry = activeItem.remoteEntry
+        val targetLocal = activeItem.localFile
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("删除图片") },
-            text = { Text("确定永久删除「${targetFile.name}」吗？") },
+            title = { Text(if (rEntry != null && targetLocal == null) "删除远端图片" else "删除图片") },
+            text = { Text("确定永久删除「${activeItem.title}」吗？") },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
             },
@@ -263,14 +329,22 @@ fun MediaViewerScreen(
                 TextButton(
                     onClick = {
                         showDeleteConfirm = false
-                        val deleted = runCatching { targetFile.delete() }.getOrDefault(false)
-                        if (deleted) {
-                            onLocalFileDeleted(targetFile)
+                        if (rPeer != null && rEntry != null && targetLocal == null) {
+                            onRemoteEntryDeleted(rPeer, rEntry, activeItem.remoteCredentials)
                             val idx = pagerState.currentPage.coerceIn(0, gallery.lastIndex)
                             gallery.removeAt(idx)
                             if (gallery.isEmpty()) onBack()
-                        } else {
-                            Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                        } else if (targetLocal != null) {
+                            val deleted = runCatching { targetLocal.delete() }.getOrDefault(false)
+                            if (deleted) {
+                                RemoteSavedRegistry.purgeDeletedLocalPaths(context, listOf(targetLocal.absolutePath))
+                                onLocalFileDeleted(targetLocal)
+                                val idx = pagerState.currentPage.coerceIn(0, gallery.lastIndex)
+                                gallery.removeAt(idx)
+                                if (gallery.isEmpty()) onBack()
+                            } else {
+                                Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
                 ) { Text("删除") }
@@ -279,11 +353,34 @@ fun MediaViewerScreen(
     }
 }
 
-private fun readPhotoMetadataLines(file: File): List<Pair<String, String>> {
+private fun resolveUniqueMediaDest(dir: File, name: String): File {
+    var candidate = File(dir, name)
+    if (!candidate.exists()) return candidate
+    val dot = name.lastIndexOf('.')
+    val base = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    var idx = 1
+    while (candidate.exists()) {
+        candidate = File(dir, "$base ($idx)$ext")
+        idx++
+    }
+    return candidate
+}
+
+private fun readPhotoMetadataLines(
+    file: File,
+    remoteEntry: WebDavEntry? = null,
+    remotePeer: LanPeer? = null
+): List<Pair<String, String>> {
     val lines = mutableListOf<Pair<String, String>>()
-    lines += "名称" to file.name
+    lines += "名称" to (remoteEntry?.name ?: file.name)
     lines += "大小" to formatFileSize(file.length())
-    lines += "路径" to (file.parent ?: "/")
+    if (remotePeer != null && remoteEntry != null) {
+        lines += "远端设备" to "${remotePeer.deviceName} (${remotePeer.protocol.label})"
+        lines += "远端路径" to remoteEntry.remotePath
+    } else {
+        lines += "路径" to (file.parent ?: "/")
+    }
     runCatching {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, opts)
@@ -338,6 +435,7 @@ private fun openInExternalPlayer(context: Context, payload: MediaViewerPayload) 
 private fun ZoomableImagePage(
     payload: MediaViewerPayload,
     isCurrentPage: Boolean,
+    onResolvedFile: (File) -> Unit,
     onSingleTap: () -> Unit,
     onZoomStateChange: (Boolean) -> Unit
 ) {
@@ -354,8 +452,15 @@ private fun ZoomableImagePage(
     }
 
     val resolvedFile by produceState<File?>(initialValue = payload.localFile, key1 = payload) {
-        if (payload.localFile == null && payload.remoteUrl == null && payload.lazyFileLoader != null) {
-            value = payload.lazyFileLoader.invoke()
+        val existing = payload.localFile
+        if (existing != null) {
+            onResolvedFile(existing)
+        } else if (payload.lazyFileLoader != null) {
+            val loaded = payload.lazyFileLoader.invoke()
+            if (loaded != null) {
+                value = loaded
+                onResolvedFile(loaded)
+            }
         }
     }
 
