@@ -1,6 +1,7 @@
 package com.creeperof.blink.service
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.Context
@@ -17,7 +18,9 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcelable
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.protocol.BlinkLocalWebDavServer
@@ -121,7 +124,12 @@ object ClipboardSyncManager {
     private val pushedScreenshotIds = LinkedHashSet<Long>()
     private val ownSavedGalleryNames = LinkedHashSet<String>()
 
-    fun start(context: Context, roomKey: String = _state.value.roomKey, port: Int = ClipboardSyncProtocol.DEFAULT_PORT) {
+    fun start(
+        context: Context,
+        roomKey: String = _state.value.roomKey,
+        port: Int = ClipboardSyncProtocol.DEFAULT_PORT,
+        persistPreference: Boolean = true
+    ) {
         val ctx = context.applicationContext
         appContext = ctx
         val persistentId = LanNetworkUtils.getDeviceId(ctx)
@@ -130,6 +138,13 @@ object ClipboardSyncManager {
             guard = ClipboardStormGuard(persistentId)
         }
         stopInternal()
+
+        if (persistPreference) {
+            val settings = AppSettingsStore(ctx)
+            settings.clipboardSyncEnabled = true
+            settings.clipboardPort = port
+            settings.clipboardRoomKey = roomKey
+        }
 
         val channel = Channel<OutboundClipJob>(Channel.CONFLATED)
         outboundChannel = channel
@@ -152,6 +167,7 @@ object ClipboardSyncManager {
                 ctx.startService(intent)
             }
         }
+        BlinkResidentService.refreshIfRunning(ctx)
 
         scope.launch {
             pruneClipboardImageCache(ctx)
@@ -174,6 +190,8 @@ object ClipboardSyncManager {
                 LanNetworkUtils.createReusableUdpSocket(port, soTimeoutMs = 300)
             }.onFailure { err ->
                 _state.update { it.copy(isRunning = false, lastError = "端口 $port 绑定失败：${err.message}") }
+                runCatching { ctx.stopService(Intent(ctx, ClipboardSyncService::class.java)) }
+                BlinkResidentService.refreshIfRunning(ctx)
             }.getOrNull() ?: return@launch
 
             socket = ds
@@ -263,11 +281,16 @@ object ClipboardSyncManager {
         }
     }
 
-    fun stop(context: Context) {
+    fun stop(context: Context, persistPreference: Boolean = true) {
+        val appCtx = context.applicationContext
+        if (persistPreference) {
+            AppSettingsStore(appCtx).clipboardSyncEnabled = false
+        }
         stopInternal()
         runCatching {
-            context.applicationContext.stopService(Intent(context.applicationContext, ClipboardSyncService::class.java))
+            appCtx.stopService(Intent(appCtx, ClipboardSyncService::class.java))
         }
+        BlinkResidentService.refreshIfRunning(appCtx)
     }
 
     fun pushLocalText(text: String): Boolean {
@@ -460,7 +483,6 @@ object ClipboardSyncManager {
         val uri = item.uri
         if (uri != null) {
             if (isOwnClipboardFileProviderUri(ctx, uri)) {
-                // Re-pushing an image already in our cache if user explicitly tapped the manual button
                 val cachedFile = resolveOwnCachedImageFile(ctx, uri)
                 if (cachedFile != null && cachedFile.isFile) {
                     pushLocalImageUri(ctx, Uri.fromFile(cachedFile), saveLocalPreviewCopy = false, onResult = onResult)
@@ -529,7 +551,6 @@ object ClipboardSyncManager {
     private fun extractSafeTextFromClipItem(ctx: Context, item: ClipData.Item): String? {
         val direct = item.text?.toString()
         if (!direct.isNullOrEmpty()) return direct
-        // Avoid turning non-text content:// URIs into literal "content://..." strings on PC clipboard
         if (item.uri != null) return null
         return item.coerceToText(ctx)?.toString()?.takeIf { it.isNotEmpty() }
     }
@@ -607,6 +628,9 @@ object ClipboardSyncManager {
             )
         )
         applyToAndroidClipboard(clip.text)
+        appContext?.let { ctx ->
+            ClipboardSyncService.postIncomingTextNotification(ctx, clip.senderName, clip.text)
+        }
     }
 
     private fun handleIncomingImagePayload(payload: ByteArray, srcIp: String, nowMs: Long) {
@@ -628,7 +652,7 @@ object ClipboardSyncManager {
         refreshKnownPeerFromPacket(pkt.originId, pkt.senderName, srcIp, st.port, nowMs)
 
         val savedFile = writeImageToRollingCache(ctx, pkt.rawBytes, pkt.mime, pkt.sha256, nowMs) ?: return
-        applyImageToAndroidClipboard(ctx, savedFile)
+        applyImageToAndroidClipboard(ctx, savedFile, pkt.mime)
 
         val dimsText = "${realW}×${realH}"
         _state.update { cur ->
@@ -651,6 +675,14 @@ object ClipboardSyncManager {
             )
         }
         ClipboardSyncService.notifyStatusChanged(ctx)
+        ClipboardSyncService.postIncomingImageNotification(
+            context = ctx,
+            senderName = pkt.senderName,
+            imageFile = savedFile,
+            mimeType = pkt.mime,
+            width = realW,
+            height = realH
+        )
     }
 
     private fun refreshKnownPeerFromPacket(
@@ -680,20 +712,47 @@ object ClipboardSyncManager {
 
     private fun applyToAndroidClipboard(text: String) {
         val ctx = appContext ?: return
-        mainHandler.post {
+        val writeAction = Runnable {
             runCatching {
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("Blink Clipboard", text))
             }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            writeAction.run()
+        } else {
+            mainHandler.post(writeAction)
+        }
     }
 
-    fun applyImageToAndroidClipboard(context: Context, imageFile: File): Boolean {
+    fun applyImageToAndroidClipboard(
+        context: Context,
+        imageFile: File,
+        mimeType: String? = null
+    ): Boolean {
         if (!imageFile.exists() || !imageFile.isFile) return false
         val ctx = context.applicationContext
         return runCatching {
             val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", imageFile)
-            val clip = ClipData.newUri(ctx.contentResolver, "Blink Screenshot", uri)
+            val resolvedMime = mimeType?.takeIf { it.startsWith("image/", ignoreCase = true) }
+                ?: mimeForExtension(imageFile.extension)
+            // Explicit image/* ClipDescription ensures Android's system clipboard and rich IMEs
+            // (Gboard / Xiaomi / Samsung / Sogou / WeChat) immediately display the image without
+            // downgrading FileProvider URIs to generic text/uri-list.
+            val desc = ClipDescription(
+                "Blink Screenshot",
+                arrayOf(resolvedMime, ClipDescription.MIMETYPE_TEXT_URILIST)
+            )
+            val clip = ClipData(desc, ClipData.Item(uri))
+            runCatching {
+                val defaultIme = Settings.Secure.getString(
+                    ctx.contentResolver,
+                    Settings.Secure.DEFAULT_INPUT_METHOD
+                )?.substringBefore('/')?.trim()
+                if (!defaultIme.isNullOrEmpty()) {
+                    ctx.grantUriPermission(defaultIme, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
             val writeAction = Runnable {
                 runCatching {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -722,7 +781,13 @@ object ClipboardSyncManager {
             clipData = ClipData.newRawUri("Blink Screenshot", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        return Intent.createChooser(sendIntent, "分享剪贴板图片").apply {
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            clipData = ClipData.newRawUri("Blink Screenshot", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return Intent.createChooser(sendIntent, "选择分享到或使用什么软件打开").apply {
+            putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf<Parcelable>(viewIntent))
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
@@ -1060,7 +1125,6 @@ object ClipboardSyncManager {
                         false
                     }
 
-                    // Skip images saved by Blink itself into Pictures/Blink
                     if (pathInfo.contains("Pictures/Blink", ignoreCase = true) ||
                         synchronized(ownSavedGalleryNames) { name in ownSavedGalleryNames }
                     ) {

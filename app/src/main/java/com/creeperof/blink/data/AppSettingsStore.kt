@@ -258,6 +258,10 @@ class AppSettingsStore(context: Context) {
         prefs.edit().putString(key, root.toString()).apply()
     }
 
+    var clipboardSyncEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CLIPBOARD_SYNC_ENABLED, false)
+        set(value) { prefs.edit().putBoolean(KEY_CLIPBOARD_SYNC_ENABLED, value).apply() }
+
     var clipboardPort: Int
         get() = prefs.getInt(KEY_CLIPBOARD_PORT, ClipboardSyncProtocol.DEFAULT_PORT)
             .takeIf { it in 1..65535 } ?: ClipboardSyncProtocol.DEFAULT_PORT
@@ -278,6 +282,10 @@ class AppSettingsStore(context: Context) {
         set(value) {
             prefs.edit().putString(KEY_HOME_TILE_ORDER, value.joinToString(",")).apply()
         }
+
+    var phoneShareEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PHONE_SHARE_ENABLED, false)
+        set(value) { prefs.edit().putBoolean(KEY_PHONE_SHARE_ENABLED, value).apply() }
 
     var phoneSharePort: Int
         get() = prefs.getInt(KEY_PHONE_SHARE_PORT, 52440).takeIf { it in 1..65535 } ?: 52440
@@ -308,6 +316,14 @@ class AppSettingsStore(context: Context) {
         }
         set(value) { prefs.edit().putString(KEY_PHONE_SHARE_ROOT_PATH, value.trim()).apply() }
 
+    var bootAutoStart: Boolean
+        get() = prefs.getBoolean(KEY_BOOT_AUTO_START, false)
+        set(value) { prefs.edit().putBoolean(KEY_BOOT_AUTO_START, value).apply() }
+
+    var allowBackgroundResident: Boolean
+        get() = prefs.getBoolean(KEY_ALLOW_BACKGROUND_RESIDENT, false)
+        set(value) { prefs.edit().putBoolean(KEY_ALLOW_BACKGROUND_RESIDENT, value).apply() }
+
     companion object {
         private const val KEY_SHOW_SYSTEM = "show_system_storage"
         private const val KEY_SHOW_HIDDEN = "show_hidden_files"
@@ -321,14 +337,18 @@ class AppSettingsStore(context: Context) {
         private const val KEY_SORT_ASC = "sort_ascending"
         private const val KEY_EXACT_VIEW_OVERRIDES = "exact_view_overrides_v1"
         private const val KEY_SUBTREE_VIEW_OVERRIDES = "subtree_view_overrides_v1"
+        private const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
         private const val KEY_CLIPBOARD_PORT = "clipboard_port"
         private const val KEY_CLIPBOARD_ROOM = "clipboard_room_key"
+        private const val KEY_PHONE_SHARE_ENABLED = "phone_share_enabled"
         private const val KEY_PHONE_SHARE_PORT = "phone_share_port"
         private const val KEY_PHONE_SHARE_READ_ONLY = "phone_share_read_only"
         private const val KEY_PHONE_SHARE_REQUIRE_AUTH = "phone_share_require_auth"
         private const val KEY_PHONE_SHARE_USERNAME = "phone_share_username"
         private const val KEY_PHONE_SHARE_PASSWORD = "phone_share_password"
         private const val KEY_PHONE_SHARE_ROOT_PATH = "phone_share_root_path"
+        private const val KEY_BOOT_AUTO_START = "boot_auto_start"
+        private const val KEY_ALLOW_BACKGROUND_RESIDENT = "allow_background_resident"
         private const val KEY_HOME_TILE_ORDER = "home_tile_order_v1"
 
         fun queryExternalVolumes(context: Context): List<ExternalStorageVolume> {

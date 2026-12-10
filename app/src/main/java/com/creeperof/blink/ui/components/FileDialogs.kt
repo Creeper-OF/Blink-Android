@@ -6,15 +6,7 @@ import android.content.Context
 import android.os.Environment
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
-import coil.compose.AsyncImage
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,20 +18,28 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchColors
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,13 +47,18 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import com.creeperof.blink.protocol.LanPeer
@@ -61,7 +66,118 @@ import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.service.ClipboardSyncManager
 import com.creeperof.blink.service.PhoneShareManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+
+/**
+ * High-contrast Switch palette ensuring unchecked switches remain vivid and unmistakably
+ * interactive rather than looking dim or unsupported on Material 3 dialog surfaces.
+ */
+@Composable
+fun vividSwitchColors(): SwitchColors = SwitchDefaults.colors(
+    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+    checkedTrackColor = MaterialTheme.colorScheme.primary,
+    checkedBorderColor = MaterialTheme.colorScheme.primary,
+    checkedIconColor = MaterialTheme.colorScheme.primary,
+    uncheckedThumbColor = MaterialTheme.colorScheme.primary,
+    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+    uncheckedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.78f),
+    uncheckedIconColor = MaterialTheme.colorScheme.onPrimary
+)
+
+@Composable
+fun BlinkServiceToggleCard(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val borderColor = if (checked) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+    }
+    val containerColor = if (checked) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val badgeBg = if (checked) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val badgeFg = if (checked) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        border = BorderStroke(1.5.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { onCheckedChange(!checked) }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = badgeBg
+                    ) {
+                        Text(
+                            text = if (checked) "运行中" else "就绪可开启",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = badgeFg,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = vividSwitchColors(),
+                thumbContent = {
+                    Icon(
+                        imageVector = if (checked) Icons.Rounded.Check else Icons.Rounded.PowerSettingsNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(SwitchDefaults.IconSize)
+                    )
+                }
+            )
+        }
+    }
+}
 
 @Composable
 fun TextInputDialog(
@@ -414,6 +530,10 @@ fun ClipboardSyncDialog(
         mutableStateOf(if (state.isRunning) state.roomKey else settings.clipboardRoomKey)
     }
     val parsedPort = portText.toIntOrNull()?.takeIf { it in 1..65535 }
+    val cleanRoom = roomKey.trim()
+    val pendingRunningChanges = state.isRunning &&
+        parsedPort != null &&
+        (state.port != parsedPort || state.roomKey != cleanRoom)
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -429,53 +549,45 @@ fun ClipboardSyncDialog(
         onDismissRequest = onDismiss,
         title = { Text("局域网剪贴板同步 (端口 ${parsedPort ?: ClipboardSyncProtocol.DEFAULT_PORT})") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("文本 + 截图/图片双向同步", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            text = if (state.isRunning) {
-                                "已在线：${state.onlinePeers.size} 台设备 · 手机截屏自动秒推电脑"
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                BlinkServiceToggleCard(
+                    title = "剪贴板双向同步",
+                    subtitle = if (state.isRunning) {
+                        "端口 ${state.port} · 在线 ${state.onlinePeers.size} 台 · 收到电脑内容自动写入手机剪贴板并通知"
+                    } else {
+                        "点击开启文本 + 截图/图片双向同步（免点击自动写入手机剪贴板）"
+                    },
+                    checked = state.isRunning,
+                    onCheckedChange = { enable ->
+                        if (enable) {
+                            val targetPort = parsedPort
+                            if (targetPort == null) {
+                                onNotice("请输入有效的端口号 (1 - 65535)")
                             } else {
-                                "关闭状态（开启后支持文本与最高 16 MB 截图同步）"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = state.isRunning,
-                        onCheckedChange = { enable ->
-                            if (enable) {
-                                val targetPort = parsedPort
-                                if (targetPort == null) {
-                                    onNotice("请输入有效的端口号 (1 - 65535)")
-                                } else {
-                                    settings.clipboardPort = targetPort
-                                    settings.clipboardRoomKey = roomKey.trim()
-                                    ClipboardSyncManager.start(
-                                        context = context,
-                                        roomKey = roomKey.trim(),
-                                        port = targetPort
-                                    )
-                                }
-                            } else {
-                                ClipboardSyncManager.stop(context)
+                                settings.clipboardPort = targetPort
+                                settings.clipboardRoomKey = cleanRoom
+                                ClipboardSyncManager.start(
+                                    context = context,
+                                    roomKey = cleanRoom,
+                                    port = targetPort
+                                )
                             }
+                        } else {
+                            parsedPort?.let { settings.clipboardPort = it }
+                            settings.clipboardRoomKey = cleanRoom
+                            ClipboardSyncManager.stop(context)
                         }
-                    )
-                }
+                    }
+                )
 
                 OutlinedTextField(
                     value = portText,
                     onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
                     label = { Text("UDP / TCP 同步端口（默认 52442，需与电脑端一致）") },
                     singleLine = true,
-                    enabled = !state.isRunning,
                     isError = parsedPort == null,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -485,9 +597,16 @@ fun ClipboardSyncDialog(
                     onValueChange = { roomKey = it },
                     label = { Text("房间口令（留空为公共房间，需与电脑端一致）") },
                     singleLine = true,
-                    enabled = !state.isRunning,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                if (pendingRunningChanges) {
+                    Text(
+                        text = "已修改端口或房间口令，点击右下角「完成」即可保存并重启同步生效",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
 
                 state.lastError?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
@@ -531,7 +650,7 @@ fun ClipboardSyncDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 210.dp)
+                            .heightIn(max = 200.dp)
                     ) {
                         items(state.history.take(12)) { item ->
                             val imgFile = item.imageFilePath?.let { File(it) }?.takeIf { it.isFile }
@@ -542,7 +661,11 @@ fun ClipboardSyncDialog(
                                     .fillMaxWidth()
                                     .clickable {
                                         if (imgFile != null) {
-                                            val ok = ClipboardSyncManager.applyImageToAndroidClipboard(context, imgFile)
+                                            val ok = ClipboardSyncManager.applyImageToAndroidClipboard(
+                                                context,
+                                                imgFile,
+                                                item.mimeType
+                                            )
                                             onNotice(if (ok) "图片已写入系统剪贴板" else "图片暂存已过期")
                                         } else {
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -582,7 +705,11 @@ fun ClipboardSyncDialog(
                                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 TextButton(
                                                     onClick = {
-                                                        val ok = ClipboardSyncManager.applyImageToAndroidClipboard(context, imgFile)
+                                                        val ok = ClipboardSyncManager.applyImageToAndroidClipboard(
+                                                            context,
+                                                            imgFile,
+                                                            item.mimeType
+                                                        )
                                                         onNotice(if (ok) "图片已写入系统剪贴板" else "图片暂存已过期")
                                                     }
                                                 ) {
@@ -602,7 +729,7 @@ fun ClipboardSyncDialog(
                                                         }
                                                     }
                                                 ) {
-                                                    Text("分享", style = MaterialTheme.typography.labelSmall)
+                                                    Text("分享/打开", style = MaterialTheme.typography.labelSmall)
                                                 }
                                                 TextButton(
                                                     onClick = {
@@ -643,7 +770,38 @@ fun ClipboardSyncDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val targetPort = parsedPort
+                    if (targetPort == null) {
+                        onNotice("请输入有效的端口号 (1 - 65535)")
+                        return@TextButton
+                    }
+                    val prevSavedPort = settings.clipboardPort
+                    val prevSavedRoom = settings.clipboardRoomKey
+                    settings.clipboardPort = targetPort
+                    settings.clipboardRoomKey = cleanRoom
+
+                    if (state.isRunning && (state.port != targetPort || state.roomKey != cleanRoom)) {
+                        ClipboardSyncManager.start(
+                            context = context,
+                            roomKey = cleanRoom,
+                            port = targetPort
+                        )
+                        onNotice("剪贴板同步已切换至端口 $targetPort 并生效")
+                    } else if (!state.isRunning && (prevSavedPort != targetPort || prevSavedRoom != cleanRoom)) {
+                        onNotice("已保存剪贴板同步配置（端口 $targetPort）")
+                    }
+                    onDismiss()
+                }
+            ) {
+                Text("完成")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
     )
 }
 
@@ -677,6 +835,17 @@ fun PhoneShareDialog(
         mutableStateOf(if (state.isRunning) state.password else settings.phoneSharePassword)
     }
     val parsedPort = portText.toIntOrNull()?.takeIf { it in 1..65535 }
+    val normalizedRoot = rootPath.trim().ifEmpty { storageRoot }
+    val cleanUser = username.trim().ifEmpty { "blink" }
+
+    val pendingRunningChanges = state.isRunning && parsedPort != null && (
+        state.port != parsedPort ||
+            state.rootPath != normalizedRoot ||
+            state.readOnly != readOnly ||
+            state.requireAuth != requireAuth ||
+            state.username != cleanUser ||
+            state.password != password
+        )
 
     val quickFolders = remember(storageRoot) {
         listOf(
@@ -689,122 +858,65 @@ fun PhoneShareDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("手机反向共享给电脑") },
+        title = { Text("局域网文件共享 (端口 ${parsedPort ?: 52440})") },
         text = {
             Column(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.verticalScroll(rememberScrollState())
             ) {
                 Text(
-                    text = "开启后启动标准 RFC 4918 WebDAV 服务（兼容电脑端 Blink 自动发现、Windows 资源管理器映射与任意浏览器网页直传）。",
+                    text = "开启后启动标准 RFC 4918 WebDAV 文件服务器（支持电脑端 Blink 自动发现、Windows 资源管理器映射与任意浏览器网页直传）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("开启共享服务", style = MaterialTheme.typography.bodyMedium)
-                    Switch(
-                        checked = state.isRunning,
-                        onCheckedChange = { enable ->
-                            if (enable) {
-                                val targetPort = parsedPort
-                                val targetDir = File(rootPath.trim().ifEmpty { storageRoot })
-                                when {
-                                    targetPort == null -> onNotice("请输入有效的端口号 (1 - 65535)")
-                                    requireAuth && password.isEmpty() -> onNotice("启用密码保护时请先设置访问密码")
-                                    !targetDir.exists() || !targetDir.isDirectory -> onNotice("所选共享目录不存在")
-                                    else -> {
-                                        val cleanUser = username.trim().ifEmpty { "blink" }
-                                        settings.phoneSharePort = targetPort
-                                        settings.phoneShareRootPath = targetDir.absolutePath
-                                        settings.phoneShareReadOnly = readOnly
-                                        settings.phoneShareRequireAuth = requireAuth
-                                        settings.phoneShareUsername = cleanUser
-                                        settings.phoneSharePassword = password
-                                        PhoneShareManager.start(
-                                            context = context,
-                                            port = targetPort,
-                                            rootDir = targetDir,
-                                            readOnly = readOnly,
-                                            requireAuth = requireAuth,
-                                            username = cleanUser,
-                                            password = password
-                                        )
-                                    }
+
+                BlinkServiceToggleCard(
+                    title = "局域网文件共享服务",
+                    subtitle = if (state.isRunning) {
+                        "端口 ${state.port} · " + (if (state.readOnly) "只读模式" else "读写模式") + " · 局域网设备可直接访问"
+                    } else {
+                        "点击开启 WebDAV 与网页文件共享服务器（自动记忆上次端口与目录）"
+                    },
+                    checked = state.isRunning,
+                    onCheckedChange = { enable ->
+                        if (enable) {
+                            val targetPort = parsedPort
+                            val targetDir = File(normalizedRoot)
+                            when {
+                                targetPort == null -> onNotice("请输入有效的端口号 (1 - 65535)")
+                                requireAuth && password.isEmpty() -> onNotice("启用密码保护时请先设置访问密码")
+                                !targetDir.exists() || !targetDir.isDirectory -> onNotice("所选共享目录不存在")
+                                else -> {
+                                    settings.phoneSharePort = targetPort
+                                    settings.phoneShareRootPath = targetDir.absolutePath
+                                    settings.phoneShareReadOnly = readOnly
+                                    settings.phoneShareRequireAuth = requireAuth
+                                    settings.phoneShareUsername = cleanUser
+                                    settings.phoneSharePassword = password
+                                    PhoneShareManager.start(
+                                        context = context,
+                                        port = targetPort,
+                                        rootDir = targetDir,
+                                        readOnly = readOnly,
+                                        requireAuth = requireAuth,
+                                        username = cleanUser,
+                                        password = password
+                                    )
                                 }
-                            } else {
-                                PhoneShareManager.stop(context)
                             }
-                        }
-                    )
-                }
-                if (!state.isRunning) {
-                    OutlinedTextField(
-                        value = portText,
-                        onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
-                        label = { Text("WebDAV 服务端口（默认 52440）") },
-                        singleLine = true,
-                        isError = parsedPort == null,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Text("共享根目录：", style = MaterialTheme.typography.labelMedium)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        quickFolders.forEach { (label, path) ->
-                            FilterChip(
-                                selected = rootPath.trimEnd('/') == path.trimEnd('/'),
-                                onClick = { rootPath = path },
-                                label = { Text(label) }
-                            )
+                        } else {
+                            parsedPort?.let { settings.phoneSharePort = it }
+                            settings.phoneShareRootPath = normalizedRoot
+                            settings.phoneShareReadOnly = readOnly
+                            settings.phoneShareRequireAuth = requireAuth
+                            settings.phoneShareUsername = cleanUser
+                            settings.phoneSharePassword = password
+                            PhoneShareManager.stop(context)
                         }
                     }
-                    OutlinedTextField(
-                        value = rootPath,
-                        onValueChange = { rootPath = it },
-                        label = { Text("共享目录路径") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = readOnly,
-                            onCheckedChange = {
-                                readOnly = it
-                                settings.phoneShareReadOnly = it
-                            }
-                        )
-                        Text("只读共享（禁止电脑端写入删除）")
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = requireAuth,
-                            onCheckedChange = {
-                                requireAuth = it
-                                settings.phoneShareRequireAuth = it
-                            }
-                        )
-                        Text("启用密码保护")
-                    }
-                    if (requireAuth) {
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = { username = it },
-                            label = { Text("访问用户名（默认 blink）") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = { Text("访问密码") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                } else {
+                )
+
+                if (state.isRunning) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.primaryContainer,
@@ -813,11 +925,11 @@ fun PhoneShareDialog(
                             .clickable {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText("Blink Share URL", state.davUrl))
-                                onNotice("已复制手机 WebDAV 地址")
+                                onNotice("已复制局域网 WebDAV 地址")
                             }
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
-                            Text("手机 WebDAV 地址（点击复制）", style = MaterialTheme.typography.labelSmall)
+                            Text("局域网 WebDAV 地址（点击复制）", style = MaterialTheme.typography.labelSmall)
                             Spacer(Modifier.height(2.dp))
                             Text(state.davUrl, style = MaterialTheme.typography.bodyMedium)
                         }
@@ -830,26 +942,172 @@ fun PhoneShareDialog(
                             .clickable {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText("Blink Web URL", state.webUrl))
-                                onNotice("已复制浏览器直传网页地址")
+                                onNotice("已复制浏览器网页共享地址")
                             }
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
-                            Text("浏览器网页直传中心（任意设备浏览器打开，点击复制）", style = MaterialTheme.typography.labelSmall)
+                            Text("浏览器网页共享中心（任意设备浏览器打开，点击复制）", style = MaterialTheme.typography.labelSmall)
                             Spacer(Modifier.height(2.dp))
                             Text(state.webUrl, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
-                    Text(
-                        text = "当前共享目录：${state.rootPath}" + if (state.readOnly) "（只读）" else "（可读写）",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                }
+
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                    label = { Text("文件服务端口（默认 52440）") },
+                    singleLine = true,
+                    isError = parsedPort == null,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("共享根目录：", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    quickFolders.forEach { (label, path) ->
+                        FilterChip(
+                            selected = rootPath.trimEnd('/') == path.trimEnd('/'),
+                            onClick = { rootPath = path },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = rootPath,
+                    onValueChange = { rootPath = it },
+                    label = { Text("共享目录路径") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { readOnly = !readOnly }
+                ) {
+                    Checkbox(
+                        checked = readOnly,
+                        onCheckedChange = { readOnly = it }
+                    )
+                    Text("只读共享（禁止远端设备写入或删除）")
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { requireAuth = !requireAuth }
+                ) {
+                    Checkbox(
+                        checked = requireAuth,
+                        onCheckedChange = { requireAuth = it }
+                    )
+                    Text("启用账号密码保护")
+                }
+                if (requireAuth) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("访问用户名（默认 blink）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("访问密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
+
+                if (pendingRunningChanges) {
+                    Text(
+                        text = "已修改端口或共享配置，点击右下角「完成」即可保存并热重启生效",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
                 state.error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val targetPort = parsedPort
+                    val targetDir = File(normalizedRoot)
+                    when {
+                        targetPort == null -> {
+                            onNotice("请输入有效的端口号 (1 - 65535)")
+                            return@TextButton
+                        }
+                        requireAuth && password.isEmpty() -> {
+                            onNotice("启用密码保护时请先设置访问密码")
+                            return@TextButton
+                        }
+                        !targetDir.exists() || !targetDir.isDirectory -> {
+                            onNotice("所选共享目录不存在")
+                            return@TextButton
+                        }
+                    }
+
+                    val prevPort = settings.phoneSharePort
+                    val prevRoot = settings.phoneShareRootPath
+                    val prevRo = settings.phoneShareReadOnly
+                    val prevAuth = settings.phoneShareRequireAuth
+                    val prevUser = settings.phoneShareUsername
+                    val prevPass = settings.phoneSharePassword
+
+                    settings.phoneSharePort = targetPort
+                    settings.phoneShareRootPath = targetDir.absolutePath
+                    settings.phoneShareReadOnly = readOnly
+                    settings.phoneShareRequireAuth = requireAuth
+                    settings.phoneShareUsername = cleanUser
+                    settings.phoneSharePassword = password
+
+                    val runningChanged = state.isRunning && (
+                        state.port != targetPort ||
+                            state.rootPath != targetDir.absolutePath ||
+                            state.readOnly != readOnly ||
+                            state.requireAuth != requireAuth ||
+                            state.username != cleanUser ||
+                            state.password != password
+                        )
+                    val savedChanged = prevPort != targetPort ||
+                        prevRoot != targetDir.absolutePath ||
+                        prevRo != readOnly ||
+                        prevAuth != requireAuth ||
+                        prevUser != cleanUser ||
+                        prevPass != password
+
+                    if (runningChanged) {
+                        val started = PhoneShareManager.start(
+                            context = context,
+                            port = targetPort,
+                            rootDir = targetDir,
+                            readOnly = readOnly,
+                            requireAuth = requireAuth,
+                            username = cleanUser,
+                            password = password
+                        )
+                        if (!started) {
+                            onNotice(PhoneShareManager.state.value.error ?: "端口 $targetPort 启动失败")
+                            return@TextButton
+                        }
+                        onNotice("局域网文件共享配置已更新并生效（端口 $targetPort）")
+                    } else if (!state.isRunning && savedChanged) {
+                        onNotice("已保存局域网文件共享配置（端口 $targetPort）")
+                    }
+                    onDismiss()
+                }
+            ) {
+                Text("完成")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
     )
 }

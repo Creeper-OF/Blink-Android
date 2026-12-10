@@ -23,8 +23,8 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.SdStorage
-import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,6 +59,7 @@ fun BlinkDrawerContent(
     clipboardPeerCount: Int,
     clipboardPort: Int,
     phoneShareRunning: Boolean,
+    phoneSharePort: Int = 52440,
     onGoHome: () -> Unit,
     onOpenSystemRoot: () -> Unit,
     onOpenInternalStorage: () -> Unit,
@@ -305,9 +306,9 @@ fun BlinkDrawerContent(
             NavigationDrawerItem(
                 label = {
                     Column {
-                        Text("手机共享给电脑")
+                        Text("局域网文件共享")
                         Text(
-                            text = if (phoneShareRunning) "已开启局域网 WebDAV" else "未开启",
+                            text = if (phoneShareRunning) "运行中 (端口 $phoneSharePort) · WebDAV / 网页直传" else "未开启 (端口 $phoneSharePort)",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (phoneShareRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )

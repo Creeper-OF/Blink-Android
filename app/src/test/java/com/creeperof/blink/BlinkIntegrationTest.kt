@@ -640,6 +640,7 @@ class BlinkIntegrationTest {
             // 5. HTML5 Browser Share Center on GET / and GET /browse/Phone/
             val rootHtml = rawHttpClose("GET / HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nConnection: close\r\n\r\n")
             assertTrue(rootHtml.contains("200 OK") && rootHtml.contains("text/html") && rootHtml.contains("/browse/Phone/"))
+            assertTrue(rootHtml.contains("Blink 局域网文件共享"))
             val dirHtml = rawHttpClose("GET /browse/Phone/ HTTP/1.1\r\nHost: 127.0.0.1:$freePort\r\nConnection: close\r\n\r\n")
             assertTrue(dirHtml.contains("200 OK") && dirHtml.contains("chunked.txt"))
 
@@ -700,5 +701,66 @@ class BlinkIntegrationTest {
         assertTrue(guardB.shouldAcceptRemote(parsed.originId, parsed.seq, parsed.sha256, nowMs = 10_100L))
         assertTrue(!guardB.shouldAcceptRemote(parsed.originId, parsed.seq, parsed.sha256, nowMs = 10_200L))
         assertEquals(null, guardB.shouldBroadcastLocal(parsed.text, nowMs = 10_500L))
+    }
+
+    @Test
+    fun localWebDavHotPortSwitchBindsNewPortAndReleasesOldPort() {
+        val tempRoot = Files.createTempDirectory("blink_hot_port_v091").toFile()
+        File(tempRoot, "ping.txt").writeText("pong-v091")
+        val portA = ServerSocket(0).use { it.localPort }
+        var portB = ServerSocket(0).use { it.localPort }
+        while (portB == portA) {
+            portB = ServerSocket(0).use { it.localPort }
+        }
+
+        val srvA = BlinkLocalWebDavServer(
+            PhoneShareConfig(
+                rootDir = tempRoot,
+                shareAlias = "Phone",
+                deviceName = "BlinkPhone",
+                port = portA,
+                readOnly = false,
+                requireAuth = false
+            )
+        )
+        var srvB: BlinkLocalWebDavServer? = null
+        try {
+            srvA.start()
+            Thread.sleep(80)
+            val connA = (URL("http://127.0.0.1:$portA/Phone/ping.txt").openConnection() as HttpURLConnection)
+            assertEquals(200, connA.responseCode)
+            assertEquals("pong-v091", connA.inputStream.bufferedReader().readText())
+            connA.disconnect()
+
+            // Simulate user changing port and tapping "完成" -> hot stop + start on new port
+            srvA.stop()
+            srvB = BlinkLocalWebDavServer(
+                PhoneShareConfig(
+                    rootDir = tempRoot,
+                    shareAlias = "Phone",
+                    deviceName = "BlinkPhone",
+                    port = portB,
+                    readOnly = true,
+                    requireAuth = false
+                )
+            )
+            srvB.start()
+            Thread.sleep(80)
+
+            val oldClosed = runCatching {
+                Socket("127.0.0.1", portA).close()
+                false
+            }.getOrDefault(true)
+            assertTrue(oldClosed)
+
+            val connB = (URL("http://127.0.0.1:$portB/Phone/ping.txt").openConnection() as HttpURLConnection)
+            assertEquals(200, connB.responseCode)
+            assertEquals("pong-v091", connB.inputStream.bufferedReader().readText())
+            connB.disconnect()
+        } finally {
+            runCatching { srvA.stop() }
+            runCatching { srvB?.stop() }
+            tempRoot.deleteRecursively()
+        }
     }
 }

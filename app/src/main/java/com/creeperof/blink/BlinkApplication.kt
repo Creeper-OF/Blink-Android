@@ -11,6 +11,7 @@ import com.creeperof.blink.data.MediaThumbnailFetcher
 import com.creeperof.blink.data.RemoteMediaThumbnailFetcher
 import com.creeperof.blink.protocol.BlinkWebDavClient
 import com.creeperof.blink.protocol.LanNetworkUtils
+import com.creeperof.blink.service.BlinkResidentService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,6 +23,9 @@ class BlinkApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         LanNetworkUtils.init(this)
+        runCatching {
+            BlinkResidentService.restoreSavedBackgroundServices(this, fromBoot = false)
+        }
         appScope.launch {
             runCatching { CacheManager.cleanupStartupOrphansAndEnforceLru(this@BlinkApplication) }
         }

@@ -468,14 +468,14 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
 
         val html = StringBuilder(4096)
         html.append("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>")
-            .append("<title>").append(title).append(" - Blink 手机文件共享</title>")
+            .append("<title>").append(title).append(" - Blink 局域网文件共享</title>")
             .append("<style>body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#111318;color:#eef2f7;margin:0;padding:20px}")
             .append(".wrap{max-width:920px;margin:0 auto}h1{font-size:19px;margin:0 0 6px}.sub{color:#8c96a8;font-size:12px;margin:0 0 16px}")
             .append(".card{background:#1b1f27;border-radius:12px;padding:8px 16px;border:1px solid #2b3140}")
             .append("a{color:#7cc4ff;text-decoration:none;word-break:break-all}a:hover{text-decoration:underline}")
             .append(".row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 4px;border-bottom:1px solid #252b38}")
             .append(".row:last-child{border-bottom:none}.meta{color:#8c96a8;font-size:12px;white-space:nowrap}</style></head><body><div class='wrap'>")
-            .append("<h1>").append(title).append(" · Blink 手机共享中心</h1>")
+            .append("<h1>").append(title).append(" · Blink 局域网文件共享</h1>")
             .append("<p class='sub'>WebDAV 挂载地址：/dav/ · 当前模式：").append(if (config.readOnly) "只读共享" else "读写共享").append("</p>")
             .append("<div class='card'>")
 

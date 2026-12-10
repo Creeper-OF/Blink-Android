@@ -23,6 +23,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -115,6 +117,7 @@ import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.RemoteStreamProxyServer
 import com.creeperof.blink.protocol.UpdateChecker
 import com.creeperof.blink.protocol.WebDavEntry
+import com.creeperof.blink.service.BlinkResidentService
 import com.creeperof.blink.service.ClipboardSyncManager
 import com.creeperof.blink.service.PhoneShareManager
 import com.creeperof.blink.ui.components.AddManualPeerDialog
@@ -134,6 +137,7 @@ import com.creeperof.blink.ui.components.TextInputDialog
 import com.creeperof.blink.ui.components.TransferBanner
 import com.creeperof.blink.ui.components.ViewOptionsDialog
 import com.creeperof.blink.ui.components.rememberBlinkToastState
+import com.creeperof.blink.ui.components.vividSwitchColors
 import com.creeperof.blink.ui.viewer.ExternalSubtitleTrack
 import com.creeperof.blink.ui.viewer.MediaViewerPayload
 import com.creeperof.blink.ui.viewer.MediaViewerScreen
@@ -299,6 +303,7 @@ fun BlinkApp(
                     clipboardPeerCount = clipboardState.onlinePeers.size,
                     clipboardPort = if (clipboardState.isRunning) clipboardState.port else AppSettingsStore(context).clipboardPort,
                     phoneShareRunning = phoneShareState.isRunning,
+                    phoneSharePort = if (phoneShareState.isRunning) phoneShareState.port else AppSettingsStore(context).phoneSharePort,
                     onGoHome = {
                         scope.launch { drawerState.close() }
                         viewModel.navigateHome(state.activePane)
@@ -904,6 +909,8 @@ fun BlinkApp(
             onToggleSystemStorage = { viewModel.setShowSystemStorage(it) },
             onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
             onSelectThemeMode = { viewModel.setThemeMode(it) },
+            onEnsureNotifPermission = ensureNotifPermission,
+            onNotice = { hudToast.show(it) },
             onDismiss = { showSettingsDialog = false }
         )
     }
@@ -1626,17 +1633,43 @@ private fun SettingsDialog(
     onToggleSystemStorage: (Boolean) -> Unit,
     onToggleHiddenFiles: (Boolean) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onEnsureNotifPermission: () -> Unit,
+    onNotice: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val settings = remember(context) { AppSettingsStore(context) }
+    var bootAutoStart by remember { mutableStateOf(settings.bootAutoStart) }
+    var allowResident by remember { mutableStateOf(settings.allowBackgroundResident) }
+    var batteryUnrestricted by remember {
+        mutableStateOf(BlinkResidentService.isIgnoringBatteryOptimizations(context))
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryUnrestricted = BlinkResidentService.isIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("设置") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleSystemStorage(!showSystemStorage) }
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("显示系统存储", style = MaterialTheme.typography.bodyMedium)
@@ -1646,12 +1679,18 @@ private fun SettingsDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(checked = showSystemStorage, onCheckedChange = onToggleSystemStorage)
+                    Switch(
+                        checked = showSystemStorage,
+                        onCheckedChange = onToggleSystemStorage,
+                        colors = vividSwitchColors()
+                    )
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleHiddenFiles(!showHiddenFiles) }
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("显示隐藏文件", style = MaterialTheme.typography.bodyMedium)
@@ -1661,7 +1700,11 @@ private fun SettingsDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(checked = showHiddenFiles, onCheckedChange = onToggleHiddenFiles)
+                    Switch(
+                        checked = showHiddenFiles,
+                        onCheckedChange = onToggleHiddenFiles,
+                        colors = vividSwitchColors()
+                    )
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("外观主题", style = MaterialTheme.typography.bodyMedium)
@@ -1675,6 +1718,108 @@ private fun SettingsDialog(
                         }
                     }
                 }
+
+                HorizontalDivider()
+
+                Text(
+                    text = "后台与自启",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                val updateBootAutoStart: (Boolean) -> Unit = { enable ->
+                    bootAutoStart = enable
+                    settings.bootAutoStart = enable
+                    if (enable) {
+                        onEnsureNotifPermission()
+                        onNotice("已开启开机自启，将自动恢复已开启的共享与剪贴板服务")
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { updateBootAutoStart(!bootAutoStart) }
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("开机自启", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "手机重启后自动恢复上次开启的局域网文件共享与剪贴板同步",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = bootAutoStart,
+                        onCheckedChange = updateBootAutoStart,
+                        colors = vividSwitchColors()
+                    )
+                }
+
+                val updateAllowResident: (Boolean) -> Unit = { enable ->
+                    allowResident = enable
+                    settings.allowBackgroundResident = enable
+                    if (enable) {
+                        onEnsureNotifPermission()
+                    }
+                    BlinkResidentService.syncResidentState(context)
+                    if (enable && !batteryUnrestricted) {
+                        BlinkResidentService.requestIgnoreBatteryOptimizations(context)
+                    }
+                    onNotice(if (enable) "已开启后台常驻守护服务" else "已关闭后台常驻守护服务")
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { updateAllowResident(!allowResident) }
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("允许后台常驻", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "保持常驻守护通知与低功耗 Wi-Fi 锁，退到后台或锁屏不断连",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = allowResident,
+                        onCheckedChange = updateAllowResident,
+                        colors = vividSwitchColors()
+                    )
+                }
+
+                Text(
+                    text = if (batteryUnrestricted) {
+                        "省电白名单状态：已豁免后台电池限制（推荐）"
+                    } else {
+                        "省电白名单状态：未豁免（建议开启防止系统杀后台或拦截自启）"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (batteryUnrestricted) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+
+                if (!batteryUnrestricted) {
+                    OutlinedButton(
+                        onClick = { BlinkResidentService.requestIgnoreBatteryOptimizations(context) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("一键加入后台无限制白名单")
+                    }
+                }
+                TextButton(
+                    onClick = { BlinkResidentService.openAppSystemSettings(context) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("打开系统自启 / 后台权限页")
+                }
+
                 HorizontalDivider()
                 CacheManagementSection()
                 HorizontalDivider()
