@@ -4,10 +4,15 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,10 +24,12 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderCopy
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.creeperof.blink.data.TransferDirection
 import com.creeperof.blink.data.TransferStatus
 import com.creeperof.blink.data.TransferTask
@@ -50,10 +58,11 @@ import com.creeperof.blink.service.TransferManager
 /**
  * Self-contained transfer progress banner that subscribes to `TransferManager.tasks` locally
  * (avoiding whole-workspace recomposition on progress ticks) and opens a full Transfer Queue
- * management dialog on tap.
+ * management dialog on tap, with 1-tap target locate (`定位`) on completed items.
  */
 @Composable
 fun TransferBanner(
+    onLocateTask: ((TransferTask) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -105,6 +114,17 @@ fun TransferBanner(
                             Icon(Icons.Rounded.Close, contentDescription = "取消传输")
                         }
                     } else {
+                        if (primary.canLocate && onLocateTask != null) {
+                            FilledTonalButton(
+                                onClick = { onLocateTask(primary) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(Icons.Rounded.MyLocation, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("定位", fontSize = 11.sp)
+                            }
+                        }
                         if (primary.status == TransferStatus.FAILED || primary.status == TransferStatus.CANCELLED) {
                             IconButton(onClick = { TransferManager.retryTask(primary.id) }) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = "重试")
@@ -166,9 +186,25 @@ fun TransferBanner(
                                     IconButton(onClick = { TransferManager.cancelTask(task.id, context) }) {
                                         Icon(Icons.Rounded.Close, contentDescription = "取消")
                                     }
-                                } else if (task.status == TransferStatus.FAILED || task.status == TransferStatus.CANCELLED) {
-                                    IconButton(onClick = { TransferManager.retryTask(task.id) }) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = "重试")
+                                } else {
+                                    if (task.canLocate && onLocateTask != null) {
+                                        TextButton(
+                                            onClick = {
+                                                showQueueDialog = false
+                                                onLocateTask(task)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(30.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.MyLocation, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("定位", fontSize = 11.sp)
+                                        }
+                                    }
+                                    if (task.status == TransferStatus.FAILED || task.status == TransferStatus.CANCELLED) {
+                                        IconButton(onClick = { TransferManager.retryTask(task.id) }) {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = "重试")
+                                        }
                                     }
                                 }
                             }

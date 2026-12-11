@@ -83,6 +83,21 @@ class LocalFileRepository(
     }
 
     /**
+     * Fast non-blocking child subfolder listing for the lazy drawer directory tree.
+     */
+    suspend fun listChildDirectories(
+        dir: File,
+        showHidden: Boolean = false
+    ): List<LocalFileItem> = withContext(Dispatchers.IO) {
+        if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
+        dir.listFiles()?.asSequence().orEmpty()
+            .filter { it.isDirectory && (showHidden || !it.name.startsWith(".")) }
+            .map { LocalFileItem.fromFile(it) }
+            .sortedBy { it.name.lowercase() }
+            .toList()
+    }
+
+    /**
      * Unified fast MediaStore folder-group scan for ALL indexable categories:
      * - IMAGE / VIDEO / AUDIO: single-pass MediaStore BUCKET_ID scan
      * - DOCUMENT / APK / ARCHIVE: MediaStore.Files SQL extension index + parent folder grouping
@@ -627,6 +642,7 @@ class LocalFileRepository(
         if (target.exists()) throw IOException("同名文件或文件夹已存在：$clean")
         if (!target.mkdirs()) throw IOException("无法创建文件夹：$clean")
         FolderChildCountCache.invalidate(parent.absolutePath)
+        FolderTreeSizeCache.invalidateAncestors(parent.absolutePath)
         target
     }
 
@@ -636,6 +652,7 @@ class LocalFileRepository(
         if (target.exists()) throw IOException("同名文件或文件夹已存在：$clean")
         if (!target.createNewFile()) throw IOException("无法创建文件：$clean")
         FolderChildCountCache.invalidate(parent.absolutePath)
+        FolderTreeSizeCache.invalidateAncestors(parent.absolutePath)
         notifyMediaScanner(listOf(target.absolutePath))
         target
     }
@@ -647,6 +664,8 @@ class LocalFileRepository(
         if (dest.exists()) throw IOException("目标名称已存在：$clean")
         if (!target.renameTo(dest)) throw IOException("重命名失败")
         FolderChildCountCache.invalidate(target.parentFile?.absolutePath)
+        FolderTreeSizeCache.invalidateAncestors(oldPath)
+        FolderTreeSizeCache.invalidateAncestors(dest.absolutePath)
         notifyMediaScanner(listOf(oldPath, dest.absolutePath))
         dest
     }
@@ -662,6 +681,7 @@ class LocalFileRepository(
             if (!ok) throw IOException("删除失败：${file.name}")
             deletedPaths += abs
             FolderChildCountCache.invalidate(parentAbs)
+            FolderTreeSizeCache.invalidateAncestors(abs)
         }
         notifyMediaScanner(deletedPaths)
     }
@@ -733,6 +753,7 @@ class LocalFileRepository(
             }
         }
         FolderChildCountCache.invalidate(destDir.absolutePath)
+        FolderTreeSizeCache.invalidateAncestors(destDir.absolutePath)
         notifyMediaScanner(touched)
     }
 
@@ -784,8 +805,10 @@ class LocalFileRepository(
                 touched += target.absolutePath
             }
             FolderChildCountCache.invalidate(oldParent)
+            FolderTreeSizeCache.invalidateAncestors(oldPath)
         }
         FolderChildCountCache.invalidate(destDir.absolutePath)
+        FolderTreeSizeCache.invalidateAncestors(destDir.absolutePath)
         notifyMediaScanner(touched)
     }
 
@@ -837,6 +860,7 @@ class LocalFileRepository(
             throw e
         }
         FolderChildCountCache.invalidate(destZip.parentFile?.absolutePath)
+        FolderTreeSizeCache.invalidateAncestors(destZip.parentFile?.absolutePath)
         notifyMediaScanner(listOf(destZip.absolutePath))
         destZip
     }
@@ -893,6 +917,7 @@ class LocalFileRepository(
         }
         FolderChildCountCache.invalidate(destDir.parentFile?.absolutePath)
         FolderChildCountCache.invalidate(destDir.absolutePath)
+        FolderTreeSizeCache.invalidateAncestors(destDir.absolutePath)
         notifyMediaScanner(touched)
         destDir
     }
@@ -928,10 +953,20 @@ class LocalFileRepository(
     }
 
     companion object {
-        fun sortItems(items: List<LocalFileItem>, spec: SortSpec): List<LocalFileItem> {
+        fun sortItems(
+            items: List<LocalFileItem>,
+            spec: SortSpec,
+            folderSizeLookup: ((LocalFileItem) -> Long?)? = null
+        ): List<LocalFileItem> {
             val inner: Comparator<LocalFileItem> = when (spec.field) {
                 SortField.NAME -> compareBy { it.name.lowercase() }
-                SortField.SIZE -> compareBy<LocalFileItem> { it.sizeBytes }.thenBy { it.name.lowercase() }
+                SortField.SIZE -> compareBy<LocalFileItem> { item ->
+                    if (item.isDirectory) {
+                        folderSizeLookup?.invoke(item) ?: FolderTreeSizeCache.peek(item.path) ?: -1L
+                    } else {
+                        item.sizeBytes
+                    }
+                }.thenBy { it.name.lowercase() }
                 SortField.TIME -> compareBy<LocalFileItem> { it.lastModified }.thenBy { it.name.lowercase() }
                 SortField.TYPE -> compareBy<LocalFileItem> { it.extension }.thenBy { it.name.lowercase() }
             }

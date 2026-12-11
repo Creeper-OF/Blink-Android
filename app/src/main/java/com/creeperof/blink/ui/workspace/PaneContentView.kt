@@ -1,8 +1,10 @@
 package com.creeperof.blink.ui.workspace
 
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -15,13 +17,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -31,17 +36,22 @@ import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material3.Button
@@ -60,6 +70,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +85,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,7 +95,11 @@ import coil.request.ImageRequest
 import com.creeperof.blink.data.CategoryFolderGroup
 import com.creeperof.blink.data.ExternalStorageVolume
 import com.creeperof.blink.data.FileCategory
+import com.creeperof.blink.data.FileGroupMode
+import com.creeperof.blink.data.FileItemGroup
+import com.creeperof.blink.data.FileListGrouper
 import com.creeperof.blink.data.FolderChildCountCache
+import com.creeperof.blink.data.FolderTreeSizeCache
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.RemoteThumbRequest
 import com.creeperof.blink.data.StorageSpaceInfo
@@ -108,6 +125,62 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+private sealed interface GroupedRenderEntry<out T> {
+    val renderKey: String
+
+    data class Header(
+        val groupId: String,
+        val title: String,
+        val count: Int,
+        val collapsed: Boolean,
+        val allSelected: Boolean,
+        val itemKeys: List<String>
+    ) : GroupedRenderEntry<Nothing> {
+        override val renderKey: String = "__header__:$groupId"
+    }
+
+    data class Item<T>(
+        val value: T,
+        val itemKey: String
+    ) : GroupedRenderEntry<T> {
+        override val renderKey: String = itemKey
+    }
+}
+
+private fun <T> buildGroupedRenderEntries(
+    rawItems: List<T>,
+    groups: List<FileItemGroup<T>>,
+    groupMode: FileGroupMode,
+    collapsedIds: Set<String>,
+    selectedKeys: Set<String>,
+    keyOf: (T) -> String
+): List<GroupedRenderEntry<T>> {
+    if (groupMode == FileGroupMode.NONE || groups.isEmpty()) {
+        return rawItems.map { GroupedRenderEntry.Item(it, keyOf(it)) }
+    }
+    val out = ArrayList<GroupedRenderEntry<T>>(rawItems.size + groups.size)
+    for (g in groups) {
+        val collapsed = g.id in collapsedIds
+        val allSel = g.itemKeys.isNotEmpty() && selectedKeys.containsAll(g.itemKeys)
+        out.add(
+            GroupedRenderEntry.Header(
+                groupId = g.id,
+                title = g.title,
+                count = g.items.size,
+                collapsed = collapsed,
+                allSelected = allSel,
+                itemKeys = g.itemKeys
+            )
+        )
+        if (!collapsed) {
+            for (item in g.items) {
+                out.add(GroupedRenderEntry.Item(item, keyOf(item)))
+            }
+        }
+    }
+    return out
+}
 
 /**
  * Packs items strictly in order into justified horizontal rows (Windows Photos style)
@@ -193,6 +266,10 @@ fun PaneContentView(
     onRemoteDelete: (WebDavEntry) -> Unit,
     onRemoteProperties: (WebDavEntry) -> Unit = {},
     onSelectKeys: (Set<String>) -> Unit,
+    onToggleGroupCollapsed: (String) -> Unit = {},
+    onToggleGroupSelection: (List<String>) -> Unit = {},
+    onLocateLocalResult: ((LocalFileItem) -> Unit)? = null,
+    onLocateRemoteResult: ((WebDavEntry) -> Unit)? = null,
     homeTileOrder: List<String> = emptyList(),
     onLongPressHomeTile: (String) -> Unit = {},
     onZipEntryClick: (ZipVirtualEntry) -> Unit = {},
@@ -210,6 +287,12 @@ fun PaneContentView(
             onFocusPane()
         } else {
             action()
+        }
+    }
+
+    val filterHeaderKeys: (Set<String>) -> Unit = remember(onSelectKeys) {
+        { rawKeys ->
+            onSelectKeys(rawKeys.filterNot { it.startsWith("__header__:") }.toSet())
         }
     }
 
@@ -355,6 +438,7 @@ fun PaneContentView(
                 }
 
                 is PaneMode.LocalDir, is PaneMode.LocalCategory -> {
+                    val folderSizeVersion by FolderTreeSizeCache.version.collectAsState()
                     val isGroupableCategory = mode is PaneMode.LocalCategory &&
                         mode.category != FileCategory.RECENT &&
                         mode.category != FileCategory.DOWNLOAD
@@ -438,17 +522,52 @@ fun PaneContentView(
                             }
                         }
                         else -> {
+                            val isShowingRecursiveResults = isActive && recursiveSearchResults != null
                             val items = when {
-                                isActive && recursiveSearchResults != null -> recursiveSearchResults
+                                isShowingRecursiveResults -> recursiveSearchResults!!
                                 searchQuery.isBlank() || !isActive -> pane.localItems
                                 else -> {
                                     val q = searchQuery.trim().lowercase()
                                     pane.localItems.filter { it.name.lowercase().contains(q) }
                                 }
                             }
+
+                            // Non-blocking background size aggregation for subfolders in current LocalDir
+                            LaunchedEffect(mode, items) {
+                                if (mode is PaneMode.LocalDir && !isShowingRecursiveResults) {
+                                    items.asSequence().filter { it.isDirectory }.take(48).forEach { dirItem ->
+                                        FolderTreeSizeCache.requestAsync(dirItem.file)
+                                    }
+                                }
+                            }
+
+                            val maxItemBytes = remember(items, folderSizeVersion, mode) {
+                                if (mode is PaneMode.LocalDir) {
+                                    items.maxOfOrNull { item ->
+                                        if (item.isDirectory) (FolderTreeSizeCache.peek(item.path) ?: 0L) else item.sizeBytes
+                                    }?.coerceAtLeast(1L) ?: 1L
+                                } else 0L
+                            }
+
+                            val groupMode = pane.viewPrefs.groupMode
+                            val itemGroups = remember(items, groupMode, folderSizeVersion) {
+                                FileListGrouper.groupLocalItems(items, groupMode)
+                            }
+                            val flatEntries = remember(items, itemGroups, groupMode, pane.collapsedGroupIds, pane.selectedKeys) {
+                                buildGroupedRenderEntries(
+                                    rawItems = items,
+                                    groups = itemGroups,
+                                    groupMode = groupMode,
+                                    collapsedIds = pane.collapsedGroupIds,
+                                    selectedKeys = pane.selectedKeys,
+                                    keyOf = { it.path }
+                                )
+                            }
+                            val locateTargetNorm = pane.locateTargetKey?.trimEnd('/')
+
                             when {
                                 items.isEmpty() -> Text(
-                                    text = "目录为空",
+                                    text = if (isShowingRecursiveResults) "未搜索到匹配文件" else "目录为空",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.align(Alignment.Center)
@@ -465,6 +584,14 @@ fun PaneContentView(
                                         }
                                         val rows = remember(items, waterfallColumns) {
                                             packJustifiedRows(items, waterfallColumns) { it.aspectRatio ?: WaterfallVisualCache.peekRatio(it.path) ?: 1f }
+                                        }
+                                        LaunchedEffect(locateTargetNorm, pane.locatePulseToken, rows.size) {
+                                            val target = locateTargetNorm ?: return@LaunchedEffect
+                                            val rowIdx = rows.indexOfFirst { r -> r.any { it.first.path.trimEnd('/') == target } }
+                                            if (rowIdx >= 0) {
+                                                val vis = listState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: 4
+                                                listState.animateScrollToItem((rowIdx - vis / 2).coerceAtLeast(0))
+                                            }
                                         }
                                         BoxWithConstraints(modifier = Modifier.fillMaxSize().then(pinchWaterfallModifier)) {
                                             val availWidth = (maxWidth - 6.dp).coerceAtLeast(120.dp)
@@ -499,6 +626,7 @@ fun PaneContentView(
                                                                 LocalWaterfallCard(
                                                                     item = item,
                                                                     selected = item.path in pane.selectedKeys,
+                                                                    isLocated = locateTargetNorm != null && item.path.trimEnd('/') == locateTargetNorm,
                                                                     fixedHeight = true,
                                                                     onClick = { runIfActive { onLocalItemClick(item) } },
                                                                     onLongClick = { runIfActive { onLocalItemLongClick(item) } }
@@ -519,6 +647,13 @@ fun PaneContentView(
                                         DisposableEffect(scrollKey) {
                                             onDispose {
                                                 scrollPositions[scrollKey] = staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
+                                            }
+                                        }
+                                        LaunchedEffect(locateTargetNorm, pane.locatePulseToken, items.size) {
+                                            val target = locateTargetNorm ?: return@LaunchedEffect
+                                            val idx = items.indexOfFirst { it.path.trimEnd('/') == target }
+                                            if (idx >= 0) {
+                                                staggeredState.animateScrollToItem((idx - waterfallColumns).coerceAtLeast(0))
                                             }
                                         }
                                         LazyVerticalStaggeredGrid(
@@ -542,6 +677,7 @@ fun PaneContentView(
                                                 LocalWaterfallCard(
                                                     item = item,
                                                     selected = item.path in pane.selectedKeys,
+                                                    isLocated = locateTargetNorm != null && item.path.trimEnd('/') == locateTargetNorm,
                                                     onClick = { runIfActive { onLocalItemClick(item) } },
                                                     onLongClick = { runIfActive { onLocalItemLongClick(item) } }
                                                 )
@@ -559,6 +695,16 @@ fun PaneContentView(
                                                 scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
                                             }
                                         }
+                                        LaunchedEffect(locateTargetNorm, pane.locatePulseToken, flatEntries.size) {
+                                            val target = locateTargetNorm ?: return@LaunchedEffect
+                                            val idx = flatEntries.indexOfFirst { e ->
+                                                e is GroupedRenderEntry.Item && e.itemKey.trimEnd('/') == target
+                                            }
+                                            if (idx >= 0) {
+                                                val vis = gridState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: (gridColumns * 3)
+                                                gridState.animateScrollToItem((idx - vis / 2).coerceAtLeast(0))
+                                            }
+                                        }
                                         LazyVerticalGrid(
                                             state = gridState,
                                             columns = GridCells.Fixed(gridColumns),
@@ -570,21 +716,51 @@ fun PaneContentView(
                                                 .then(pinchGridModifier)
                                                 .dragRangeSelect(
                                                     gridState = gridState,
-                                                    itemKeys = items.map { it.path },
+                                                    itemKeys = flatEntries.map { it.renderKey },
                                                     selectedKeys = pane.selectedKeys,
                                                     enabled = !isDualPane || isActive,
-                                                    onSelectionChange = onSelectKeys
+                                                    onSelectionChange = filterHeaderKeys
                                                 )
                                         ) {
-                                            items(items, key = { it.path }) { item ->
-                                                LocalFileGridTile(
-                                                    item = item,
-                                                    columns = gridColumns,
-                                                    selected = item.path in pane.selectedKeys,
-                                                    showHidden = pane.viewPrefs.showHiddenFiles,
-                                                    onClick = { runIfActive { onLocalItemClick(item) } },
-                                                    onLongClick = { runIfActive { onLocalItemLongClick(item) } }
-                                                )
+                                            items(
+                                                items = flatEntries,
+                                                key = { it.renderKey },
+                                                span = { entry ->
+                                                    if (entry is GroupedRenderEntry.Header) GridItemSpan(maxLineSpan)
+                                                    else GridItemSpan(1)
+                                                }
+                                            ) { entry ->
+                                                when (entry) {
+                                                    is GroupedRenderEntry.Header -> {
+                                                        FileGroupHeaderRow(
+                                                            title = entry.title,
+                                                            count = entry.count,
+                                                            collapsed = entry.collapsed,
+                                                            allSelected = entry.allSelected,
+                                                            compact = false,
+                                                            onToggleCollapse = { runIfActive { onToggleGroupCollapsed(entry.groupId) } },
+                                                            onToggleSelectGroup = { runIfActive { onToggleGroupSelection(entry.itemKeys) } }
+                                                        )
+                                                    }
+                                                    is GroupedRenderEntry.Item -> {
+                                                        val item = entry.value
+                                                        val folderBytes = if (item.isDirectory) {
+                                                            FolderTreeSizeCache.peek(item.path).also {
+                                                                if (it == null && mode is PaneMode.LocalDir) FolderTreeSizeCache.requestAsync(item.file)
+                                                            }
+                                                        } else null
+                                                        LocalFileGridTile(
+                                                            item = item,
+                                                            columns = gridColumns,
+                                                            selected = item.path in pane.selectedKeys,
+                                                            isLocated = locateTargetNorm != null && item.path.trimEnd('/') == locateTargetNorm,
+                                                            folderSizeBytes = folderBytes,
+                                                            showHidden = pane.viewPrefs.showHiddenFiles,
+                                                            onClick = { runIfActive { onLocalItemClick(item) } },
+                                                            onLongClick = { runIfActive { onLocalItemLongClick(item) } }
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -599,6 +775,17 @@ fun PaneContentView(
                                                 scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
                                             }
                                         }
+                                        LaunchedEffect(locateTargetNorm, pane.locatePulseToken, flatEntries.size) {
+                                            val target = locateTargetNorm ?: return@LaunchedEffect
+                                            val idx = flatEntries.indexOfFirst { e ->
+                                                e is GroupedRenderEntry.Item && e.itemKey.trimEnd('/') == target
+                                            }
+                                            if (idx >= 0) {
+                                                val vis = listState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: 8
+                                                listState.animateScrollToItem((idx - vis / 2).coerceAtLeast(0))
+                                            }
+                                        }
+                                        val showParentHint = isShowingRecursiveResults || (mode is PaneMode.LocalCategory && pane.openedCategoryFolderPath == null)
                                         LazyColumn(
                                             state = listState,
                                             contentPadding = PaddingValues(
@@ -609,28 +796,60 @@ fun PaneContentView(
                                                 .fillMaxSize()
                                                 .dragRangeSelect(
                                                     listState = listState,
-                                                    itemKeys = items.map { it.path },
+                                                    itemKeys = flatEntries.map { it.renderKey },
                                                     selectedKeys = pane.selectedKeys,
                                                     enabled = !isDualPane || isActive,
-                                                    onSelectionChange = onSelectKeys
+                                                    onSelectionChange = filterHeaderKeys
                                                 )
                                         ) {
-                                            items(items, key = { it.path }) { item ->
-                                                LocalFileListRow(
-                                                    item = item,
-                                                    compact = isDualPane,
-                                                    selected = item.path in pane.selectedKeys,
-                                                    showHidden = pane.viewPrefs.showHiddenFiles,
-                                                    diffBadge = diffBadges[item.path],
-                                                    onClick = { runIfActive { onLocalItemClick(item) } },
-                                                    onLongClick = { runIfActive { onLocalItemLongClick(item) } },
-                                                    onRename = { runIfActive { onLocalRename(item.file) } },
-                                                    onDelete = { runIfActive { onLocalDelete(item.file) } },
-                                                    onUnzip = if (item.isZip) ({ runIfActive { onLocalUnzip(item.file) } }) else null,
-                                                    onProperties = { runIfActive { onLocalProperties(item.file) } }
-                                                )
-                                                if (isDualPane) {
-                                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                            items(flatEntries, key = { it.renderKey }) { entry ->
+                                                when (entry) {
+                                                    is GroupedRenderEntry.Header -> {
+                                                        FileGroupHeaderRow(
+                                                            title = entry.title,
+                                                            count = entry.count,
+                                                            collapsed = entry.collapsed,
+                                                            allSelected = entry.allSelected,
+                                                            compact = isDualPane,
+                                                            onToggleCollapse = { runIfActive { onToggleGroupCollapsed(entry.groupId) } },
+                                                            onToggleSelectGroup = { runIfActive { onToggleGroupSelection(entry.itemKeys) } }
+                                                        )
+                                                    }
+                                                    is GroupedRenderEntry.Item -> {
+                                                        val item = entry.value
+                                                        val folderBytes = if (item.isDirectory) {
+                                                            FolderTreeSizeCache.peek(item.path).also {
+                                                                if (it == null && mode is PaneMode.LocalDir) FolderTreeSizeCache.requestAsync(item.file)
+                                                            }
+                                                        } else null
+                                                        val effectiveBytes = if (item.isDirectory) (folderBytes ?: 0L) else item.sizeBytes
+                                                        val shareRatio = if (mode is PaneMode.LocalDir && !isShowingRecursiveResults && maxItemBytes > 0L && effectiveBytes > 0L) {
+                                                            (effectiveBytes.toFloat() / maxItemBytes.toFloat()).coerceIn(0.02f, 1f)
+                                                        } else 0f
+                                                        LocalFileListRow(
+                                                            item = item,
+                                                            compact = isDualPane,
+                                                            selected = item.path in pane.selectedKeys,
+                                                            isLocated = locateTargetNorm != null && item.path.trimEnd('/') == locateTargetNorm,
+                                                            folderSizeBytes = folderBytes,
+                                                            sizeShareRatio = shareRatio,
+                                                            showParentPath = showParentHint,
+                                                            showHidden = pane.viewPrefs.showHiddenFiles,
+                                                            diffBadge = diffBadges[item.path],
+                                                            onClick = { runIfActive { onLocalItemClick(item) } },
+                                                            onLongClick = { runIfActive { onLocalItemLongClick(item) } },
+                                                            onLocateInFolder = if (showParentHint && onLocateLocalResult != null) {
+                                                                { runIfActive { onLocateLocalResult(item) } }
+                                                            } else null,
+                                                            onRename = { runIfActive { onLocalRename(item.file) } },
+                                                            onDelete = { runIfActive { onLocalDelete(item.file) } },
+                                                            onUnzip = if (item.isZip) ({ runIfActive { onLocalUnzip(item.file) } }) else null,
+                                                            onProperties = { runIfActive { onLocalProperties(item.file) } }
+                                                        )
+                                                        if (isDualPane) {
+                                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -704,17 +923,34 @@ fun PaneContentView(
                 }
 
                 is PaneMode.RemoteDir -> {
+                    val isShowingRemoteRecursive = isActive && searchQuery.isNotBlank() && remoteRecursiveSearchResults != null
                     val entries = if (searchQuery.isBlank() || !isActive) {
                         pane.remoteEntries
                     } else {
                         val q = searchQuery.trim().lowercase()
                         remoteRecursiveSearchResults ?: pane.remoteEntries.filter { it.name.lowercase().contains(q) }
                     }
+                    val groupMode = pane.viewPrefs.groupMode
+                    val remoteGroups = remember(entries, groupMode) {
+                        FileListGrouper.groupRemoteEntries(entries, groupMode)
+                    }
+                    val flatEntries = remember(entries, remoteGroups, groupMode, pane.collapsedGroupIds, pane.selectedKeys) {
+                        buildGroupedRenderEntries(
+                            rawItems = entries,
+                            groups = remoteGroups,
+                            groupMode = groupMode,
+                            collapsedIds = pane.collapsedGroupIds,
+                            selectedKeys = pane.selectedKeys,
+                            keyOf = { it.remotePath }
+                        )
+                    }
+                    val locateTargetNorm = pane.locateTargetKey?.trimEnd('/')
+
                     when {
                         pane.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                         pane.error != null -> PaneErrorState(pane.error, onRetry, Modifier.align(Alignment.Center))
                         entries.isEmpty() -> Text(
-                            text = if (mode.remotePath == "/") "暂无可浏览目录" else "目录为空",
+                            text = if (isShowingRemoteRecursive) "未搜索到匹配远端文件" else if (mode.remotePath == "/") "暂无可浏览目录" else "目录为空",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.Center)
@@ -735,6 +971,14 @@ fun PaneContentView(
                                         if (savedLocal != null && e.isImage) {
                                             WaterfallVisualCache.peekRatio(savedLocal.absolutePath) ?: 1f
                                         } else 1f
+                                    }
+                                }
+                                LaunchedEffect(locateTargetNorm, pane.locatePulseToken, rows.size) {
+                                    val target = locateTargetNorm ?: return@LaunchedEffect
+                                    val rowIdx = rows.indexOfFirst { r -> r.any { it.first.remotePath.trimEnd('/') == target } }
+                                    if (rowIdx >= 0) {
+                                        val vis = listState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: 4
+                                        listState.animateScrollToItem((rowIdx - vis / 2).coerceAtLeast(0))
                                     }
                                 }
                                 BoxWithConstraints(modifier = Modifier.fillMaxSize().then(pinchWaterfallModifier)) {
@@ -772,6 +1016,7 @@ fun PaneContentView(
                                                         RemoteWaterfallCard(
                                                             entry = entry,
                                                             selected = entry.remotePath in pane.selectedKeys,
+                                                            isLocated = locateTargetNorm != null && entry.remotePath.trimEnd('/') == locateTargetNorm,
                                                             isSavedLocally = savedLocally,
                                                             fixedHeight = true,
                                                             thumbInfo = if (canThumb) remoteThumbProvider(entry) else null,
@@ -794,6 +1039,13 @@ fun PaneContentView(
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
+                                    }
+                                }
+                                LaunchedEffect(locateTargetNorm, pane.locatePulseToken, entries.size) {
+                                    val target = locateTargetNorm ?: return@LaunchedEffect
+                                    val idx = entries.indexOfFirst { it.remotePath.trimEnd('/') == target }
+                                    if (idx >= 0) {
+                                        staggeredState.animateScrollToItem((idx - waterfallColumns).coerceAtLeast(0))
                                     }
                                 }
                                 LazyVerticalStaggeredGrid(
@@ -819,6 +1071,7 @@ fun PaneContentView(
                                         RemoteWaterfallCard(
                                             entry = entry,
                                             selected = entry.remotePath in pane.selectedKeys,
+                                            isLocated = locateTargetNorm != null && entry.remotePath.trimEnd('/') == locateTargetNorm,
                                             isSavedLocally = savedLocally,
                                             thumbInfo = if (canThumb) remoteThumbProvider(entry) else null,
                                             onClick = { runIfActive { onRemoteEntryClick(entry) } },
@@ -838,6 +1091,16 @@ fun PaneContentView(
                                         scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
                                     }
                                 }
+                                LaunchedEffect(locateTargetNorm, pane.locatePulseToken, flatEntries.size) {
+                                    val target = locateTargetNorm ?: return@LaunchedEffect
+                                    val idx = flatEntries.indexOfFirst { e ->
+                                        e is GroupedRenderEntry.Item && e.itemKey.trimEnd('/') == target
+                                    }
+                                    if (idx >= 0) {
+                                        val vis = gridState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: (gridColumns * 3)
+                                        gridState.animateScrollToItem((idx - vis / 2).coerceAtLeast(0))
+                                    }
+                                }
                                 LazyVerticalGrid(
                                     state = gridState,
                                     columns = GridCells.Fixed(gridColumns),
@@ -849,24 +1112,48 @@ fun PaneContentView(
                                         .then(pinchGridModifier)
                                         .dragRangeSelect(
                                             gridState = gridState,
-                                            itemKeys = entries.map { it.remotePath },
+                                            itemKeys = flatEntries.map { it.renderKey },
                                             selectedKeys = pane.selectedKeys,
                                             enabled = true,
-                                            onSelectionChange = onSelectKeys
+                                            onSelectionChange = filterHeaderKeys
                                         )
                                 ) {
-                                    items(entries, key = { it.remotePath }) { entry ->
-                                        val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
-                                        val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
-                                        RemoteFileGridTile(
-                                            entry = entry,
-                                            columns = gridColumns,
-                                            selected = entry.remotePath in pane.selectedKeys,
-                                            isSavedLocally = savedLocally,
-                                            thumbInfo = if (canThumb) remoteThumbProvider(entry) else null,
-                                            onClick = { runIfActive { onRemoteEntryClick(entry) } },
-                                            onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
-                                        )
+                                    items(
+                                        items = flatEntries,
+                                        key = { it.renderKey },
+                                        span = { entry ->
+                                            if (entry is GroupedRenderEntry.Header) GridItemSpan(maxLineSpan)
+                                            else GridItemSpan(1)
+                                        }
+                                    ) { itemEntry ->
+                                        when (itemEntry) {
+                                            is GroupedRenderEntry.Header -> {
+                                                FileGroupHeaderRow(
+                                                    title = itemEntry.title,
+                                                    count = itemEntry.count,
+                                                    collapsed = itemEntry.collapsed,
+                                                    allSelected = itemEntry.allSelected,
+                                                    compact = false,
+                                                    onToggleCollapse = { runIfActive { onToggleGroupCollapsed(itemEntry.groupId) } },
+                                                    onToggleSelectGroup = { runIfActive { onToggleGroupSelection(itemEntry.itemKeys) } }
+                                                )
+                                            }
+                                            is GroupedRenderEntry.Item -> {
+                                                val entry = itemEntry.value
+                                                val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
+                                                val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
+                                                RemoteFileGridTile(
+                                                    entry = entry,
+                                                    columns = gridColumns,
+                                                    selected = entry.remotePath in pane.selectedKeys,
+                                                    isLocated = locateTargetNorm != null && entry.remotePath.trimEnd('/') == locateTargetNorm,
+                                                    isSavedLocally = savedLocally,
+                                                    thumbInfo = if (canThumb) remoteThumbProvider(entry) else null,
+                                                    onClick = { runIfActive { onRemoteEntryClick(entry) } },
+                                                    onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -881,6 +1168,21 @@ fun PaneContentView(
                                         scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
                                     }
                                 }
+                                LaunchedEffect(locateTargetNorm, pane.locatePulseToken, flatEntries.size) {
+                                    val target = locateTargetNorm ?: return@LaunchedEffect
+                                    val idx = flatEntries.indexOfFirst { e ->
+                                        e is GroupedRenderEntry.Item && e.itemKey.trimEnd('/') == target
+                                    }
+                                    if (idx >= 0) {
+                                        val vis = listState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: 8
+                                        listState.animateScrollToItem((idx - vis / 2).coerceAtLeast(0))
+                                    }
+                                }
+                                val maxRemoteBytes = remember(entries, isShowingRemoteRecursive) {
+                                    if (!isShowingRemoteRecursive) {
+                                        entries.maxOfOrNull { if (it.isDirectory) 0L else it.sizeBytes }?.coerceAtLeast(1L) ?: 1L
+                                    } else 0L
+                                }
                                 LazyColumn(
                                     state = listState,
                                     contentPadding = PaddingValues(
@@ -891,31 +1193,56 @@ fun PaneContentView(
                                         .fillMaxSize()
                                         .dragRangeSelect(
                                             listState = listState,
-                                            itemKeys = entries.map { it.remotePath },
+                                            itemKeys = flatEntries.map { it.renderKey },
                                             selectedKeys = pane.selectedKeys,
                                             enabled = !isDualPane || isActive,
-                                            onSelectionChange = onSelectKeys
+                                            onSelectionChange = filterHeaderKeys
                                         )
                                 ) {
-                                    items(entries, key = { it.remotePath }) { entry ->
-                                        val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
-                                        val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
-                                        RemoteEntryRow(
-                                            entry = entry,
-                                            compact = isDualPane,
-                                            selected = entry.remotePath in pane.selectedKeys,
-                                            isSavedLocally = savedLocally,
-                                            diffBadge = diffBadges[entry.remotePath],
-                                            thumbInfo = if (canThumb) remoteThumbProvider(entry) else null,
-                                            onClick = { runIfActive { onRemoteEntryClick(entry) } },
-                                            onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
-                                            onDownload = { runIfActive { onRemoteDownload(entry) } },
-                                            onRename = { runIfActive { onRemoteRename(entry) } },
-                                            onDelete = { runIfActive { onRemoteDelete(entry) } },
-                                            onProperties = { runIfActive { onRemoteProperties(entry) } }
-                                        )
-                                        if (isDualPane) {
-                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                    items(flatEntries, key = { it.renderKey }) { itemEntry ->
+                                        when (itemEntry) {
+                                            is GroupedRenderEntry.Header -> {
+                                                FileGroupHeaderRow(
+                                                    title = itemEntry.title,
+                                                    count = itemEntry.count,
+                                                    collapsed = itemEntry.collapsed,
+                                                    allSelected = itemEntry.allSelected,
+                                                    compact = isDualPane,
+                                                    onToggleCollapse = { runIfActive { onToggleGroupCollapsed(itemEntry.groupId) } },
+                                                    onToggleSelectGroup = { runIfActive { onToggleGroupSelection(itemEntry.itemKeys) } }
+                                                )
+                                            }
+                                            is GroupedRenderEntry.Item -> {
+                                                val entry = itemEntry.value
+                                                val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
+                                                val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
+                                                val shareRatio = if (!entry.isDirectory && maxRemoteBytes > 0L && entry.sizeBytes > 0L) {
+                                                    (entry.sizeBytes.toFloat() / maxRemoteBytes.toFloat()).coerceIn(0.02f, 1f)
+                                                } else 0f
+                                                RemoteEntryRow(
+                                                    entry = entry,
+                                                    compact = isDualPane,
+                                                    selected = entry.remotePath in pane.selectedKeys,
+                                                    isLocated = locateTargetNorm != null && entry.remotePath.trimEnd('/') == locateTargetNorm,
+                                                    sizeShareRatio = shareRatio,
+                                                    showParentPath = isShowingRemoteRecursive,
+                                                    isSavedLocally = savedLocally,
+                                                    diffBadge = diffBadges[entry.remotePath],
+                                                    thumbInfo = if (canThumb) remoteThumbProvider(entry) else null,
+                                                    onClick = { runIfActive { onRemoteEntryClick(entry) } },
+                                                    onLongClick = { runIfActive { onRemoteEntryLongClick(entry) } },
+                                                    onLocateInFolder = if (isShowingRemoteRecursive && onLocateRemoteResult != null) {
+                                                        { runIfActive { onLocateRemoteResult(entry) } }
+                                                    } else null,
+                                                    onDownload = { runIfActive { onRemoteDownload(entry) } },
+                                                    onRename = { runIfActive { onRemoteRename(entry) } },
+                                                    onDelete = { runIfActive { onRemoteDelete(entry) } },
+                                                    onProperties = { runIfActive { onRemoteProperties(entry) } }
+                                                )
+                                                if (isDualPane) {
+                                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -925,6 +1252,126 @@ fun PaneContentView(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FileGroupHeaderRow(
+    title: String,
+    count: Int,
+    collapsed: Boolean,
+    allSelected: Boolean,
+    compact: Boolean,
+    onToggleCollapse: () -> Unit,
+    onToggleSelectGroup: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = if (compact) 4.dp else 6.dp, bottom = 2.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onToggleCollapse)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = if (compact) 6.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp)
+        ) {
+            Icon(
+                imageVector = if (collapsed) Icons.Rounded.ChevronRight else Icons.Rounded.ExpandMore,
+                contentDescription = if (collapsed) "展开分组" else "折叠分组",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "($count)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (allSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleSelectGroup)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DoneAll,
+                        contentDescription = null,
+                        tint = if (allSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    if (!compact) {
+                        Text(
+                            text = if (allSelected) "取消整组" else "全选整组",
+                            fontSize = 10.sp,
+                            color = if (allSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocateIconCornerBadge(modifier: Modifier = Modifier) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .offset(x = 3.dp, y = (-3).dp)
+            .size(16.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary)
+            .border(1.2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.MyLocation,
+            contentDescription = "定位目标",
+            tint = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(10.dp)
+        )
+    }
+}
+
+@Composable
+private fun LocateTargetPill(modifier: Modifier = Modifier) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(MaterialTheme.colorScheme.primary)
+            .padding(horizontal = 5.dp, vertical = 1.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.MyLocation,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(10.dp)
+        )
+        Text(
+            text = "定位",
+            color = MaterialTheme.colorScheme.onPrimary,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }
 
@@ -1213,11 +1660,13 @@ private fun CategoryFolderGridCard(
 private fun LocalWaterfallCard(
     item: LocalFileItem,
     selected: Boolean,
+    isLocated: Boolean = false,
     fixedHeight: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(4.dp)
+    val locateBorderMod = if (isLocated) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
     when {
         item.isImage || item.isVideo -> {
             val initialRatio = item.aspectRatio ?: WaterfallVisualCache.peekRatio(item.path) ?: 1f
@@ -1241,6 +1690,7 @@ private fun LocalWaterfallCard(
             Box(
                 modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(ratio))
                     .clip(shape)
+                    .then(locateBorderMod)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             ) {
@@ -1272,6 +1722,9 @@ private fun LocalWaterfallCard(
                             Text(text = dur, color = Color.White, fontSize = 10.sp)
                         }
                     }
+                }
+                if (isLocated && !selected) {
+                    LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
                 }
                 if (selected) {
                     Box(
@@ -1305,6 +1758,7 @@ private fun LocalWaterfallCard(
             BoxWithConstraints(
                 modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
                     .clip(shape)
+                    .then(locateBorderMod)
                     .background(
                         if (coverFile != null) MaterialTheme.colorScheme.surfaceVariant
                         else FolderAmber.copy(alpha = 0.14f)
@@ -1367,6 +1821,9 @@ private fun LocalWaterfallCard(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                if (isLocated && !selected) {
+                    LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
+                }
                 if (selected) {
                     Box(
                         modifier = Modifier
@@ -1392,6 +1849,7 @@ private fun LocalWaterfallCard(
             BoxWithConstraints(
                 modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
                     .clip(shape)
+                    .then(locateBorderMod)
                     .background(tint.copy(alpha = 0.14f))
                     .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             ) {
@@ -1421,6 +1879,9 @@ private fun LocalWaterfallCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                }
+                if (isLocated && !selected) {
+                    LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
                 }
                 if (selected) {
                     Box(
@@ -1629,10 +2090,15 @@ private fun LocalFileListRow(
     item: LocalFileItem,
     compact: Boolean,
     selected: Boolean,
+    isLocated: Boolean = false,
+    folderSizeBytes: Long? = null,
+    sizeShareRatio: Float = 0f,
+    showParentPath: Boolean = false,
     showHidden: Boolean = false,
     diffBadge: DiffBadge? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onLocateInFolder: (() -> Unit)? = null,
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onUnzip: (() -> Unit)?,
@@ -1651,82 +2117,132 @@ private fun LocalFileListRow(
         }
     }
 
-    val bg = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-    } else if (compact) {
-        MaterialTheme.colorScheme.background
-    } else {
-        MaterialTheme.colorScheme.surface
+    val bg = when {
+        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
+        compact -> MaterialTheme.colorScheme.background
+        else -> MaterialTheme.colorScheme.surface
     }
+    val shape = RoundedCornerShape(if (compact) 6.dp else 12.dp)
 
     Surface(
-        shape = RoundedCornerShape(if (compact) 6.dp else 12.dp),
+        shape = shape,
         color = bg,
+        border = if (isLocated) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = if (compact) 1.dp else 3.dp)
-            .clip(RoundedCornerShape(if (compact) 6.dp else 12.dp))
+            .clip(shape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
-            modifier = Modifier.padding(
-                horizontal = if (compact) 6.dp else 12.dp,
-                vertical = if (compact) 6.dp else 9.dp
-            )
-        ) {
-            Box {
-                LocalFileThumbnail(item = item, size = if (compact) 32.dp else 42.dp)
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+        Box(modifier = Modifier.fillMaxWidth()) {
+            // Soft theme-colored proportional size tint backdrop + bottom bar
+            if (sizeShareRatio > 0f && !selected) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                ) {
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(15.dp)
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                            .fillMaxHeight()
+                            .fillMaxWidth(sizeShareRatio)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = if (item.isDirectory) 0.07f else 0.045f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .height(2.5.dp)
+                            .fillMaxWidth(sizeShareRatio)
+                            .background(
+                                if (item.isDirectory) FolderAmber.copy(alpha = 0.55f)
+                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
+                            )
                     )
                 }
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = item.name,
-                        fontSize = if (compact) 13.sp else 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (diffBadge != null) DiffBadgePill(diffBadge)
-                }
-                val meta = if (item.isDirectory) {
-                    val cntLabel = if (dirCount >= 0) "$dirCount 项" else "文件夹"
-                    "$cntLabel · ${dateFmt.format(Date(item.lastModified))}"
-                } else {
-                    "${formatFileSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModified))}"
-                }
-                Text(
-                    text = meta,
-                    fontSize = if (compact) 10.sp else 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 6.dp else 12.dp,
+                    vertical = if (compact) 6.dp else 9.dp
                 )
-            }
-            if (!compact) {
+            ) {
                 Box {
-                    IconButton(onClick = { menuOpen = true }) {
-                        Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
+                    LocalFileThumbnail(item = item, size = if (compact) 32.dp else 42.dp)
+                    if (isLocated) {
+                        LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
                     }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                        DropdownMenuItem(text = { Text("属性") }, onClick = { menuOpen = false; onProperties() })
-                        DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
-                        if (onUnzip != null) {
-                            DropdownMenuItem(text = { Text("解压到当前目录") }, onClick = { menuOpen = false; onUnzip() })
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(15.dp)
+                                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = item.name,
+                            fontSize = if (compact) 13.sp else 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (isLocated) LocateTargetPill()
+                        if (diffBadge != null) DiffBadgePill(diffBadge)
+                    }
+                    val meta = if (item.isDirectory) {
+                        val cntLabel = if (dirCount >= 0) "$dirCount 项" else "文件夹"
+                        val sizePart = if (folderSizeBytes != null) " · ${formatFileSize(folderSizeBytes)}" else ""
+                        "$cntLabel$sizePart · ${dateFmt.format(Date(item.lastModified))}"
+                    } else {
+                        "${formatFileSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModified))}"
+                    }
+                    val fullMeta = if (showParentPath) {
+                        val parent = item.file.parentFile?.absolutePath ?: "/"
+                        "$meta · $parent"
+                    } else meta
+                    Text(
+                        text = fullMeta,
+                        fontSize = if (compact) 10.sp else 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (onLocateInFolder != null) {
+                    IconButton(onClick = onLocateInFolder, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.MyLocation,
+                            contentDescription = "定位所在目录",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                if (!compact) {
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
                         }
-                        DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            if (onLocateInFolder != null) {
+                                DropdownMenuItem(text = { Text("定位所在目录") }, onClick = { menuOpen = false; onLocateInFolder() })
+                            }
+                            DropdownMenuItem(text = { Text("属性") }, onClick = { menuOpen = false; onProperties() })
+                            DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
+                            if (onUnzip != null) {
+                                DropdownMenuItem(text = { Text("解压到当前目录") }, onClick = { menuOpen = false; onUnzip() })
+                            }
+                            DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
+                        }
                     }
                 }
             }
@@ -1740,11 +2256,17 @@ private fun LocalFileGridTile(
     item: LocalFileItem,
     columns: Int,
     selected: Boolean,
+    isLocated: Boolean = false,
+    folderSizeBytes: Long? = null,
     showHidden: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surface
+    val bg = when {
+        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
+        else -> MaterialTheme.colorScheme.surface
+    }
     val dense = columns >= 5
     val thumbSize = when (columns) {
         2 -> 96.dp
@@ -1763,12 +2285,14 @@ private fun LocalFileGridTile(
             value = withContext(Dispatchers.IO) { FolderChildCountCache.resolve(item.file, showHidden) }
         }
     }
+    val shape = RoundedCornerShape(if (dense) 10.dp else 14.dp)
     Card(
-        shape = RoundedCornerShape(if (dense) 10.dp else 14.dp),
+        shape = shape,
+        border = if (isLocated) BorderStroke(1.6.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(containerColor = bg),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(if (dense) 10.dp else 14.dp))
+            .clip(shape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         Column(
@@ -1779,6 +2303,9 @@ private fun LocalFileGridTile(
         ) {
             Box {
                 LocalFileThumbnail(item = item, size = thumbSize)
+                if (isLocated) {
+                    LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
+                }
                 if (selected) {
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
@@ -1801,13 +2328,19 @@ private fun LocalFileGridTile(
                 modifier = Modifier.fillMaxWidth()
             )
             if (!dense) {
+                val sub = if (item.isDirectory) {
+                    val base = if (dirCount >= 0) "$dirCount 项" else "文件夹"
+                    if (folderSizeBytes != null) "$base · ${formatFileSize(folderSizeBytes)}" else base
+                } else {
+                    formatFileSize(item.sizeBytes)
+                }
                 Text(
-                    text = if (item.isDirectory) {
-                        if (dirCount >= 0) "$dirCount 项" else "文件夹"
-                    } else formatFileSize(item.sizeBytes),
+                    text = sub,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -1821,11 +2354,15 @@ private fun RemoteEntryRow(
     entry: WebDavEntry,
     compact: Boolean,
     selected: Boolean,
+    isLocated: Boolean = false,
+    sizeShareRatio: Float = 0f,
+    showParentPath: Boolean = false,
     isSavedLocally: Boolean = false,
     diffBadge: DiffBadge? = null,
     thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onLocateInFolder: (() -> Unit)? = null,
     onDownload: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -1833,96 +2370,138 @@ private fun RemoteEntryRow(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val dateFmt = remember(compact) { SimpleDateFormat(if (compact) "MM-dd HH:mm" else "yyyy-MM-dd HH:mm", Locale.getDefault()) }
-    val bg = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-    } else if (compact) {
-        MaterialTheme.colorScheme.background
-    } else {
-        MaterialTheme.colorScheme.surface
+    val bg = when {
+        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
+        compact -> MaterialTheme.colorScheme.background
+        else -> MaterialTheme.colorScheme.surface
     }
+    val shape = RoundedCornerShape(if (compact) 6.dp else 12.dp)
 
     Surface(
-        shape = RoundedCornerShape(if (compact) 6.dp else 12.dp),
+        shape = shape,
         color = bg,
+        border = if (isLocated) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = if (compact) 1.dp else 3.dp)
-            .clip(RoundedCornerShape(if (compact) 6.dp else 12.dp))
+            .clip(shape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
-            modifier = Modifier.padding(
-                horizontal = if (compact) 6.dp else 12.dp,
-                vertical = if (compact) 6.dp else 9.dp
-            )
-        ) {
-            val iconSize = if (compact) 32.dp else 42.dp
-            Box {
-                RemoteEntryThumbnail(
-                    entry = entry,
-                    thumbInfo = thumbInfo,
-                    size = iconSize,
-                    targetPx = 160
-                )
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+        Box(modifier = Modifier.fillMaxWidth()) {
+            if (sizeShareRatio > 0f && !selected) {
+                Box(modifier = Modifier.matchParentSize()) {
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(15.dp)
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                            .fillMaxHeight()
+                            .fillMaxWidth(sizeShareRatio)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.045f))
                     )
-                } else if (isSavedLocally) {
-                    SavedLocallyBadge(modifier = Modifier.align(Alignment.BottomEnd))
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .height(2.5.dp)
+                            .fillMaxWidth(sizeShareRatio)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                    )
                 }
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = entry.name,
-                        fontSize = if (compact) 13.sp else 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (diffBadge != null) DiffBadgePill(diffBadge)
-                }
-                val timePart = if (entry.lastModified > 0L) " · ${dateFmt.format(Date(entry.lastModified))}" else ""
-                val meta = if (entry.isDirectory) {
-                    "文件夹$timePart"
-                } else {
-                    "${formatFileSize(entry.sizeBytes)}$timePart"
-                }
-                Text(
-                    text = meta,
-                    fontSize = if (compact) 10.sp else 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 6.dp else 12.dp,
+                    vertical = if (compact) 6.dp else 9.dp
                 )
-            }
-            if (!compact) {
-                if (!entry.isDirectory && (entry.isVideo || entry.isAudio)) {
-                    IconButton(onClick = onClick) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = "播放媒体", tint = MaterialTheme.colorScheme.primary)
+            ) {
+                val iconSize = if (compact) 32.dp else 42.dp
+                Box {
+                    RemoteEntryThumbnail(
+                        entry = entry,
+                        thumbInfo = thumbInfo,
+                        size = iconSize,
+                        targetPx = 160
+                    )
+                    if (isLocated) {
+                        LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
+                    }
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(15.dp)
+                                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                        )
+                    } else if (isSavedLocally) {
+                        SavedLocallyBadge(modifier = Modifier.align(Alignment.BottomEnd))
                     }
                 }
-                Box {
-                    IconButton(onClick = { menuOpen = true }) {
-                        Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
-                    }
-                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                        DropdownMenuItem(text = { Text("属性") }, onClick = { menuOpen = false; onProperties() })
-                        DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
-                        DropdownMenuItem(
-                            text = { Text(if (entry.isDirectory) "下载整个文件夹" else if (isSavedLocally) "重新下载到本地" else "保存到本地") },
-                            onClick = { menuOpen = false; onDownload() }
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = entry.name,
+                            fontSize = if (compact) 13.sp else 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
-                        DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
+                        if (isLocated) LocateTargetPill()
+                        if (diffBadge != null) DiffBadgePill(diffBadge)
+                    }
+                    val timePart = if (entry.lastModified > 0L) " · ${dateFmt.format(Date(entry.lastModified))}" else ""
+                    val meta = if (entry.isDirectory) {
+                        "文件夹$timePart"
+                    } else {
+                        "${formatFileSize(entry.sizeBytes)}$timePart"
+                    }
+                    val fullMeta = if (showParentPath) {
+                        val parent = entry.remotePath.trimEnd('/').substringBeforeLast('/', "").ifEmpty { "/" }
+                        "$meta · $parent"
+                    } else meta
+                    Text(
+                        text = fullMeta,
+                        fontSize = if (compact) 10.sp else 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (onLocateInFolder != null) {
+                    IconButton(onClick = onLocateInFolder, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.MyLocation,
+                            contentDescription = "定位所在目录",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                if (!compact) {
+                    if (!entry.isDirectory && (entry.isVideo || entry.isAudio)) {
+                        IconButton(onClick = onClick) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = "播放媒体", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    Box {
+                        IconButton(onClick = { menuOpen = true }) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            if (onLocateInFolder != null) {
+                                DropdownMenuItem(text = { Text("定位所在目录") }, onClick = { menuOpen = false; onLocateInFolder() })
+                            }
+                            DropdownMenuItem(text = { Text("属性") }, onClick = { menuOpen = false; onProperties() })
+                            DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
+                            DropdownMenuItem(
+                                text = { Text(if (entry.isDirectory) "下载整个文件夹" else if (isSavedLocally) "重新下载到本地" else "保存到本地") },
+                                onClick = { menuOpen = false; onDownload() }
+                            )
+                            DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
+                        }
                     }
                 }
             }
@@ -1935,6 +2514,7 @@ private fun RemoteEntryRow(
 private fun RemoteWaterfallCard(
     entry: WebDavEntry,
     selected: Boolean,
+    isLocated: Boolean = false,
     isSavedLocally: Boolean = false,
     fixedHeight: Boolean = false,
     thumbInfo: RemoteThumbRequest?,
@@ -1942,6 +2522,7 @@ private fun RemoteWaterfallCard(
     onLongClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(4.dp)
+    val locateBorderMod = if (isLocated) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
     if (thumbInfo != null && (entry.isImage || entry.isVideo)) {
         val ctx = LocalContext.current
         val keyStr = "${thumbInfo.cacheKey}_480"
@@ -1961,6 +2542,7 @@ private fun RemoteWaterfallCard(
             contentAlignment = Alignment.Center,
             modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
                 .clip(shape)
+                .then(locateBorderMod)
                 .background(if (thumbLoaded) MaterialTheme.colorScheme.surfaceVariant else tint.copy(alpha = 0.14f))
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         ) {
@@ -1992,6 +2574,9 @@ private fun RemoteWaterfallCard(
                     )
                 }
             }
+            if (isLocated && !selected) {
+                LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
+            }
             if (selected) {
                 Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)))
                 Icon(
@@ -2012,6 +2597,7 @@ private fun RemoteWaterfallCard(
         BoxWithConstraints(
             modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
                 .clip(shape)
+                .then(locateBorderMod)
                 .background(tint.copy(alpha = 0.14f))
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         ) {
@@ -2054,6 +2640,9 @@ private fun RemoteWaterfallCard(
                     modifier = Modifier.weight(1f)
                 )
             }
+            if (isLocated && !selected) {
+                LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
+            }
             if (selected) {
                 Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)))
                 Icon(
@@ -2062,7 +2651,7 @@ private fun RemoteWaterfallCard(
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).size(20.dp).background(Color.White, RoundedCornerShape(10.dp))
                 )
-            } else if (isSavedLocally) {
+            } else if (isSavedLocally && !isLocated) {
                 SavedLocallyBadge(
                     size = 18.dp,
                     modifier = Modifier.align(Alignment.TopEnd).padding(5.dp)
@@ -2078,12 +2667,17 @@ private fun RemoteFileGridTile(
     entry: WebDavEntry,
     columns: Int,
     selected: Boolean,
+    isLocated: Boolean = false,
     isSavedLocally: Boolean = false,
     thumbInfo: RemoteThumbRequest?,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surface
+    val bg = when {
+        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
+        else -> MaterialTheme.colorScheme.surface
+    }
     val dense = columns >= 5
     val thumbSize = when (columns) {
         2 -> 96.dp
@@ -2092,12 +2686,14 @@ private fun RemoteFileGridTile(
         5 -> 44.dp
         else -> 36.dp
     }
+    val shape = RoundedCornerShape(if (dense) 10.dp else 14.dp)
     Card(
-        shape = RoundedCornerShape(if (dense) 10.dp else 14.dp),
+        shape = shape,
+        border = if (isLocated) BorderStroke(1.6.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CardDefaults.cardColors(containerColor = bg),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(if (dense) 10.dp else 14.dp))
+            .clip(shape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         Column(
@@ -2113,6 +2709,9 @@ private fun RemoteFileGridTile(
                     size = thumbSize,
                     targetPx = 256
                 )
+                if (isLocated) {
+                    LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
+                }
                 if (selected) {
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,

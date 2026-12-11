@@ -37,18 +37,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
+import androidx.compose.material.icons.automirrored.rounded.NoteAdd
 import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
-import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.automirrored.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
@@ -295,6 +296,7 @@ fun BlinkApp(
                         "当前窗口"
                     },
                     activeMode = activePaneState.mode,
+                    internalStoragePath = viewModel.internalStoragePath,
                     bookmarks = state.bookmarks,
                     externalVolumes = state.externalVolumes,
                     remoteBookmarks = state.remoteBookmarks,
@@ -304,6 +306,8 @@ fun BlinkApp(
                     clipboardPort = if (clipboardState.isRunning) clipboardState.port else AppSettingsStore(context).clipboardPort,
                     phoneShareRunning = phoneShareState.isRunning,
                     phoneSharePort = if (phoneShareState.isRunning) phoneShareState.port else AppSettingsStore(context).phoneSharePort,
+                    onLoadLocalSubfolders = { dirPath -> viewModel.listDrawerLocalSubfolders(dirPath) },
+                    onLoadRemoteSubfolders = { peer, rPath -> viewModel.listDrawerRemoteSubfolders(peer, rPath) },
                     onGoHome = {
                         scope.launch { drawerState.close() }
                         viewModel.navigateHome(state.activePane)
@@ -329,6 +333,10 @@ fun BlinkApp(
                     onOpenRemotePeer = { peer ->
                         scope.launch { drawerState.close() }
                         viewModel.openRemotePeer(peer, "/", state.activePane)
+                    },
+                    onOpenRemotePeerPath = { peer, remoteSubPath ->
+                        scope.launch { drawerState.close() }
+                        viewModel.openRemotePeer(peer, remoteSubPath, state.activePane)
                     },
                     onLongPressSavedPeer = { peer ->
                         scope.launch { drawerState.close() }
@@ -401,6 +409,14 @@ fun BlinkApp(
                                         Icon(Icons.Rounded.ArrowUpward, contentDescription = "返回上级")
                                     }
                                 }
+                                if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir) {
+                                    IconButton(onClick = {
+                                        ensureNotifPermission()
+                                        viewModel.pasteSystemClipboardAsFile(state.activePane)
+                                    }) {
+                                        Icon(Icons.Rounded.ContentPasteGo, contentDescription = "粘贴剪贴板为文件")
+                                    }
+                                }
                                 if (activePaneState.mode is PaneMode.LocalDir ||
                                     activePaneState.mode is PaneMode.LocalCategory ||
                                     activePaneState.mode is PaneMode.LocalZip ||
@@ -448,6 +464,15 @@ fun BlinkApp(
                                             )
                                         }
                                         if (activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir) {
+                                            DropdownMenuItem(
+                                                text = { Text("粘贴剪贴板为文件") },
+                                                leadingIcon = { Icon(Icons.Rounded.ContentPasteGo, contentDescription = null) },
+                                                onClick = {
+                                                    showOverflowMenu = false
+                                                    ensureNotifPermission()
+                                                    viewModel.pasteSystemClipboardAsFile(state.activePane)
+                                                }
+                                            )
                                             DropdownMenuItem(
                                                 text = { Text("复制或跳转路径") },
                                                 leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
@@ -522,6 +547,15 @@ fun BlinkApp(
                                     Icon(Icons.Rounded.SwapHoriz, contentDescription = "左右窗口互换")
                                 }
                                 IconButton(
+                                    onClick = {
+                                        ensureNotifPermission()
+                                        viewModel.pasteSystemClipboardAsFile(state.activePane)
+                                    },
+                                    enabled = activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir
+                                ) {
+                                    Icon(Icons.Rounded.ContentPasteGo, contentDescription = "粘贴剪贴板为文件")
+                                }
+                                IconButton(
                                     onClick = { showNewFolderDialog = true },
                                     enabled = activePaneState.mode is PaneMode.LocalDir || activePaneState.mode is PaneMode.RemoteDir
                                 ) {
@@ -582,7 +616,12 @@ fun BlinkApp(
                     Column(
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        TransferBanner()
+                        TransferBanner(
+                            onLocateTask = { task ->
+                                showSearch = false
+                                viewModel.locateTransferTask(task, state.activePane)
+                            }
+                        )
 
                         if (showSearch) {
                             Row(
@@ -638,6 +677,7 @@ fun BlinkApp(
                                         onRemoteProperties = { peer, entry -> remotePropertiesTarget = peer to entry },
                                         onOpenRemoteTextEditor = { remoteEditSession = it },
                                         onLongPressHomeTile = { reorderHomeTileId = it },
+                                        onDismissSearch = { showSearch = false },
                                         modifier = Modifier.weight(1f).fillMaxHeight()
                                     )
                                     VerticalDivider(thickness = 1.dp)
@@ -659,6 +699,7 @@ fun BlinkApp(
                                         onRemoteProperties = { peer, entry -> remotePropertiesTarget = peer to entry },
                                         onOpenRemoteTextEditor = { remoteEditSession = it },
                                         onLongPressHomeTile = { reorderHomeTileId = it },
+                                        onDismissSearch = { showSearch = false },
                                         modifier = Modifier.weight(1f).fillMaxHeight()
                                     )
                                 }
@@ -681,6 +722,7 @@ fun BlinkApp(
                                     onRemoteProperties = { peer, entry -> remotePropertiesTarget = peer to entry },
                                     onOpenRemoteTextEditor = { remoteEditSession = it },
                                     onLongPressHomeTile = { reorderHomeTileId = it },
+                                    onDismissSearch = { showSearch = false },
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -883,17 +925,23 @@ fun BlinkApp(
 
     if (showViewDialog) {
         val activePrefs = activePaneState.viewPrefs
+        val showFileGroupOpts = activePaneState.mode is PaneMode.LocalDir ||
+            activePaneState.mode is PaneMode.RemoteDir ||
+            (activePaneState.mode is PaneMode.LocalCategory && (!activePrefs.categoryGrouped || activePaneState.openedCategoryFolderPath != null))
         ViewOptionsDialog(
             targetLabel = activePaneState.headerTitle,
             viewLayoutMode = activePrefs.layoutMode,
             waterfallOrientation = activePrefs.waterfallOrientation,
             categoryGrouped = activePrefs.categoryGrouped,
+            groupMode = activePrefs.groupMode,
             showHiddenFiles = state.showHiddenFiles,
             sortSpec = activePrefs.sortSpec,
             showGroupingOption = activePaneState.mode is PaneMode.LocalCategory,
+            showFileGroupModeOption = showFileGroupOpts,
             onSelectLayoutMode = { viewModel.setViewLayoutMode(it) },
             onSelectWaterfallOrientation = { viewModel.setWaterfallOrientation(it) },
             onSelectCategoryGrouped = { viewModel.setCategoryGrouped(it) },
+            onSelectGroupMode = { viewModel.setGroupMode(it) },
             onToggleHiddenFiles = { viewModel.setShowHiddenFiles(it) },
             onSelectSortSpec = { viewModel.setSortSpec(it) },
             onApplyScope = { viewModel.applyActivePaneViewScope(it) },
@@ -1230,6 +1278,7 @@ private fun PaneSlot(
     onRemoteProperties: (LanPeer, WebDavEntry) -> Unit,
     onOpenRemoteTextEditor: (RemoteEditSession) -> Unit,
     onLongPressHomeTile: (String) -> Unit,
+    onDismissSearch: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -1315,6 +1364,19 @@ private fun PaneSlot(
             if (remoteMode != null) onRemoteProperties(remoteMode.peer, entry)
         },
         onSelectKeys = { keys -> viewModel.setSelectedKeys(paneId, keys) },
+        onToggleGroupCollapsed = { gid -> viewModel.toggleGroupCollapsed(paneId, gid) },
+        onToggleGroupSelection = { keys -> viewModel.toggleGroupSelection(paneId, keys) },
+        onLocateLocalResult = { item ->
+            onDismissSearch()
+            viewModel.locateLocalTarget(item.path, paneId)
+        },
+        onLocateRemoteResult = { entry ->
+            val remoteMode = pane.mode as? PaneMode.RemoteDir
+            if (remoteMode != null) {
+                onDismissSearch()
+                viewModel.locateRemoteTarget(remoteMode.peer, entry.remotePath, paneId)
+            }
+        },
         homeTileOrder = state.homeTileOrder,
         onLongPressHomeTile = onLongPressHomeTile,
         diffBadges = if (state.isDualPane && state.isDiffMode) {
@@ -1552,7 +1614,6 @@ private fun handleRemoteOpen(
                 )
             )
         } else if (isSmallMedia) {
-            // Small audio/video (<= 20 MB): save directly to local Download/Blink and play locally!
             Toast.makeText(context, "正在保存到本地并播放：${entry.name}", Toast.LENGTH_SHORT).show()
             viewModel.downloadRemoteEntryToDefaultDir(paneId, entry) { downloadedFile ->
                 val (playlist, idx) = buildMediaPlaylist(overrideTargetLocal = downloadedFile)
@@ -1572,7 +1633,6 @@ private fun handleRemoteOpen(
                 )
             }
         } else {
-            // Large video/audio (> 20 MB): stream online immediately via RemoteStreamProxyServer!
             val (playlist, idx) = buildMediaPlaylist()
             val firstUrl = playlist.getOrNull(idx)?.remoteUrl ?: RemoteStreamProxyServer.registerStream(
                 peer = peer,

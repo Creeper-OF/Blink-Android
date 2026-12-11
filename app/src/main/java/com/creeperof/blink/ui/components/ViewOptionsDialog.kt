@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -30,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.creeperof.blink.data.FileGroupMode
 import com.creeperof.blink.data.SortField
 import com.creeperof.blink.data.SortSpec
 import com.creeperof.blink.data.ViewApplyScope
@@ -43,12 +46,15 @@ fun ViewOptionsDialog(
     viewLayoutMode: ViewLayoutMode,
     waterfallOrientation: WaterfallOrientation,
     categoryGrouped: Boolean,
+    groupMode: FileGroupMode = FileGroupMode.NONE,
     showHiddenFiles: Boolean,
     sortSpec: SortSpec,
     showGroupingOption: Boolean,
+    showFileGroupModeOption: Boolean = true,
     onSelectLayoutMode: (ViewLayoutMode) -> Unit,
     onSelectWaterfallOrientation: (WaterfallOrientation) -> Unit,
     onSelectCategoryGrouped: (Boolean) -> Unit,
+    onSelectGroupMode: (FileGroupMode) -> Unit = {},
     onToggleHiddenFiles: (Boolean) -> Unit,
     onSelectSortSpec: (SortSpec) -> Unit,
     onApplyScope: (ViewApplyScope) -> Unit,
@@ -69,7 +75,10 @@ fun ViewOptionsDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
                 // 1. 查看方式
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("查看方式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -108,7 +117,7 @@ fun ViewOptionsDialog(
                     }
                 }
 
-                // 2. 分组 vs 平铺（分类页适用）
+                // 2. 媒体分类页文件夹分组 vs 平铺
                 if (showGroupingOption) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -118,15 +127,35 @@ fun ViewOptionsDialog(
                         FilterChip(
                             selected = categoryGrouped,
                             onClick = { onSelectCategoryGrouped(true) },
-                            label = { Text("分组", fontSize = 12.sp) },
+                            label = { Text("按目录分组", fontSize = 12.sp) },
                             modifier = Modifier.height(32.dp)
                         )
                         FilterChip(
                             selected = !categoryGrouped,
                             onClick = { onSelectCategoryGrouped(false) },
-                            label = { Text("平铺", fontSize = 12.sp) },
+                            label = { Text("全部平铺", fontSize = 12.sp) },
                             modifier = Modifier.height(32.dp)
                         )
+                    }
+                }
+
+                // 2.5 文件列表多维分组（本地与远端目录通用）
+                if (showFileGroupModeOption) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("分组方式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            FileGroupMode.entries.forEach { gm ->
+                                FilterChip(
+                                    selected = groupMode == gm,
+                                    onClick = { onSelectGroupMode(gm) },
+                                    label = { Text(gm.label, fontSize = 12.sp) },
+                                    modifier = Modifier.height(30.dp)
+                                )
+                            }
+                        }
                     }
                 }
 

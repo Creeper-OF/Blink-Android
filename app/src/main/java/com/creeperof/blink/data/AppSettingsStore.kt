@@ -36,7 +36,8 @@ data class FolderViewPrefs(
     val categoryGrouped: Boolean = true,
     val sortSpec: SortSpec = SortSpec(),
     val showHiddenFiles: Boolean = false,
-    val waterfallOrientation: WaterfallOrientation = WaterfallOrientation.HORIZONTAL
+    val waterfallOrientation: WaterfallOrientation = WaterfallOrientation.HORIZONTAL,
+    val groupMode: FileGroupMode = FileGroupMode.NONE
 )
 
 /** Pure-Kotlin 3-tier scope resolver (exact folder > longest parent subtree > global default). */
@@ -126,6 +127,12 @@ class AppSettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_CATEGORY_GROUPED, true)
         set(value) { prefs.edit().putBoolean(KEY_CATEGORY_GROUPED, value).apply() }
 
+    var groupMode: FileGroupMode
+        get() = runCatching {
+            FileGroupMode.valueOf(prefs.getString(KEY_GROUP_MODE, FileGroupMode.NONE.name)!!)
+        }.getOrDefault(FileGroupMode.NONE)
+        set(value) { prefs.edit().putString(KEY_GROUP_MODE, value.name).apply() }
+
     var sortSpec: SortSpec
         get() {
             val field = runCatching {
@@ -147,7 +154,8 @@ class AppSettingsStore(context: Context) {
         categoryGrouped = categoryGrouped,
         sortSpec = sortSpec,
         showHiddenFiles = showHiddenFiles,
-        waterfallOrientation = waterfallOrientation
+        waterfallOrientation = waterfallOrientation,
+        groupMode = groupMode
     )
 
     @Volatile private var cachedExactOverrides: Map<String, FolderViewPrefs>? = null
@@ -193,6 +201,7 @@ class AppSettingsStore(context: Context) {
                 categoryGrouped = folderPrefs.categoryGrouped
                 sortSpec = folderPrefs.sortSpec
                 waterfallOrientation = folderPrefs.waterfallOrientation
+                groupMode = folderPrefs.groupMode
                 cachedExactOverrides = emptyMap()
                 cachedSubtreeOverrides = emptyMap()
                 prefs.edit()
@@ -225,13 +234,17 @@ class AppSettingsStore(context: Context) {
                 val wfOrient = runCatching {
                     WaterfallOrientation.valueOf(obj.optString("wfOrient", WaterfallOrientation.HORIZONTAL.name))
                 }.getOrDefault(WaterfallOrientation.HORIZONTAL)
+                val gMode = runCatching {
+                    FileGroupMode.valueOf(obj.optString("groupMode", FileGroupMode.NONE.name))
+                }.getOrDefault(FileGroupMode.NONE)
                 result[k] = FolderViewPrefs(
                     layoutMode = layout,
                     gridColumns = cols,
                     categoryGrouped = grouped,
                     sortSpec = SortSpec(field, asc),
                     showHiddenFiles = hidden,
-                    waterfallOrientation = wfOrient
+                    waterfallOrientation = wfOrient,
+                    groupMode = gMode
                 )
             }
         }
@@ -252,6 +265,7 @@ class AppSettingsStore(context: Context) {
                     put("sortAsc", v.sortSpec.ascending)
                     put("hidden", v.showHiddenFiles)
                     put("wfOrient", v.waterfallOrientation.name)
+                    put("groupMode", v.groupMode.name)
                 }
             )
         }
@@ -333,6 +347,7 @@ class AppSettingsStore(context: Context) {
         private const val KEY_WATERFALL_COLUMNS = "waterfall_columns"
         private const val KEY_WATERFALL_ORIENTATION = "waterfall_orientation"
         private const val KEY_CATEGORY_GROUPED = "category_grouped"
+        private const val KEY_GROUP_MODE = "file_group_mode"
         private const val KEY_SORT_FIELD = "sort_field"
         private const val KEY_SORT_ASC = "sort_ascending"
         private const val KEY_EXACT_VIEW_OVERRIDES = "exact_view_overrides_v1"

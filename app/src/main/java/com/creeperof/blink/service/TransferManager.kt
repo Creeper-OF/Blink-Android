@@ -6,6 +6,7 @@ import android.media.MediaScannerConnection
 import android.os.Build
 import com.creeperof.blink.data.ConflictPolicy
 import com.creeperof.blink.data.FolderChildCountCache
+import com.creeperof.blink.data.FolderTreeSizeCache
 import com.creeperof.blink.data.RemoteSavedRegistry
 import com.creeperof.blink.data.TransferDirection
 import com.creeperof.blink.data.TransferStatus
@@ -101,20 +102,22 @@ object TransferManager {
         context: Context,
         title: String,
         destinationLabel: String = "操作完成",
+        locateLocalPath: String? = null,
         block: suspend (onProgress: (Long, Long) -> Unit) -> Unit,
         onFinished: (Result<Unit>) -> Unit = {}
     ) {
         val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
         retryHandlers[taskId] = {
-            enqueueLocalOperation(appCtx, title, destinationLabel, block, onFinished)
+            enqueueLocalOperation(appCtx, title, destinationLabel, locateLocalPath, block, onFinished)
         }
         addTask(
             TransferTask(
                 id = taskId,
                 fileName = title,
                 direction = TransferDirection.LOCAL,
-                destinationLabel = destinationLabel
+                destinationLabel = destinationLabel,
+                locateLocalPath = locateLocalPath
             )
         )
         startForegroundIfNeeded(appCtx)
@@ -163,7 +166,8 @@ object TransferManager {
                 fileName = fileName,
                 direction = TransferDirection.DOWNLOAD,
                 totalBytes = remoteEntrySnapshot?.sizeBytes?.takeIf { it > 0L } ?: -1L,
-                destinationLabel = "已保存到 $destFolderName"
+                destinationLabel = "已保存到 $destFolderName",
+                locateLocalPath = destFile.absolutePath
             )
         )
         startForegroundIfNeeded(appCtx)
@@ -179,7 +183,9 @@ object TransferManager {
                     updateTaskProgressThrottled(taskId, copied, total)
                 }
                 downloadSingle(peer, remotePath, resolvedDest, credentials, onProgress)
+                updateTask(taskId) { it.copy(locateLocalPath = resolvedDest.absolutePath) }
                 FolderChildCountCache.invalidate(resolvedDest.parentFile?.absolutePath)
+                FolderTreeSizeCache.invalidateAncestors(resolvedDest.parentFile?.absolutePath)
                 runCatching {
                     MediaScannerConnection.scanFile(appCtx, arrayOf(resolvedDest.absolutePath), null, null)
                 }
@@ -219,6 +225,7 @@ object TransferManager {
     ) {
         val appCtx = context.applicationContext
         val taskId = UUID.randomUUID().toString()
+        val initialTargetDir = File(destParentDir, folderName)
         retryHandlers[taskId] = {
             enqueueDownloadDirectory(
                 appCtx, peer, remoteDirPath, folderName, destParentDir,
@@ -230,14 +237,15 @@ object TransferManager {
                 id = taskId,
                 fileName = "$folderName/",
                 direction = TransferDirection.DOWNLOAD,
-                destinationLabel = "已下载文件夹到 ${destParentDir.name}"
+                destinationLabel = "已下载文件夹到 ${destParentDir.name}",
+                locateLocalPath = initialTargetDir.absolutePath
             )
         )
         startForegroundIfNeeded(appCtx)
 
         val job = scope.launch {
             val result = runCatching {
-                val targetDir = File(destParentDir, folderName).apply { mkdirs() }
+                val targetDir = initialTargetDir.apply { mkdirs() }
                 var copiedTotal = 0L
                 val scannedPaths = ArrayList<String>()
 
@@ -268,6 +276,7 @@ object TransferManager {
                 }
                 walk(remoteDirPath, targetDir)
                 FolderChildCountCache.invalidate(destParentDir.absolutePath)
+                FolderTreeSizeCache.invalidateAncestors(destParentDir.absolutePath)
                 if (scannedPaths.isNotEmpty()) {
                     runCatching {
                         MediaScannerConnection.scanFile(
@@ -317,7 +326,9 @@ object TransferManager {
                 fileName = desiredName,
                 direction = TransferDirection.UPLOAD,
                 totalBytes = localFile.length(),
-                destinationLabel = "已上传到 ${peer.deviceName}"
+                destinationLabel = "已上传到 ${peer.deviceName}",
+                locateRemotePeer = peer,
+                locateRemotePath = BlinkWebDavClient.joinRemotePath(remoteDirPath, desiredName)
             )
         )
         startForegroundIfNeeded(appCtx)
@@ -331,6 +342,12 @@ object TransferManager {
                     updateTaskProgressThrottled(taskId, sent, total)
                 }
                 uploadSingle(peer, remoteDirPath, localFile, credentials, onProgress, remoteFileName = targetRemoteName)
+                updateTask(taskId) {
+                    it.copy(
+                        locateRemotePeer = peer,
+                        locateRemotePath = BlinkWebDavClient.joinRemotePath(remoteDirPath, targetRemoteName)
+                    )
+                }
             }
             runningJobs.remove(taskId)
             lastProgressMs.remove(taskId)
@@ -364,7 +381,9 @@ object TransferManager {
                 fileName = "${localDir.name}/",
                 direction = TransferDirection.UPLOAD,
                 totalBytes = totalSize,
-                destinationLabel = "已上传文件夹到 ${peer.deviceName}"
+                destinationLabel = "已上传文件夹到 ${peer.deviceName}",
+                locateRemotePeer = peer,
+                locateRemotePath = BlinkWebDavClient.joinRemotePath(remoteParentDirPath, localDir.name)
             )
         )
         startForegroundIfNeeded(appCtx)
@@ -439,7 +458,9 @@ object TransferManager {
                 id = taskId,
                 fileName = if (isMove) "移动 $label" else "复制 $label",
                 direction = TransferDirection.UPLOAD,
-                destinationLabel = "已完成远端传输（${destPeer.deviceName}）"
+                destinationLabel = "已完成远端传输（${destPeer.deviceName}）",
+                locateRemotePeer = destPeer,
+                locateRemotePath = entries.firstOrNull()?.let { BlinkWebDavClient.joinRemotePath(destDirPath, it.name) }
             )
         )
         startForegroundIfNeeded(appCtx)
@@ -450,6 +471,7 @@ object TransferManager {
                     listRemoteDir(destPeer, destDirPath, destCreds).map { it.name }.toMutableSet()
                 }.getOrDefault(mutableSetOf())
                 var processed = 0
+                var firstCreatedPath: String? = null
                 val samePeer = srcPeer.id == destPeer.id
 
                 for (entry in entries) {
@@ -464,6 +486,7 @@ object TransferManager {
                         val overwrite = conflictPolicy == ConflictPolicy.OVERWRITE
                         moveRemoteEntry(destPeer, entry.remotePath, destDirPath, targetName, entry.isDirectory, overwrite, destCreds)
                         existingNames.add(targetName)
+                        if (firstCreatedPath == null) firstCreatedPath = targetPath
                         processed++
                         continue
                     }
@@ -472,6 +495,7 @@ object TransferManager {
                         val overwrite = conflictPolicy == ConflictPolicy.OVERWRITE
                         webDavClient.copyEntry(destPeer, entry.remotePath, destDirPath, targetName, entry.isDirectory, overwrite, destCreds)
                         existingNames.add(targetName)
+                        if (firstCreatedPath == null) firstCreatedPath = targetPath
                         processed++
                         continue
                     }
@@ -495,10 +519,14 @@ object TransferManager {
                             deleteRemoteEntry(srcPeer, entry.remotePath, entry.isDirectory, srcCreds)
                         }
                         existingNames.add(targetName)
+                        if (firstCreatedPath == null) firstCreatedPath = targetPath
                         processed++
                     } finally {
                         relayRoot.deleteRecursively()
                     }
+                }
+                if (firstCreatedPath != null) {
+                    updateTask(taskId) { it.copy(locateRemotePeer = destPeer, locateRemotePath = firstCreatedPath) }
                 }
                 processed
             }

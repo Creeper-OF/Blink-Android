@@ -1,5 +1,7 @@
 package com.creeperof.blink.data
 
+import com.creeperof.blink.protocol.LanPeer
+
 enum class TransferDirection {
     DOWNLOAD,
     UPLOAD,
@@ -21,7 +23,10 @@ data class TransferTask(
     val totalBytes: Long = -1L,
     val status: TransferStatus = TransferStatus.RUNNING,
     val errorMessage: String? = null,
-    val destinationLabel: String = ""
+    val destinationLabel: String = "",
+    val locateLocalPath: String? = null,
+    val locateRemotePeer: LanPeer? = null,
+    val locateRemotePath: String? = null
 ) {
     val progress: Float
         get() = if (totalBytes > 0L) {
@@ -29,4 +34,8 @@ data class TransferTask(
         } else {
             if (status == TransferStatus.COMPLETED) 1f else 0f
         }
+
+    val canLocate: Boolean
+        get() = status == TransferStatus.COMPLETED &&
+            (!locateLocalPath.isNullOrBlank() || (locateRemotePeer != null && !locateRemotePath.isNullOrBlank()))
 }
