@@ -43,6 +43,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,12 +59,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
+import com.creeperof.blink.service.ClipboardFloatingBallManager
 import com.creeperof.blink.service.ClipboardSyncManager
 import com.creeperof.blink.service.PhoneShareManager
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +97,7 @@ fun BlinkServiceToggleCard(
     title: String,
     subtitle: String,
     checked: Boolean,
+    badgeLabel: String = if (checked) "运行中" else "就绪可开启",
     onCheckedChange: (Boolean) -> Unit
 ) {
     val borderColor = if (checked) {
@@ -150,7 +156,7 @@ fun BlinkServiceToggleCard(
                         color = badgeBg
                     ) {
                         Text(
-                            text = if (checked) "运行中" else "就绪可开启",
+                            text = badgeLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = badgeFg,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -518,9 +524,43 @@ fun ClipboardSyncDialog(
     onNotice: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val uiScope = rememberCoroutineScope()
     val settings = remember(context) { AppSettingsStore(context) }
     val state by ClipboardSyncManager.state.collectAsState()
+    val floatingBallShowing by ClipboardFloatingBallManager.isShowing.collectAsState()
+
+    var floatingBallEnabled by remember { mutableStateOf(settings.clipboardFloatingBallEnabled) }
+    var canOverlay by remember { mutableStateOf(ClipboardFloatingBallManager.canDrawOverlays(context)) }
+    var pendingOverlayGrant by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val granted = ClipboardFloatingBallManager.canDrawOverlays(context)
+                canOverlay = granted
+                if (pendingOverlayGrant && granted) {
+                    pendingOverlayGrant = false
+                    settings.clipboardFloatingBallEnabled = true
+                    floatingBallEnabled = true
+                    ClipboardFloatingBallManager.syncState(context)
+                    onNotice(
+                        if (ClipboardSyncManager.state.value.isRunning) {
+                            "已授权并开启贴边快捷悬浮球（长按胶囊可随时隐藏）"
+                        } else {
+                            "已授权悬浮窗，开启剪贴板双向同步后自动显示悬浮球"
+                        }
+                    )
+                } else {
+                    floatingBallEnabled = settings.clipboardFloatingBallEnabled
+                    ClipboardFloatingBallManager.syncState(context)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var portText by remember {
         mutableStateOf(
             (if (state.isRunning) state.port else settings.clipboardPort).toString()
@@ -539,7 +579,7 @@ fun ClipboardSyncDialog(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            ClipboardSyncManager.pushLocalImageUri(context, uri) { _, msg ->
+            ClipboardSyncManager.pushLocalImageUri(context, uri, forceManual = true) { _, msg ->
                 onNotice(msg)
             }
         }
@@ -579,6 +619,57 @@ fun ClipboardSyncDialog(
                             parsedPort?.let { settings.clipboardPort = it }
                             settings.clipboardRoomKey = cleanRoom
                             ClipboardSyncManager.stop(context)
+                        }
+                    }
+                )
+
+                val ballChecked = floatingBallEnabled && canOverlay
+                val ballBadge = when {
+                    ballChecked && floatingBallShowing -> "贴边显示中"
+                    ballChecked -> "已开启"
+                    pendingOverlayGrant || (floatingBallEnabled && !canOverlay) -> "待授悬浮窗"
+                    else -> "按需开启"
+                }
+                val ballSubtitle = when {
+                    ballChecked && state.isRunning ->
+                        "半透明停靠屏幕侧边，平时不抢焦点不挡打字 · 点击秒发剪贴板 / 拖入文字或图片直发 / 长按隐藏"
+                    ballChecked ->
+                        "已按需开启；启动上方「剪贴板双向同步」后自动在屏幕侧边显示"
+                    pendingOverlayGrant || (floatingBallEnabled && !canOverlay) ->
+                        "需要授予「显示在其他应用上层」权限后方可显示，点击前往授权"
+                    else ->
+                        "默认关闭；开启后在屏幕边缘显示迷你半透明胶囊，后台复制后点一下或拖入内容即可发往电脑"
+                }
+                BlinkServiceToggleCard(
+                    title = "贴边快捷悬浮球",
+                    subtitle = ballSubtitle,
+                    checked = ballChecked,
+                    badgeLabel = ballBadge,
+                    onCheckedChange = { wantEnable ->
+                        if (wantEnable) {
+                            if (!ClipboardFloatingBallManager.canDrawOverlays(context)) {
+                                pendingOverlayGrant = true
+                                onNotice("请授予 Blink「显示在其他应用上层」权限，返回后自动开启悬浮球")
+                                ClipboardFloatingBallManager.openOverlayPermissionSettings(context)
+                            } else {
+                                pendingOverlayGrant = false
+                                settings.clipboardFloatingBallEnabled = true
+                                floatingBallEnabled = true
+                                ClipboardFloatingBallManager.syncState(context)
+                                onNotice(
+                                    if (state.isRunning) {
+                                        "已开启贴边快捷悬浮球（长按胶囊可随时隐藏）"
+                                    } else {
+                                        "已开启贴边快捷悬浮球（启动剪贴板双向同步后自动显示）"
+                                    }
+                                )
+                            }
+                        } else {
+                            pendingOverlayGrant = false
+                            settings.clipboardFloatingBallEnabled = false
+                            floatingBallEnabled = false
+                            ClipboardFloatingBallManager.syncState(context)
+                            onNotice("已关闭贴边快捷悬浮球")
                         }
                     }
                 )

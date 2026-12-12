@@ -168,6 +168,7 @@ object ClipboardSyncManager {
             }
         }
         BlinkResidentService.refreshIfRunning(ctx)
+        ClipboardFloatingBallManager.syncState(ctx)
 
         scope.launch {
             pruneClipboardImageCache(ctx)
@@ -192,6 +193,7 @@ object ClipboardSyncManager {
                 _state.update { it.copy(isRunning = false, lastError = "端口 $port 绑定失败：${err.message}") }
                 runCatching { ctx.stopService(Intent(ctx, ClipboardSyncService::class.java)) }
                 BlinkResidentService.refreshIfRunning(ctx)
+                ClipboardFloatingBallManager.syncState(ctx)
             }.getOrNull() ?: return@launch
 
             socket = ds
@@ -291,14 +293,15 @@ object ClipboardSyncManager {
             appCtx.stopService(Intent(appCtx, ClipboardSyncService::class.java))
         }
         BlinkResidentService.refreshIfRunning(appCtx)
+        ClipboardFloatingBallManager.syncState(appCtx)
     }
 
-    fun pushLocalText(text: String): Boolean {
+    fun pushLocalText(text: String, forceManual: Boolean = false): Boolean {
         val st = _state.value
         if (!st.isRunning || text.isEmpty()) return false
         val utf8Len = text.toByteArray(Charsets.UTF_8).size
         val now = System.currentTimeMillis()
-        val (seq, hash) = guard.shouldBroadcastLocal(text, now) ?: return false
+        val (seq, hash) = guard.shouldBroadcastLocal(text, now, forceManual = forceManual) ?: return false
         val pkt = ClipboardSyncProtocol.buildClipPacket(
             originId = deviceId,
             seq = seq,
@@ -342,7 +345,7 @@ object ClipboardSyncManager {
                     waited += 150
                 }
             }
-            pushLocalImageUri(ctx, uri, saveLocalPreviewCopy = true, onResult = onResult)
+            pushLocalImageUri(ctx, uri, saveLocalPreviewCopy = true, forceManual = true, onResult = onResult)
         }
     }
 
@@ -365,10 +368,10 @@ object ClipboardSyncManager {
                     waited += 150
                 }
             }
-            val ok = pushLocalText(text)
+            val ok = pushLocalText(text, forceManual = true)
             onResult?.let { cb ->
                 mainHandler.post {
-                    cb(ok, if (ok) "已将分享文本推送到电脑剪贴板" else "分享文本与最近同步内容相同")
+                    cb(ok, if (ok) "已将分享文本推送到电脑剪贴板" else "分享文本发送过于频繁，请稍候重试")
                 }
             }
         }
@@ -378,6 +381,7 @@ object ClipboardSyncManager {
         context: Context,
         uri: Uri,
         saveLocalPreviewCopy: Boolean = true,
+        forceManual: Boolean = false,
         onResult: ((Boolean, String) -> Unit)? = null
     ) {
         val ctx = context.applicationContext
@@ -392,7 +396,7 @@ object ClipboardSyncManager {
                 onResult?.let { cb -> mainHandler.post { cb(false, "图片读取或编码失败（上限 16 MB）") } }
                 return@launch
             }
-            val sent = pushPreparedImageInternal(ctx, prepared, saveLocalPreviewCopy)
+            val sent = pushPreparedImageInternal(ctx, prepared, saveLocalPreviewCopy, forceManual = forceManual)
             onResult?.let { cb ->
                 val msg = when {
                     sent -> "已推送图片 (${prepared.width}×${prepared.height}) 到在线电脑"
@@ -407,7 +411,8 @@ object ClipboardSyncManager {
     private fun pushPreparedImageInternal(
         ctx: Context,
         prepared: PreparedWireImage,
-        saveLocalPreviewCopy: Boolean
+        saveLocalPreviewCopy: Boolean,
+        forceManual: Boolean = false
     ): Boolean {
         val st = _state.value
         if (!st.isRunning) return false
@@ -419,7 +424,8 @@ object ClipboardSyncManager {
         val (seq, sha) = guard.shouldBroadcastLocalImage(
             rawImageBytes = prepared.encodedBytes,
             digest = prepared.digest,
-            nowMs = now
+            nowMs = now,
+            forceManual = forceManual
         ) ?: return false
 
         val headerBytes = runCatching {
@@ -473,39 +479,100 @@ object ClipboardSyncManager {
         onResult: ((Boolean, String) -> Unit)? = null
     ): Boolean {
         val ctx = context.applicationContext
+        if (!_state.value.isRunning) {
+            onResult?.invoke(false, "请先开启局域网剪贴板同步")
+            return false
+        }
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clip = cm?.primaryClip?.takeIf { it.itemCount > 0 }
         if (clip == null) {
             onResult?.invoke(false, "当前系统剪贴板为空")
             return false
         }
-        val item = clip.getItemAt(0)
-        val uri = item.uri
-        if (uri != null) {
+        return pushClipDataDirectly(
+            context = ctx,
+            clip = clip,
+            emptyHint = "当前系统剪贴板为空",
+            onResult = onResult
+        )
+    }
+
+    /**
+     * Pushes an explicit [ClipData] (from system clipboard transient-focus read or drag-and-drop
+     * onto the on-demand floating capsule) to connected PCs, prioritizing image URIs then text.
+     */
+    fun pushClipDataDirectly(
+        context: Context,
+        clip: ClipData?,
+        emptyHint: String = "未识别到可发送的文本或图片",
+        onResult: ((Boolean, String) -> Unit)? = null
+    ): Boolean {
+        val ctx = context.applicationContext
+        if (!_state.value.isRunning) {
+            onResult?.invoke(false, "请先开启局域网剪贴板同步")
+            return false
+        }
+        if (clip == null || clip.itemCount <= 0) {
+            onResult?.invoke(false, emptyHint)
+            return false
+        }
+
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i)
+            val uri = item.uri ?: continue
             if (isOwnClipboardFileProviderUri(ctx, uri)) {
                 val cachedFile = resolveOwnCachedImageFile(ctx, uri)
                 if (cachedFile != null && cachedFile.isFile) {
-                    pushLocalImageUri(ctx, Uri.fromFile(cachedFile), saveLocalPreviewCopy = false, onResult = onResult)
+                    pushLocalImageUri(
+                        context = ctx,
+                        uri = Uri.fromFile(cachedFile),
+                        saveLocalPreviewCopy = false,
+                        forceManual = true,
+                        onResult = onResult
+                    )
                     return true
                 }
-                onResult?.invoke(false, "当前剪贴板图片来自远端同步缓存")
-                return false
+                if (clip.itemCount == 1) {
+                    onResult?.invoke(false, "当前剪贴板图片来自远端同步缓存")
+                    return false
+                }
+                continue
             }
             val mime = resolveClipUriMime(ctx, clip, uri)
             if (mime != null && mime.startsWith("image/", ignoreCase = true)) {
-                pushLocalImageUri(ctx, uri, saveLocalPreviewCopy = true, onResult = onResult)
+                pushLocalImageUri(
+                    context = ctx,
+                    uri = uri,
+                    saveLocalPreviewCopy = true,
+                    forceManual = true,
+                    onResult = onResult
+                )
                 return true
             }
         }
 
-        val text = extractSafeTextFromClipItem(ctx, item)
-        if (text.isNullOrEmpty()) {
-            onResult?.invoke(false, "当前系统剪贴板为空")
+        val textParts = ArrayList<String>(clip.itemCount)
+        for (i in 0 until clip.itemCount) {
+            val part = extractSafeTextFromClipItem(ctx, clip.getItemAt(i))
+            if (!part.isNullOrEmpty()) {
+                textParts.add(part)
+            }
+        }
+        val combinedText = textParts.joinToString("\n")
+        if (combinedText.isEmpty()) {
+            onResult?.invoke(false, emptyHint)
             return false
         }
-        val pushed = pushLocalText(text)
-        onResult?.invoke(true, if (pushed) "已将当前剪贴板文本推送到电脑" else "剪贴板文本无变化")
-        return true
+
+        val pushed = pushLocalText(combinedText, forceManual = true)
+        val hasPeers = synchronized(peersMap) { peersMap.isNotEmpty() }
+        val feedbackMsg = when {
+            pushed && hasPeers -> "已将文本推送到在线电脑 (${_state.value.onlinePeers.size} 台)"
+            pushed -> "已向局域网广播剪贴板文本"
+            else -> "点击过快，请稍候再试"
+        }
+        onResult?.invoke(pushed, feedbackMsg)
+        return pushed
     }
 
     /**
@@ -1194,6 +1261,9 @@ object ClipboardSyncManager {
             }
         }
         clipListener = null
+        if (ctx != null) {
+            ClipboardFloatingBallManager.syncState(ctx)
+        }
     }
 
     private fun sendHelloBroadcast(isAck: Boolean) {
@@ -1339,7 +1409,10 @@ object ClipboardSyncManager {
     private fun publishPeers() {
         val snapshot = synchronized(peersMap) { peersMap.values.sortedBy { it.deviceName.lowercase() } }
         _state.update { it.copy(onlinePeers = snapshot) }
-        appContext?.let { ClipboardSyncService.notifyStatusChanged(it) }
+        appContext?.let {
+            ClipboardSyncService.notifyStatusChanged(it)
+            ClipboardFloatingBallManager.syncState(it)
+        }
     }
 
     private fun recordHistory(entry: ClipboardHistoryEntry) {

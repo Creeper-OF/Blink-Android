@@ -287,6 +287,24 @@ class AppSettingsStore(context: Context) {
         get() = prefs.getString(KEY_CLIPBOARD_ROOM, "").orEmpty()
         set(value) { prefs.edit().putString(KEY_CLIPBOARD_ROOM, value).apply() }
 
+    /**
+     * Strictly on-demand (`按需开启`) edge floating ball for 1-tap / drag-drop clipboard sync.
+     * Defaults to `false` until explicitly turned on by the user.
+     */
+    var clipboardFloatingBallEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CLIPBOARD_FLOATING_BALL_ENABLED, false)
+        set(value) { prefs.edit().putBoolean(KEY_CLIPBOARD_FLOATING_BALL_ENABLED, value).apply() }
+
+    var clipboardFloatingBallSideRight: Boolean
+        get() = prefs.getBoolean(KEY_CLIPBOARD_FLOATING_BALL_SIDE_RIGHT, true)
+        set(value) { prefs.edit().putBoolean(KEY_CLIPBOARD_FLOATING_BALL_SIDE_RIGHT, value).apply() }
+
+    var clipboardFloatingBallYRatio: Float
+        get() = prefs.getFloat(KEY_CLIPBOARD_FLOATING_BALL_Y_RATIO, 0.38f).coerceIn(0.08f, 0.88f)
+        set(value) {
+            prefs.edit().putFloat(KEY_CLIPBOARD_FLOATING_BALL_Y_RATIO, value.coerceIn(0.08f, 0.88f)).apply()
+        }
+
     var homeTileOrder: List<String>
         get() = prefs.getString(KEY_HOME_TILE_ORDER, "")
             .orEmpty()
@@ -355,6 +373,9 @@ class AppSettingsStore(context: Context) {
         private const val KEY_CLIPBOARD_SYNC_ENABLED = "clipboard_sync_enabled"
         private const val KEY_CLIPBOARD_PORT = "clipboard_port"
         private const val KEY_CLIPBOARD_ROOM = "clipboard_room_key"
+        private const val KEY_CLIPBOARD_FLOATING_BALL_ENABLED = "clipboard_floating_ball_enabled"
+        private const val KEY_CLIPBOARD_FLOATING_BALL_SIDE_RIGHT = "clipboard_floating_ball_side_right"
+        private const val KEY_CLIPBOARD_FLOATING_BALL_Y_RATIO = "clipboard_floating_ball_y_ratio"
         private const val KEY_PHONE_SHARE_ENABLED = "phone_share_enabled"
         private const val KEY_PHONE_SHARE_PORT = "phone_share_port"
         private const val KEY_PHONE_SHARE_READ_ONLY = "phone_share_read_only"

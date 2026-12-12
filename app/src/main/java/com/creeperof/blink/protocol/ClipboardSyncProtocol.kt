@@ -66,12 +66,18 @@ class ClipboardStormGuard(val localDeviceId: String) {
     private val peerLastSeq = HashMap<String, Long>()
 
     @Synchronized
-    fun shouldBroadcastLocal(utf8Text: String, nowMs: Long): Pair<Long, String>? {
+    fun shouldBroadcastLocal(
+        utf8Text: String,
+        nowMs: Long,
+        forceManual: Boolean = false
+    ): Pair<Long, String>? {
         val bytes = utf8Text.toByteArray(Charsets.UTF_8)
         if (bytes.isEmpty() || bytes.size > ClipboardSyncProtocol.MAX_CLIP_TEXT_BYTES) return null
         val hash = ClipboardSyncProtocol.sha256Hex(bytes)
-        if (hash == lastAppliedRemoteHash || nowMs < suppressUntilMs) return null
-        if (hash == lastSentHash) return null
+        if (!forceManual) {
+            if (hash == lastAppliedRemoteHash || nowMs < suppressUntilMs) return null
+            if (hash == lastSentHash) return null
+        }
         if (lastBroadcastMs > 0 && nowMs < lastBroadcastMs + 250L) return null
 
         localSeq++
@@ -86,22 +92,25 @@ class ClipboardStormGuard(val localDeviceId: String) {
     fun shouldBroadcastLocalImage(
         rawImageBytes: ByteArray,
         digest: ByteArray,
-        nowMs: Long
+        nowMs: Long,
+        forceManual: Boolean = false
     ): Pair<Long, String>? {
         if (rawImageBytes.isEmpty() || rawImageBytes.size > ClipboardSyncProtocol.MAX_CLIP_IMAGE_RAW_BYTES) {
             return null
         }
         val hash = ClipboardSyncProtocol.sha256Hex(rawImageBytes)
-        if (nowMs < suppressUntilMs || hash == lastAppliedRemoteHash) return null
+        if (!forceManual) {
+            if (nowMs < suppressUntilMs || hash == lastAppliedRemoteHash) return null
 
-        val remoteDigest = lastRemoteImgDigest
-        if (remoteDigest != null && ClipboardSyncProtocol.isSameImageDigest(digest, remoteDigest)) {
-            return null
-        }
+            val remoteDigest = lastRemoteImgDigest
+            if (remoteDigest != null && ClipboardSyncProtocol.isSameImageDigest(digest, remoteDigest)) {
+                return null
+            }
 
-        val sentDigest = lastSentImgDigest
-        if (hash == lastSentHash || (sentDigest != null && ClipboardSyncProtocol.isSameImageDigest(digest, sentDigest))) {
-            return null
+            val sentDigest = lastSentImgDigest
+            if (hash == lastSentHash || (sentDigest != null && ClipboardSyncProtocol.isSameImageDigest(digest, sentDigest))) {
+                return null
+            }
         }
 
         if (lastBroadcastMs > 0 && nowMs < lastBroadcastMs + 250L) return null
