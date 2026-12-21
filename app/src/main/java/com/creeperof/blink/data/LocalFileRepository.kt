@@ -957,22 +957,7 @@ class LocalFileRepository(
             items: List<LocalFileItem>,
             spec: SortSpec,
             folderSizeLookup: ((LocalFileItem) -> Long?)? = null
-        ): List<LocalFileItem> {
-            val inner: Comparator<LocalFileItem> = when (spec.field) {
-                SortField.NAME -> compareBy { it.name.lowercase() }
-                SortField.SIZE -> compareBy<LocalFileItem> { item ->
-                    if (item.isDirectory) {
-                        folderSizeLookup?.invoke(item) ?: FolderTreeSizeCache.peek(item.path) ?: -1L
-                    } else {
-                        item.sizeBytes
-                    }
-                }.thenBy { it.name.lowercase() }
-                SortField.TIME -> compareBy<LocalFileItem> { it.lastModified }.thenBy { it.name.lowercase() }
-                SortField.TYPE -> compareBy<LocalFileItem> { it.extension }.thenBy { it.name.lowercase() }
-            }
-            val directed = if (spec.ascending) inner else inner.reversed()
-            return items.sortedWith(compareByDescending<LocalFileItem> { it.isDirectory }.then(directed))
-        }
+        ): List<LocalFileItem> = FastFileSorter.sortLocalItems(items, spec, folderSizeLookup)
 
         fun groupByParentFolder(items: List<LocalFileItem>): List<CategoryFolderGroup> {
             return items

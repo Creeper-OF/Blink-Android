@@ -84,6 +84,8 @@ object PinyinInitialResolver {
         '娴' to 'X', '媛' to 'Y', '文' to 'W'
     )
 
+    private val cjkBucketCache = ConcurrentHashMap<Char, String>(512)
+
     fun resolveBucket(name: String): String {
         val trimmed = name.trimStart()
         if (trimmed.isEmpty()) return "#"
@@ -97,12 +99,17 @@ object PinyinInitialResolver {
         if (ch in '\uFF21'..'\uFF3A') return ('A' + (ch.code - 0xFF21)).toString()
         if (ch in '\uFF41'..'\uFF5A') return ('A' + (ch.code - 0xFF41)).toString()
 
-        // CJK Unified Ideographs (Basic + Extension A)
+        // CJK Unified Ideographs (Basic + Extension A) with O(1) memoized bucket lookup
         if (ch.code in 0x4E00..0x9FFF || ch.code in 0x3400..0x4DBF) {
-            OVERRIDES[ch]?.let { return it.toString() }
-            resolveGb2312Level1(ch)?.let { return it.toString() }
-            resolveByCollator(ch)?.let { return it.toString() }
-            return "#"
+            cjkBucketCache[ch]?.let { return it }
+            val resolved = OVERRIDES[ch]?.toString()
+                ?: resolveGb2312Level1(ch)?.toString()
+                ?: resolveByCollator(ch)?.toString()
+                ?: "#"
+            if (cjkBucketCache.size < 8192) {
+                cjkBucketCache[ch] = resolved
+            }
+            return resolved
         }
 
         // Accented Latin characters (e.g. É -> E)

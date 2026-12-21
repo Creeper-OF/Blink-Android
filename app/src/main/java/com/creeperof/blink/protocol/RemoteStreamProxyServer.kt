@@ -1,17 +1,11 @@
 package com.creeperof.blink.protocol
 
 import com.emc.ecs.nfsclient.nfs.io.Nfs3File
-import com.emc.ecs.nfsclient.nfs.nfs3.Nfs3
-import com.emc.ecs.nfsclient.rpc.CredentialUnix
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2ShareAccess
-import com.hierynomus.smbj.SMBClient
-import com.hierynomus.smbj.SmbConfig
-import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.share.DiskShare
 import com.jcraft.jsch.ChannelSftp
-import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +14,6 @@ import kotlinx.coroutines.launch
 import okhttp3.Request
 import okhttp3.Response
 import java.io.BufferedReader
-import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -29,33 +22,27 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
 import java.security.MessageDigest
-import java.util.ArrayDeque
 import java.util.EnumSet
 import java.util.LinkedHashMap
 import java.util.Locale
-import java.util.Properties
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 
 /**
  * Localhost-only (127.0.0.1) HTTP/1.1 Range streaming proxy for ALL 4 remote protocols
  * (WebDAV / SFTP / SMB / NFS).
  *
- * Hardened streaming architecture:
+ * v0.9.5 unified connection-pool architecture:
  *  - Deterministic bounded LRU token registry (2,048 entries; never clears active tokens mid-playlist).
- *  - Full 4-protocol Content-Length discovery (including WebDAV `Range: bytes=0-0` fallback for
- *    cloud/Alist 302 CDNs that reject `HEAD`, plus SFTP `lstat` and SMB `FileStandardInformation`).
- *  - Upstream-first connection opening with transient retry BEFORE writing HTTP 200/206 headers,
- *    preventing 0-byte truncated HTTP 206 responses that previously triggered ExoPlayer container
- *    `ParserException` ("decoding error").
- *  - Pooled SSH `Session` reuse for SFTP so rapid MP4 `moov` / MKV `Cues` Range seeks avoid
- *    repeated Diffie-Hellman SSH handshakes.
+ *  - Shares `BlinkSmbClient.withPooledShare`, `BlinkSftpClient.acquireOrConnectSession`, and
+ *    `BlinkNfsClient.withPooledNfs3` directly so Range seeks and video thumbnails reuse warm
+ *    authenticated sessions with zero redundant NTLM / SSH / MOUNTv3 handshakes!
+ *  - Upstream-first connection opening before sending HTTP 200/206 headers, preventing 0-byte
+ *    truncated 206 responses.
  */
 object RemoteStreamProxyServer {
 
     private const val MAX_REGISTERED_TARGETS = 2048
-    private const val SFTP_SESSION_IDLE_TTL_MS = 45_000L
-    private const val MAX_IDLE_SFTP_SESSIONS_PER_HOST = 3
+    private const val STREAM_CHUNK_BYTES = 256 * 1024
 
     private class StreamTarget(
         val peer: LanPeer,
@@ -69,11 +56,6 @@ object RemoteStreamProxyServer {
         var resolvedSizeBytes: Long = initialSizeBytes
     }
 
-    private data class PooledSftpSession(
-        val session: Session,
-        var lastUsedMs: Long
-    )
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val targetsLock = Any()
     private val targetsLru = object : LinkedHashMap<String, StreamTarget>(256, 0.75f, true) {
@@ -81,8 +63,6 @@ object RemoteStreamProxyServer {
             return size > MAX_REGISTERED_TARGETS
         }
     }
-    private val sftpPoolLock = Any()
-    private val sftpIdlePools = HashMap<String, ArrayDeque<PooledSftpSession>>()
 
     private val webDavHelper = BlinkWebDavClient()
     @Volatile private var serverSocket: ServerSocket? = null
@@ -298,7 +278,6 @@ object RemoteStreamProxyServer {
         val auth = webDavHelper.buildAuthHeader(target.credentials)
         val client = BlinkWebDavClient.streamingHttpClientForPeer(target.peer)
 
-        // 1. Try standard HEAD
         val fromHead = runCatching {
             val rb = Request.Builder().url(url).head()
             auth?.let { rb.header("Authorization", it) }
@@ -310,7 +289,6 @@ object RemoteStreamProxyServer {
         }.getOrDefault(-1L)
         if (fromHead > 0L) return fromHead
 
-        // 2. Fallback: 1-byte Range GET (works on Alist / cloud 302 CDNs that reject HEAD)
         return runCatching {
             val rb = Request.Builder().url(url).get().header("Range", "bytes=0-0")
             auth?.let { rb.header("Authorization", it) }
@@ -325,7 +303,11 @@ object RemoteStreamProxyServer {
     }
 
     private fun probeSftpLength(target: StreamTarget): Long = runCatching {
-        withSftpChannel(target) { channel ->
+        BlinkSftpClient.withPooledChannel(
+            peer = target.peer,
+            credentials = target.credentials,
+            requireAuthCheck = false
+        ) { channel ->
             val sftpPath = BlinkSftpClient.normalizeSftpPath(target.remotePath)
             channel.lstat(sftpPath)?.size?.takeIf { it > 0L } ?: -1L
         }
@@ -339,16 +321,11 @@ object RemoteStreamProxyServer {
     }.getOrDefault(-1L)
 
     private fun probeNfsLength(target: StreamTarget): Long = runCatching {
-        val exportPath = target.peer.basePath.trim().let { if (it.startsWith("/")) it else "/$it" }
-        val nfs = Nfs3(target.peer.ip, exportPath, CredentialUnix(0, 0, null), 3)
-        Nfs3File(nfs, BlinkSftpClient.normalizeSftpPath(target.remotePath)).length().takeIf { it > 0L } ?: -1L
+        BlinkNfsClient.withPooledNfs3(target.peer) { nfs ->
+            Nfs3File(nfs, BlinkSftpClient.normalizeSftpPath(target.remotePath)).length().takeIf { it > 0L } ?: -1L
+        }
     }.getOrDefault(-1L)
 
-    /**
-     * Opens the upstream remote stream BEFORE sending HTTP 200/206 headers to ExoPlayer so
-     * transient auth/connection failures return real HTTP status codes instead of 0-byte truncated
-     * 206 bodies that cause false container/decoder errors.
-     */
     private fun serveGetStreamUpstreamFirst(
         target: StreamTarget,
         mime: String,
@@ -450,7 +427,6 @@ object RemoteStreamProxyServer {
                 return
             }
 
-            // Discover totalLength dynamically if PROPFIND/HEAD did not supply it
             var effectiveTotal = knownTotalLength
             if (effectiveTotal <= 0L) {
                 effectiveTotal = if (r.code == 206) {
@@ -483,7 +459,6 @@ object RemoteStreamProxyServer {
             )
 
             body.byteStream().use { input ->
-                // If upstream ignored Range and returned 200 OK when startOffset > 0, skip forward cleanly
                 if (r.code == 200 && startOffset > 0L) {
                     if (!skipExactBytes(input, startOffset)) return
                 }
@@ -503,22 +478,35 @@ object RemoteStreamProxyServer {
         out: OutputStream
     ) {
         val sftpPath = BlinkSftpClient.normalizeSftpPath(target.remotePath)
+        val poolKey = BlinkSftpClient.poolKeyFor(target.peer, target.credentials)
         var session: Session? = null
         var channel: ChannelSftp? = null
         var input: InputStream? = null
 
+        val isSmallProbe = bytesToSend in 1L..(512L * 1024L)
+        val bulkReqs = if (isSmallProbe) 4 else 32
+
         for (attempt in 0..1) {
             try {
-                val borrowed = borrowSftpSession(target)
+                val borrowed = BlinkSftpClient.acquireOrConnectSession(
+                    peer = target.peer,
+                    credentials = target.credentials,
+                    requireAuthCheck = false
+                )
                 session = borrowed
-                val ch = (borrowed.openChannel("sftp") as ChannelSftp).apply { connect(8_000) }
+                val ch = (borrowed.openChannel("sftp") as ChannelSftp).apply {
+                    runCatching { setBulkRequests(bulkReqs) }
+                    connect(8_000)
+                }
                 channel = ch
                 input = ch.get(sftpPath, null, startOffset)
                 break
             } catch (_: Throwable) {
                 runCatching { input?.close() }
                 runCatching { channel?.disconnect() }
-                runCatching { session?.disconnect() }
+                if (session?.isConnected == false) {
+                    BlinkSftpClient.evictSessionIfMatches(poolKey, session)
+                }
                 input = null
                 channel = null
                 session = null
@@ -534,7 +522,6 @@ object RemoteStreamProxyServer {
             return
         }
 
-        var completedCleanly = false
         try {
             writeStreamHeaders(
                 out = out,
@@ -546,20 +533,12 @@ object RemoteStreamProxyServer {
                 contentLength = bytesToSend
             )
             readyStream.use { sftpIn ->
-                completedCleanly = pumpStream(sftpIn, out, bytesToSend)
+                pumpStream(sftpIn, out, bytesToSend)
             }
         } finally {
             runCatching { activeChannel.disconnect() }
-            if (completedCleanly && activeSession.isConnected) {
-                returnSftpSession(target, activeSession)
-            } else {
-                // Returning or discarding safely: even when ExoPlayer closes early after a Range
-                // probe, disconnecting only `ChannelSftp` leaves the SSH multiplex session healthy!
-                if (activeSession.isConnected) {
-                    returnSftpSession(target, activeSession)
-                } else {
-                    runCatching { activeSession.disconnect() }
-                }
+            if (!activeSession.isConnected) {
+                BlinkSftpClient.evictSessionIfMatches(poolKey, activeSession)
             }
         }
     }
@@ -597,7 +576,7 @@ object RemoteStreamProxyServer {
                             contentLength = bytesToSend
                         )
                         headersSent = true
-                        val buf = ByteArray(128 * 1024)
+                        val buf = ByteArray(STREAM_CHUNK_BYTES)
                         var offset = startOffset
                         var remaining = if (bytesToSend >= 0L) bytesToSend else Long.MAX_VALUE
                         while (remaining > 0L) {
@@ -632,9 +611,9 @@ object RemoteStreamProxyServer {
         out: OutputStream
     ) {
         val rf = runCatching {
-            val exportPath = target.peer.basePath.trim().let { if (it.startsWith("/")) it else "/$it" }
-            val nfs = Nfs3(target.peer.ip, exportPath, CredentialUnix(0, 0, null), 3)
-            Nfs3File(nfs, BlinkSftpClient.normalizeSftpPath(target.remotePath))
+            BlinkNfsClient.withPooledNfs3(target.peer) { nfs ->
+                Nfs3File(nfs, BlinkSftpClient.normalizeSftpPath(target.remotePath))
+            }
         }.getOrNull()
 
         if (rf == null) {
@@ -642,7 +621,7 @@ object RemoteStreamProxyServer {
             return
         }
 
-        val buf = ByteArray(128 * 1024)
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
         var offset = startOffset
         var remaining = if (bytesToSend >= 0L) bytesToSend else Long.MAX_VALUE
         val firstChunk = minOf(buf.size.toLong(), remaining).toInt().coerceAtLeast(1)
@@ -703,7 +682,7 @@ object RemoteStreamProxyServer {
     }
 
     private fun pumpStream(input: InputStream, out: OutputStream, maxBytes: Long): Boolean {
-        val buf = ByteArray(128 * 1024)
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
         var remaining = if (maxBytes >= 0L) maxBytes else Long.MAX_VALUE
         while (remaining > 0L) {
             val chunk = minOf(buf.size.toLong(), remaining).toInt()
@@ -716,102 +695,8 @@ object RemoteStreamProxyServer {
         return true
     }
 
-    private fun sftpPoolKey(target: StreamTarget): String {
-        val creds = target.credentials?.takeIf { it.username.isNotBlank() }
-            ?: PeerCredentials(username = "blink", password = "")
-        return "${target.peer.ip}:${target.peer.port}|${creds.username}|${creds.password.hashCode()}"
-    }
-
-    private fun borrowSftpSession(target: StreamTarget): Session {
-        val key = sftpPoolKey(target)
-        val now = System.currentTimeMillis()
-        synchronized(sftpPoolLock) {
-            val queue = sftpIdlePools[key]
-            while (queue != null && queue.isNotEmpty()) {
-                val entry = queue.removeFirst()
-                if (now - entry.lastUsedMs <= SFTP_SESSION_IDLE_TTL_MS && entry.session.isConnected) {
-                    return entry.session
-                } else {
-                    runCatching { entry.session.disconnect() }
-                }
-            }
-        }
-        val creds = target.credentials?.takeIf { it.username.isNotBlank() }
-            ?: PeerCredentials(username = "blink", password = "")
-        return JSch().getSession(creds.username, target.peer.ip, target.peer.port).apply {
-            setSocketFactory(LanJschSocketFactory)
-            setPassword(creds.password)
-            setConfig(Properties().apply {
-                put("StrictHostKeyChecking", "no")
-                put("PreferredAuthentications", "none,password,keyboard-interactive")
-            })
-            connect(8_000)
-        }
-    }
-
-    private fun returnSftpSession(target: StreamTarget, session: Session) {
-        if (!session.isConnected) return
-        val key = sftpPoolKey(target)
-        val now = System.currentTimeMillis()
-        var evicted: Session? = null
-        synchronized(sftpPoolLock) {
-            val queue = sftpIdlePools.getOrPut(key) { ArrayDeque() }
-            queue.removeIf { entry ->
-                val stale = now - entry.lastUsedMs > SFTP_SESSION_IDLE_TTL_MS || !entry.session.isConnected
-                if (stale) runCatching { entry.session.disconnect() }
-                stale
-            }
-            if (queue.size >= MAX_IDLE_SFTP_SESSIONS_PER_HOST) {
-                evicted = queue.removeLast().session
-            }
-            queue.addFirst(PooledSftpSession(session, now))
-        }
-        evicted?.let { runCatching { it.disconnect() } }
-    }
-
-    private fun <T> withSftpChannel(target: StreamTarget, block: (ChannelSftp) -> T): T {
-        val session = borrowSftpSession(target)
-        var channel: ChannelSftp? = null
-        try {
-            val ch = (session.openChannel("sftp") as ChannelSftp).apply { connect(8_000) }
-            channel = ch
-            return block(ch)
-        } finally {
-            runCatching { channel?.disconnect() }
-            if (session.isConnected) {
-                returnSftpSession(target, session)
-            } else {
-                runCatching { session.disconnect() }
-            }
-        }
-    }
-
     private fun <T> withSmbShare(target: StreamTarget, block: (DiskShare) -> T): T {
-        val shareName = target.peer.basePath.trim().trim('/', '\\')
-        val config = SmbConfig.builder()
-            .withSocketFactory(LanNetworkUtils.lanAwareSocketFactory)
-            .withTimeout(15, TimeUnit.SECONDS)
-            .withSoTimeout(30, TimeUnit.SECONDS)
-            .build()
-        val creds = target.credentials
-        val auth = if (creds == null || creds.username.isBlank()) {
-            AuthenticationContext.guest()
-        } else {
-            val domain = if (creds.username.contains('\\')) creds.username.substringBefore('\\') else ""
-            val user = if (creds.username.contains('\\')) creds.username.substringAfter('\\') else creds.username
-            AuthenticationContext(user, creds.password.toCharArray(), domain)
-        }
-        SMBClient(config).use { client ->
-            client.connect(target.peer.ip, target.peer.port).use { conn ->
-                conn.authenticate(auth).use { session ->
-                    val share = session.connectShare(shareName) as? DiskShare
-                        ?: throw IOException("无法打开 SMB 共享目录：$shareName")
-                    share.use { ds ->
-                        return block(ds)
-                    }
-                }
-            }
-        }
+        return BlinkSmbClient.withPooledShare(target.peer, target.credentials, block)
     }
 
     internal fun parseRange(header: String?, totalLength: Long): Triple<Long, Long, Boolean> {

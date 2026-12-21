@@ -62,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -92,6 +93,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
@@ -106,6 +108,7 @@ private object PlaybackPositionCache {
     val positions = ConcurrentHashMap<String, Long>()
 }
 
+@OptIn(UnstableApi::class)
 private enum class MxScaleMode(val label: String, val resizeMode: Int) {
     FIT("适应", AspectRatioFrameLayout.RESIZE_MODE_FIT),
     ZOOM("铺满", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
@@ -143,6 +146,7 @@ fun MxMediaPlayerView(
     val mediaKey = currentItem.localFile?.absolutePath ?: currentItem.remoteUrl ?: currentItem.title
 
     var decodeMode by remember(currentItem) { mutableStateOf(PlayerDecodeMode.HW_PLUS) }
+    var preferSoftwareAudio by remember(currentItem) { mutableStateOf(false) }
     var retryNonce by remember(currentItem) { mutableIntStateOf(0) }
 
     var controlsVisible by remember { mutableStateOf(true) }
@@ -156,7 +160,7 @@ fun MxMediaPlayerView(
     var isTempBoost by remember { mutableStateOf(false) }
     var scaleMode by remember { mutableStateOf(MxScaleMode.FIT) }
     var isLandscape by remember { mutableStateOf(false) }
-    var errorText by remember(currentItem, decodeMode, retryNonce) { mutableStateOf<String?>(null) }
+    var errorText by remember(currentItem, decodeMode, preferSoftwareAudio, retryNonce) { mutableStateOf<String?>(null) }
     var hudText by remember { mutableStateOf<String?>(null) }
     var hudType by remember { mutableStateOf(MxGestureKind.NONE) }
     var showTracksDialog by remember { mutableStateOf(false) }
@@ -188,10 +192,19 @@ fun MxMediaPlayerView(
         }
     }
 
-    val exoPlayer = remember(currentItem, decodeMode, retryNonce) {
+    // Managed via DisposableEffect so old ExoPlayer ALWAYS detaches & releases its Surface and
+    // hardware codec BEFORE the new ExoPlayer is created on decodeMode / item transitions.
+    var activePlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+
+    DisposableEffect(currentItem, decodeMode, preferSoftwareAudio, retryNonce) {
         errorText = null
         isBuffering = true
-        BlinkVideoPlayerEngine.createExoPlayer(context, currentItem, decodeMode).apply {
+        val created = BlinkVideoPlayerEngine.createExoPlayer(
+            context = context,
+            item = currentItem,
+            decodeMode = decodeMode,
+            preferSoftwareAudio = preferSoftwareAudio
+        ).apply {
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
@@ -206,17 +219,39 @@ fun MxMediaPlayerView(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    if (BlinkVideoPlayerEngine.shouldAutoFallbackToSoftware(decodeMode, error.errorCode)) {
-                        val resumePos = currentPosition.coerceAtLeast(positionMs)
-                        if (resumePos > 0L) {
-                            PlaybackPositionCache.positions[mediaKey] = resumePos
+                    val action = BlinkVideoPlayerEngine.resolveFallbackAction(
+                        currentMode = decodeMode,
+                        preferSoftwareAudio = preferSoftwareAudio,
+                        errorCode = error.errorCode,
+                        isAudioTrackFailure = BlinkVideoPlayerEngine.isAudioRendererException(error)
+                    )
+                    when (action) {
+                        DecodeFallbackAction.RETRY_HW_VIDEO_SW_AUDIO -> {
+                            val resumePos = currentPosition.coerceAtLeast(positionMs)
+                            if (resumePos > 0L) {
+                                PlaybackPositionCache.positions[mediaKey] = resumePos
+                            }
+                            errorText = null
+                            isBuffering = true
+                            preferSoftwareAudio = true
+                            hudType = MxGestureKind.NONE
+                            hudText = "音轨已切 FFmpeg 软解，视频保持硬解+"
+                            return
                         }
-                        errorText = null
-                        isBuffering = true
-                        decodeMode = PlayerDecodeMode.SW_FFMPEG
-                        hudType = MxGestureKind.NONE
-                        hudText = "硬解受限，已自动切换 FFmpeg 软解"
-                        return
+                        DecodeFallbackAction.FALLBACK_FULL_SOFTWARE -> {
+                            val resumePos = currentPosition.coerceAtLeast(positionMs)
+                            if (resumePos > 0L) {
+                                PlaybackPositionCache.positions[mediaKey] = resumePos
+                            }
+                            errorText = null
+                            isBuffering = true
+                            preferSoftwareAudio = false
+                            decodeMode = PlayerDecodeMode.SW_FFMPEG
+                            hudType = MxGestureKind.NONE
+                            hudText = "硬解受限，已自动切换 FFmpeg 软解"
+                            return
+                        }
+                        DecodeFallbackAction.NONE -> Unit
                     }
                     isBuffering = false
                     errorText = BlinkVideoPlayerEngine.formatPlaybackErrorMessage(
@@ -247,26 +282,30 @@ fun MxMediaPlayerView(
             prepare()
             playWhenReady = true
         }
-    }
+        activePlayer = created
 
-    DisposableEffect(exoPlayer) {
         onDispose {
-            val pos = exoPlayer.currentPosition
-            val dur = exoPlayer.duration
+            val pos = created.currentPosition
+            val dur = created.duration
             if (dur > 0L && pos > 1_500L && pos < dur - 4_000L) {
                 PlaybackPositionCache.positions[mediaKey] = pos
             } else if (dur > 0L && pos >= dur - 4_000L) {
                 PlaybackPositionCache.positions.remove(mediaKey)
             }
-            exoPlayer.release()
+            if (activePlayer === created) {
+                activePlayer = null
+            }
+            runCatching { created.clearVideoSurface() }
+            runCatching { created.release() }
         }
     }
 
-    LaunchedEffect(exoPlayer) {
+    LaunchedEffect(activePlayer) {
+        val player = activePlayer ?: return@LaunchedEffect
         while (isActive) {
             if (!isScrubbing) {
-                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-                val d = exoPlayer.duration
+                positionMs = player.currentPosition.coerceAtLeast(0L)
+                val d = player.duration
                 if (d > 0L) durationMs = d
             }
             clockText = formatClockNow()
@@ -294,77 +333,91 @@ fun MxMediaPlayerView(
             .background(Color.Black)
             .onSizeChanged { containerSize = it }
     ) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = false
-                    resizeMode = scaleMode.resizeMode
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                }
-            },
-            update = { view ->
-                view.player = exoPlayer
-                view.resizeMode = scaleMode.resizeMode
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+        // Keying AndroidView on (mediaKey, decodeMode, retryNonce) forces a brand-new SurfaceView
+        // whenever switching between FFmpeg SW (CPU ANativeWindow_lock) and MediaCodec HW+!
+        key(mediaKey, decodeMode, retryNonce) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        player = activePlayer
+                        useController = false
+                        resizeMode = scaleMode.resizeMode
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                },
+                update = { view ->
+                    if (view.player !== activePlayer) {
+                        view.player = activePlayer
+                    }
+                    view.resizeMode = scaleMode.resizeMode
+                },
+                onRelease = { view ->
+                    view.player = null
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(isLocked, containerSize, exoPlayer) {
+                .pointerInput(isLocked, containerSize, activePlayer) {
                     detectTapGestures(
                         onTap = {
                             controlsVisible = !controlsVisible
                         },
                         onDoubleTap = { offset ->
+                            val player = activePlayer ?: return@detectTapGestures
                             if (isLocked) return@detectTapGestures
                             val w = containerSize.width.coerceAtLeast(1)
                             when {
                                 offset.x < w * 0.33f -> {
-                                    val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                                    exoPlayer.seekTo(target)
+                                    val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                                    player.seekTo(target)
                                     positionMs = target
                                     hudType = MxGestureKind.NONE
                                     hudText = "快退 10 秒"
                                 }
                                 offset.x > w * 0.67f -> {
-                                    val maxDur = exoPlayer.duration.coerceAtLeast(0L)
-                                    val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                                    exoPlayer.seekTo(target)
+                                    val maxDur = player.duration.coerceAtLeast(0L)
+                                    val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
+                                    player.seekTo(target)
                                     positionMs = target
                                     hudType = MxGestureKind.NONE
                                     hudText = "快进 10 秒"
                                 }
                                 else -> {
-                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    if (player.isPlaying) player.pause() else player.play()
                                     hudType = MxGestureKind.NONE
-                                    hudText = if (exoPlayer.isPlaying) "播放" else "暂停"
+                                    hudText = if (player.isPlaying) "播放" else "暂停"
                                 }
                             }
                         },
                         onLongPress = {
+                            val player = activePlayer ?: return@detectTapGestures
                             if (isLocked) return@detectTapGestures
                             isTempBoost = true
-                            exoPlayer.playbackParameters = PlaybackParameters(2.0f)
+                            player.playbackParameters = PlaybackParameters(2.0f)
                         },
                         onPress = {
                             tryAwaitRelease()
                             if (isTempBoost) {
                                 isTempBoost = false
-                                exoPlayer.playbackParameters = PlaybackParameters(speed)
+                                activePlayer?.playbackParameters = PlaybackParameters(speed)
                             }
                         }
                     )
                 }
-                .pointerInput(isLocked, containerSize, exoPlayer) {
+                .pointerInput(isLocked, containerSize, activePlayer) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        if (isLocked || containerSize.width == 0 || containerSize.height == 0) return@awaitEachGesture
+                        val player = activePlayer
+                        if (isLocked || player == null || containerSize.width == 0 || containerSize.height == 0) {
+                            return@awaitEachGesture
+                        }
                         val startPos = down.position
                         var mode = MxGestureKind.NONE
 
@@ -373,7 +426,7 @@ fun MxMediaPlayerView(
                         val startVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
                         val win = activity?.window
                         val startBright = (win?.attributes?.screenBrightness ?: 0.5f).let { if (it < 0f) 0.5f else it }
-                        val startSeekPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        val startSeekPos = player.currentPosition.coerceAtLeast(0L)
                         var pendingSeekPos = startSeekPos
 
                         try {
@@ -417,7 +470,7 @@ fun MxMediaPlayerView(
                                         change.consume()
                                     }
                                     MxGestureKind.SEEK -> {
-                                        val dur = exoPlayer.duration.coerceAtLeast(0L)
+                                        val dur = player.duration.coerceAtLeast(0L)
                                         val spanMs = minOf(dur.coerceAtLeast(60_000L), 180_000L)
                                         val deltaMs = ((dx / containerSize.width.toFloat()) * spanMs).toLong()
                                         pendingSeekPos = (startSeekPos + deltaMs).coerceIn(0L, dur.coerceAtLeast(0L))
@@ -431,7 +484,7 @@ fun MxMediaPlayerView(
                             }
                         } finally {
                             if (mode == MxGestureKind.SEEK) {
-                                exoPlayer.seekTo(pendingSeekPos)
+                                player.seekTo(pendingSeekPos)
                                 isScrubbing = false
                             }
                             if (mode != MxGestureKind.NONE) {
@@ -552,10 +605,11 @@ fun MxMediaPlayerView(
                         .padding(horizontal = 4.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
-                            val resumePos = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+                            val resumePos = (activePlayer?.currentPosition ?: 0L).coerceAtLeast(positionMs)
                             if (resumePos > 0L) {
                                 PlaybackPositionCache.positions[mediaKey] = resumePos
                             }
+                            preferSoftwareAudio = false
                             val nextMode = decodeMode.toggled()
                             decodeMode = nextMode
                             hudType = MxGestureKind.NONE
@@ -607,7 +661,7 @@ fun MxMediaPlayerView(
                             positionMs = (frac * durationMs).toLong()
                         },
                         onValueChangeFinished = {
-                            exoPlayer.seekTo(positionMs)
+                            activePlayer?.seekTo(positionMs)
                             isScrubbing = false
                         },
                         colors = SliderDefaults.colors(
@@ -642,7 +696,9 @@ fun MxMediaPlayerView(
                                 )
                             }
                         }
-                        IconButton(onClick = { if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play() }) {
+                        IconButton(onClick = {
+                            activePlayer?.let { p -> if (p.isPlaying) p.pause() else p.play() }
+                        }) {
                             Icon(
                                 if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                 contentDescription = if (isPlaying) "暂停" else "播放",
@@ -670,7 +726,7 @@ fun MxMediaPlayerView(
                                 val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
                                 val nextIdx = (speeds.indexOf(speed) + 1) % speeds.size
                                 speed = speeds[nextIdx]
-                                exoPlayer.playbackParameters = PlaybackParameters(speed)
+                                activePlayer?.playbackParameters = PlaybackParameters(speed)
                                 hudType = MxGestureKind.NONE
                                 hudText = "倍速 ${speed}x"
                             }
@@ -722,6 +778,7 @@ fun MxMediaPlayerView(
                                 PlaybackPositionCache.positions[mediaKey] = positionMs
                             }
                             if (decodeMode == PlayerDecodeMode.HW_PLUS) {
+                                preferSoftwareAudio = false
                                 decodeMode = PlayerDecodeMode.SW_FFMPEG
                             } else {
                                 retryNonce++
@@ -741,8 +798,9 @@ fun MxMediaPlayerView(
         }
     }
 
-    if (showTracksDialog) {
-        val currentTracks = exoPlayer.currentTracks
+    val tracksPlayer = activePlayer
+    if (showTracksDialog && tracksPlayer != null) {
+        val currentTracks = tracksPlayer.currentTracks
         val audioTracks = mutableListOf<TrackOption>()
         val textTracks = mutableListOf<TrackOption>()
 
@@ -776,7 +834,7 @@ fun MxMediaPlayerView(
                                     selected = opt.selected,
                                     onClick = {
                                         val grp = currentTracks.groups[opt.groupIndex].mediaTrackGroup
-                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                        tracksPlayer.trackSelectionParameters = tracksPlayer.trackSelectionParameters
                                             .buildUpon()
                                             .setOverrideForType(TrackSelectionOverride(grp, opt.trackIndex))
                                             .build()
@@ -794,11 +852,11 @@ fun MxMediaPlayerView(
                         Text("该视频未检测到内嵌字幕轨", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val subDisabled = exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+                            val subDisabled = tracksPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
                             RadioButton(
                                 selected = subDisabled,
                                 onClick = {
-                                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                    tracksPlayer.trackSelectionParameters = tracksPlayer.trackSelectionParameters
                                         .buildUpon()
                                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                                         .build()
@@ -813,10 +871,10 @@ fun MxMediaPlayerView(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 RadioButton(
-                                    selected = opt.selected && !exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT),
+                                    selected = opt.selected && !tracksPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT),
                                     onClick = {
                                         val grp = currentTracks.groups[opt.groupIndex].mediaTrackGroup
-                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                        tracksPlayer.trackSelectionParameters = tracksPlayer.trackSelectionParameters
                                             .buildUpon()
                                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                                             .setOverrideForType(TrackSelectionOverride(grp, opt.trackIndex))

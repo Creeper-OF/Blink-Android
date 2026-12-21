@@ -451,14 +451,16 @@ private fun ZoomableImagePage(
         }
     }
 
-    val resolvedFile by produceState<File?>(initialValue = payload.localFile, key1 = payload) {
+    var resolvedFile by remember(payload) { mutableStateOf<File?>(payload.localFile) }
+    LaunchedEffect(payload) {
         val existing = payload.localFile
         if (existing != null) {
+            resolvedFile = existing
             onResolvedFile(existing)
         } else if (payload.lazyFileLoader != null) {
             val loaded = payload.lazyFileLoader.invoke()
             if (loaded != null) {
-                value = loaded
+                resolvedFile = loaded
                 onResolvedFile(loaded)
             }
         }

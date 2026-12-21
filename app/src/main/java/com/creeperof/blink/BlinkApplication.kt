@@ -36,13 +36,15 @@ class BlinkApplication : Application(), ImageLoaderFactory {
             .okHttpClient { BlinkWebDavClient.sharedLanHttpClient }
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.25)
+                    .maxSizePercent(0.28)
                     .build()
             }
             .diskCache {
+                // Keep a compact 48 MB Coil source cache while custom remote/video fetchers store
+                // deduplicated WebP thumbnails directly under CacheManager's 256 MB LRU budget.
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("blink_thumb_cache"))
-                    .maxSizeBytes(200L * 1024L * 1024L)
+                    .maxSizeBytes(48L * 1024L * 1024L)
                     .build()
             }
             .components {
@@ -53,7 +55,7 @@ class BlinkApplication : Application(), ImageLoaderFactory {
             .allowRgb565(true)
             .allowHardware(true)
             .respectCacheHeaders(false)
-            .crossfade(120)
+            .crossfade(100)
             .build()
     }
 }

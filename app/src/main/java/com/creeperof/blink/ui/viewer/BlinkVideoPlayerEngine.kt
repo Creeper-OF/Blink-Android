@@ -12,6 +12,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
@@ -67,20 +68,26 @@ enum class PlayerDecodeMode(val badgeLabel: String, val hudDescription: String) 
     fun toggled(): PlayerDecodeMode = if (this == HW_PLUS) SW_FFMPEG else HW_PLUS
 }
 
+enum class DecodeFallbackAction {
+    NONE,
+    RETRY_HW_VIDEO_SW_AUDIO,
+    FALLBACK_FULL_SOFTWARE
+}
+
 /**
  * Hybrid Hardware + FFmpeg (`libavcodec` + `libswscale` + `libswresample`) RenderersFactory:
  * - `HW_PLUS`: tries hardware MediaCodec first with `enableDecoderFallback = true`, Dolby Vision
- *   -> HEVC base-layer fallback, and FFmpeg video/audio extension renderers (`MODE_ON`) covering
- *   10-bit/4:2:2/4:4:4 H.264, HEVC, VP8/VP9, MPEG-1/2, AC3, E-AC3/Atmos, DTS/DTS-HD, TrueHD,
- *   FLAC, ALAC, Opus, Vorbis, MP2, and G.711.
+ *   -> HEVC base-layer fallback, and FFmpeg video/audio extension renderers (`MODE_ON`).
+ *   When `preferSoftwareAudio = true`, places `FfmpegAudioRenderer` ahead of hardware audio codecs
+ *   while keeping hardware `MediaCodecVideoRenderer` active for 4K/8K video!
  * - `SW_FFMPEG`: places `FfmpegVideoRenderer` & `FfmpegAudioRenderer` ahead of hardware MediaCodec
- *   (`MODE_PREFER`) and prioritizes Google software `c2.android.*` codecs over vendor hardware
- *   codecs for remaining formats (such as AV1 or MPEG-4 Part 2).
+ *   (`MODE_PREFER`) and prioritizes Google software `c2.android.*` codecs over vendor hardware.
  */
 @OptIn(UnstableApi::class)
 class BlinkMediaRenderersFactory(
     context: Context,
-    private val decodeMode: PlayerDecodeMode
+    private val decodeMode: PlayerDecodeMode,
+    private val preferSoftwareAudio: Boolean = false
 ) : DefaultRenderersFactory(context) {
 
     init {
@@ -155,9 +162,10 @@ class BlinkMediaRenderersFactory(
         )
         if (extensionRendererMode == EXTENSION_RENDERER_MODE_OFF) return
 
+        val preferSwAudio = extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER || preferSoftwareAudio
         var insertionIndex = out.size
-        if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER && insertionIndex > 0) {
-            insertionIndex--
+        if (preferSwAudio && insertionIndex > 0) {
+            insertionIndex = 0
         }
         runCatching {
             val ffmpegAudio = FfmpegAudioRenderer(eventHandler, eventListener, audioSink)
@@ -201,6 +209,11 @@ class BlinkMediaRenderersFactory(
 
 object BlinkVideoPlayerEngine {
 
+    private val AUDIO_ONLY_ERROR_CODES = setOf(
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+    )
+
     private val AUTO_SW_FALLBACK_ERROR_CODES = setOf(
         PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
         PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
@@ -214,6 +227,36 @@ object BlinkVideoPlayerEngine {
 
     fun shouldAutoFallbackToSoftware(currentMode: PlayerDecodeMode, errorCode: Int): Boolean {
         return currentMode == PlayerDecodeMode.HW_PLUS && errorCode in AUTO_SW_FALLBACK_ERROR_CODES
+    }
+
+    /**
+     * Decouples audio-track decoder failures from video hardware decoding:
+     * if only the audio renderer failed while in `HW_PLUS` and `preferSoftwareAudio` is not yet set,
+     * switches audio to `FfmpegAudioRenderer` while keeping hardware `MediaCodecVideoRenderer`!
+     */
+    @OptIn(UnstableApi::class)
+    fun resolveFallbackAction(
+        currentMode: PlayerDecodeMode,
+        preferSoftwareAudio: Boolean,
+        errorCode: Int,
+        isAudioTrackFailure: Boolean = false
+    ): DecodeFallbackAction {
+        if (currentMode != PlayerDecodeMode.HW_PLUS) return DecodeFallbackAction.NONE
+        if (errorCode !in AUTO_SW_FALLBACK_ERROR_CODES) return DecodeFallbackAction.NONE
+        if (!preferSoftwareAudio && (isAudioTrackFailure || errorCode in AUDIO_ONLY_ERROR_CODES)) {
+            return DecodeFallbackAction.RETRY_HW_VIDEO_SW_AUDIO
+        }
+        return DecodeFallbackAction.FALLBACK_FULL_SOFTWARE
+    }
+
+    @OptIn(UnstableApi::class)
+    fun isAudioRendererException(error: PlaybackException): Boolean {
+        if (error.errorCode in AUDIO_ONLY_ERROR_CODES) return true
+        val exoErr = error as? ExoPlaybackException ?: return false
+        if (exoErr.type != ExoPlaybackException.TYPE_RENDERER) return false
+        val mime = exoErr.rendererFormat?.sampleMimeType.orEmpty()
+        if (mime.startsWith("audio/", ignoreCase = true)) return true
+        return exoErr.rendererName?.contains("Audio", ignoreCase = true) == true
     }
 
     fun formatPlaybackErrorMessage(
@@ -251,7 +294,8 @@ object BlinkVideoPlayerEngine {
     fun createExoPlayer(
         context: Context,
         item: MediaViewerPayload,
-        decodeMode: PlayerDecodeMode
+        decodeMode: PlayerDecodeMode,
+        preferSoftwareAudio: Boolean = false
     ): ExoPlayer {
         val httpClient = if (item.allowSelfSigned || item.remotePeer?.allowSelfSigned == true) {
             BlinkWebDavClient.sharedSelfSignedStreamingHttpClient
@@ -262,8 +306,6 @@ object BlinkVideoPlayerEngine {
         if (!item.authHeader.isNullOrBlank()) {
             okHttpFactory.setDefaultRequestProperties(mapOf("Authorization" to item.authHeader))
         }
-        // DefaultDataSource wraps OkHttpDataSource so file://, content://, http://, and https://
-        // (including mixed local/remote playlists & local external subtitles) all work seamlessly.
         val unifiedDataSourceFactory = DefaultDataSource.Factory(context, okHttpFactory)
 
         val extractorsFactory = DefaultExtractorsFactory()
@@ -298,7 +340,11 @@ object BlinkVideoPlayerEngine {
             )
         }
 
-        val renderersFactory = BlinkMediaRenderersFactory(context, decodeMode)
+        val renderersFactory = BlinkMediaRenderersFactory(
+            context = context,
+            decodeMode = decodeMode,
+            preferSoftwareAudio = preferSoftwareAudio
+        )
 
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)

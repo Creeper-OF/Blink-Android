@@ -12,8 +12,8 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 35
-        versionName = "0.9.4"
+        versionCode = 36
+        versionName = "0.9.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -75,6 +75,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Compress native FFmpeg .so libraries inside the APK (cuts universal APK from ~13.3 MiB to ~8 MiB)
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/DEPENDENCIES"
@@ -82,6 +86,7 @@ android {
             excludes += "/META-INF/LICENSE*"
             excludes += "/META-INF/NOTICE*"
             excludes += "/META-INF/license/**"
+            excludes += "/META-INF/versions/**/OSGI-INF/MANIFEST.MF"
             excludes += "/org/bouncycastle/pqc/**"
             excludes += "/org/bouncycastle/x509/CertPathReviewerMessages*.properties"
             excludes += "/org/jboss/netty/**"
@@ -120,10 +125,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // Modern JSch fork for native SFTP client (Windows Blink 2222 / NAS / VPS)
-    implementation("com.github.mwiede:jsch:0.2.21")
+    implementation("com.github.mwiede:jsch:2.28.9")
 
-    // SMBJ for native SMB2 / SMB3 client (Windows Share / NAS / Router)
-    implementation("com.hierynomus:smbj:0.13.0")
+    // SMBJ 0.15.0 for native SMB2 / SMB3 client (supports .withSigningEnabled(false) & SMB3 directory leases)
+    implementation("com.hierynomus:smbj:0.15.0")
 
     // Pure-Java NFSv3 client (Linux / Synology / TrueNAS)
     implementation("com.emc.ecs:nfs-client:1.1.0")

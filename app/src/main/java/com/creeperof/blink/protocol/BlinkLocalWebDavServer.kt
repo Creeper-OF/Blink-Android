@@ -34,7 +34,8 @@ data class PhoneShareConfig(
     val username: String = "blink",
     val password: String = "",
     val deviceId: String = "",
-    val onPathsMutated: (List<String>) -> Unit = {}
+    val onPathsMutated: (List<String>) -> Unit = {},
+    val thumbGenerator: ((File, Int) -> ByteArray?)? = null
 )
 
 /**
@@ -154,6 +155,7 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
         if (reqLine.size < 2) return false
 
         val method = reqLine[0].uppercase(Locale.ROOT)
+        val blinkThumbPx = BlinkServerThumbnailProducer.extractBlinkThumbPx(reqLine[1])
         val rawTarget = extractRawPath(reqLine[1])
         val uriPath = decodePercentUtf8(rawTarget)
         val httpVer = reqLine.getOrNull(2)?.uppercase(Locale.ROOT).orEmpty()
@@ -242,7 +244,7 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
                     keepAlive
                 }
                 "GET", "HEAD" -> {
-                    handleGetOrHead(output, subPath, headers["range"], method == "HEAD", keepAlive)
+                    handleGetOrHead(output, subPath, headers["range"], method == "HEAD", keepAlive, blinkThumbPx)
                     keepAlive
                 }
                 "MKCOL" -> {
@@ -522,9 +524,37 @@ class BlinkLocalWebDavServer(private val config: PhoneShareConfig) {
         subPath: String,
         rangeHeader: String?,
         headOnly: Boolean,
-        keepAlive: Boolean
+        keepAlive: Boolean,
+        blinkThumbPx: Int? = null
     ) {
         val clean = subPath.trim('/')
+        if (blinkThumbPx != null) {
+            val file = if (clean.isEmpty()) null else resolveSafeFile(clean)
+            if (file == null || !file.exists() || !file.isFile) {
+                sendText(
+                    output, 404, "Not Found", "text/plain; charset=utf-8", "Thumbnail target not found",
+                    extraHeaders = "X-Blink-Thumb: 0\r\n",
+                    keepAlive = keepAlive
+                )
+                return
+            }
+            val thumb = BlinkServerThumbnailProducer.produce(file, blinkThumbPx, config.thumbGenerator)
+            if (thumb == null || thumb.bytes.isEmpty()) {
+                sendText(
+                    output, 404, "Not Found", "text/plain; charset=utf-8", "No thumbnail available",
+                    extraHeaders = "X-Blink-Thumb: 0\r\n",
+                    keepAlive = keepAlive
+                )
+                return
+            }
+            val extra = "X-Blink-Thumb: 1\r\nCache-Control: public, max-age=86400\r\n"
+            sendHeadersOnly(output, 200, "OK", thumb.mimeType, thumb.bytes.size.toLong(), extraHeaders = extra, keepAlive = keepAlive)
+            if (!headOnly) {
+                output.write(thumb.bytes)
+                output.flush()
+            }
+            return
+        }
         if (clean.isEmpty()) {
             handleBrowserDirOrFile(output, "/", rangeHeader, headOnly, keepAlive)
             return

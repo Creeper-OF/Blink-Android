@@ -21,26 +21,24 @@ import coil.fetch.SourceResult
 import coil.request.Options
 import coil.size.pxOrElse
 import com.creeperof.blink.ui.viewer.VideoPlaybackCoordinator
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import okio.buffer
 import okio.source
 import java.io.File
-import java.io.FileOutputStream
+import java.io.FileInputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.coroutines.resume
 
 /**
- * High-performance thumbnail fetcher for Blink Android:
- * 1. For MediaStore content://media/... thumbnails (images & videos) on Android 10+ (API 29+),
- *    hits Android's pre-generated system thumbnail cache via ContentResolver.loadThumbnail().
- * 2. For local video files (e.g. browsed via Main Storage), maintains a persistent JPEG disk
- *    cache under cacheDir/blink_video_thumbs, pauses while ExoPlayer is actively playing so
- *    thumbnails never steal hardware MediaCodec decoders, and caps concurrent video frame
- *    decoding to 2 permits without falling through to Coil's unbounded VideoFrameDecoder.
+ * High-performance local thumbnail fetcher for Blink Android:
+ * 1. Hits Android 10+ (API 29+) pre-generated MediaStore thumbnail cache via `ContentResolver.loadThumbnail()`.
+ * 2. Extracts real `.apk` application icons and `.mp3` / `.flac` embedded album covers.
+ * 3. Uses a 3-permit LIFO (viewport-first) scheduler + WebP persistent disk cache under
+ *    `cacheDir/blink_video_thumbs` for local videos, automatically pausing while ExoPlayer is active.
  */
 class MediaThumbnailFetcher(
     private val context: Context,
@@ -52,6 +50,7 @@ class MediaThumbnailFetcher(
     override suspend fun fetch(): FetchResult {
         val targetW = options.size.width.pxOrElse { 320 }.coerceIn(64, MAX_THUMB_PX)
         val targetH = options.size.height.pxOrElse { 320 }.coerceIn(64, MAX_THUMB_PX)
+        val targetPx = maxOf(targetW, targetH)
 
         // 1. Fast path: Android 10+ system MediaStore thumbnail cache
         if (uri != null) {
@@ -105,12 +104,19 @@ class MediaThumbnailFetcher(
         }
 
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
-        val key = videoCacheKey(targetFile.absolutePath, targetFile.lastModified(), maxOf(targetW, targetH))
-        val cacheFile = File(cacheDir, "$key.jpg")
+        val key = videoCacheKey(targetFile.absolutePath, targetFile.lastModified(), targetPx)
+        val cacheFile = File(cacheDir, "$key.webp")
+        val legacyCacheFile = File(cacheDir, "$key.jpg")
 
         // Disk cache hit (~1 ms)
-        if (cacheFile.exists() && cacheFile.length() > 0L) {
-            val cached = runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
+        val hitFile = when {
+            cacheFile.exists() && cacheFile.length() > 0L -> cacheFile
+            legacyCacheFile.exists() && legacyCacheFile.length() > 0L -> legacyCacheFile
+            else -> null
+        }
+        if (hitFile != null) {
+            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+            val cached = runCatching { BitmapFactory.decodeFile(hitFile.absolutePath, opts) }.getOrNull()
             if (cached != null) {
                 return DrawableResult(
                     drawable = BitmapDrawable(context.resources, cached),
@@ -120,17 +126,31 @@ class MediaThumbnailFetcher(
             }
         }
 
-        // Yield hardware MediaCodec slots while ExoPlayer is actively opening/playing a video
+        // 3. Local MP3 / FLAC embedded album cover fast path
+        if (isAudioCoverFile(targetFile)) {
+            val cover = extractLocalAudioCover(targetFile, targetPx)?.also { bmp ->
+                RemoteMediaThumbnailFetcher.persistWebpBitmap(bmp, cacheFile)
+            } ?: throw IOException("未检测到音频内嵌封面：${targetFile.name}")
+            return DrawableResult(
+                drawable = BitmapDrawable(context.resources, cover),
+                isSampled = true,
+                dataSource = DataSource.DISK
+            )
+        }
+
+        ThumbnailScrollCoordinator.awaitScrollSettled()
         VideoPlaybackCoordinator.waitUntilPlaybackIdle()
 
-        // Disk cache miss: decode at most 2 videos concurrently & persist JPEG thumbnail
-        val decoded = videoDecodeSemaphore.withPermit {
+        // 4. Local video LIFO decode
+        val decoded = videoLifoScheduler.withPermit {
+            currentCoroutineContext().ensureActive()
             VideoPlaybackCoordinator.waitUntilPlaybackIdle()
             if (cacheFile.exists() && cacheFile.length() > 0L) {
-                runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
+                val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+                runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath, opts) }.getOrNull()
             } else {
                 decodeVideoThumbnail(targetFile, targetW, targetH)?.also { bmp ->
-                    persistThumbnail(bmp, cacheFile)
+                    RemoteMediaThumbnailFetcher.persistWebpBitmap(bmp, cacheFile)
                 }
             }
         } ?: throw IOException("无法提取视频缩略图：${targetFile.name}")
@@ -186,25 +206,12 @@ class MediaThumbnailFetcher(
         }
     }
 
-    private fun persistThumbnail(bitmap: Bitmap, dest: File) {
-        runCatching {
-            val tmp = File(dest.parentFile, "${dest.name}.tmp")
-            FileOutputStream(tmp).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
-            }
-            if (!tmp.renameTo(dest)) {
-                tmp.delete()
-            }
-        }
-    }
-
     class Factory(private val context: Context) : Fetcher.Factory<Any> {
         override fun create(data: Any, options: Options, imageLoader: ImageLoader): Fetcher? {
             val maxDim = maxOf(
                 options.size.width.pxOrElse { Int.MAX_VALUE },
                 options.size.height.pxOrElse { Int.MAX_VALUE }
             )
-            // Only intercept bounded thumbnail requests; leave full-screen ImageViewer untouched
             if (maxDim > MAX_THUMB_PX) return null
 
             return when (data) {
@@ -217,7 +224,7 @@ class MediaThumbnailFetcher(
                     } else null
                 }
                 is File -> {
-                    if (isVideoFile(data) || isApkFile(data)) {
+                    if (isVideoFile(data) || isApkFile(data) || isAudioCoverFile(data)) {
                         MediaThumbnailFetcher(context, uri = null, file = data, options = options)
                     } else null
                 }
@@ -229,14 +236,44 @@ class MediaThumbnailFetcher(
     companion object {
         const val MAX_THUMB_PX = 640
         private const val CACHE_DIR_NAME = "blink_video_thumbs"
-        internal val videoDecodeSemaphore = Semaphore(permits = 2)
+        private const val AUDIO_HEAD_READ_BYTES = 192 * 1024
+        internal val videoLifoScheduler = LifoPermitScheduler(maxPermits = 3)
 
         fun isVideoFile(file: File): Boolean {
             val ext = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
             return ext in LocalFileItem.VIDEO_EXTS
         }
 
+        fun isAudioCoverFile(file: File): Boolean {
+            val ext = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            return ext == "mp3" || ext == "flac"
+        }
+
         fun isApkFile(file: File): Boolean = file.name.endsWith(".apk", ignoreCase = true)
+
+        internal fun extractLocalAudioCover(audioFile: File, targetPx: Int): Bitmap? = runCatching {
+            val len = minOf(audioFile.length(), AUDIO_HEAD_READ_BYTES.toLong()).toInt()
+            if (len < 32) return null
+            val head = ByteArray(len)
+            var total = 0
+            FileInputStream(audioFile).use { fis ->
+                while (total < len) {
+                    val r = fis.read(head, total, len - total)
+                    if (r <= 0) break
+                    total += r
+                }
+            }
+            val slice = if (total == len) head else head.copyOf(total)
+            val imgBytes = EmbeddedAudioCoverExtractor.extractCoverImageBytes(slice) ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size, bounds)
+            val sample = RemoteMediaThumbnailFetcher.computeInSampleSize(bounds.outWidth, bounds.outHeight, targetPx)
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(imgBytes, 0, imgBytes.size, opts)
+        }.getOrNull()
 
         fun videoCacheKey(path: String, lastModified: Long, maxDim: Int): String {
             val raw = "$path|$lastModified|$maxDim"

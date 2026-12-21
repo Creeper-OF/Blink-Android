@@ -78,6 +78,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import com.creeperof.blink.data.ThumbnailScrollCoordinator
+import kotlin.math.abs
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -125,6 +128,25 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+
+
+@Composable
+private fun ObserveFastScrollIndex(indexProvider: () -> Int) {
+    LaunchedEffect(Unit) {
+        var lastIdx = indexProvider()
+        var lastTs = System.currentTimeMillis()
+        snapshotFlow(indexProvider).collect { curIdx ->
+            val now = System.currentTimeMillis()
+            val dt = (now - lastTs).coerceAtLeast(1L)
+            if (abs(curIdx - lastIdx) >= 4 && dt <= 80L) {
+                ThumbnailScrollCoordinator.notifyFastScrollTick(now)
+            }
+            lastIdx = curIdx
+            lastTs = now
+        }
+    }
+}
 
 private sealed interface GroupedRenderEntry<out T> {
     val renderKey: String
@@ -468,6 +490,7 @@ fun PaneContentView(
                                 key(scrollKey) {
                                     val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                     val gridState = rememberLazyGridState(saved.first, saved.second)
+                                    ObserveFastScrollIndex { gridState.firstVisibleItemIndex }
                                     DisposableEffect(scrollKey) {
                                         onDispose {
                                             scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
@@ -481,7 +504,7 @@ fun PaneContentView(
                                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                                         modifier = Modifier.fillMaxSize().then(pinchGridModifier)
                                     ) {
-                                        items(groups, key = { it.folderPath }) { group ->
+                                        items(groups, key = { it.folderPath }, contentType = { "category_group" }) { group ->
                                             CategoryFolderGridCard(
                                                 group = group,
                                                 onClick = { runIfActive { onOpenCategoryFolder(group.folderPath) } }
@@ -494,6 +517,7 @@ fun PaneContentView(
                                 key(scrollKey) {
                                     val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                     val listState = rememberLazyListState(saved.first, saved.second)
+                                    ObserveFastScrollIndex { listState.firstVisibleItemIndex }
                                     DisposableEffect(scrollKey) {
                                         onDispose {
                                             scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -507,7 +531,7 @@ fun PaneContentView(
                                         ),
                                         modifier = Modifier.fillMaxSize()
                                     ) {
-                                        items(groups, key = { it.folderPath }) { group ->
+                                        items(groups, key = { it.folderPath }, contentType = { "category_group" }) { group ->
                                             CategoryFolderRow(
                                                 group = group,
                                                 compact = isDualPane,
@@ -577,6 +601,7 @@ fun PaneContentView(
                                     key(scrollKey) {
                                         val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                         val listState = rememberLazyListState(saved.first, saved.second)
+                                        ObserveFastScrollIndex { listState.firstVisibleItemIndex }
                                         DisposableEffect(scrollKey) {
                                             onDispose {
                                                 scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -602,7 +627,7 @@ fun PaneContentView(
                                                 verticalArrangement = Arrangement.spacedBy(gap),
                                                 modifier = Modifier.fillMaxSize()
                                             ) {
-                                                items(rows.size, key = { idx -> rows[idx].firstOrNull()?.first?.path ?: "r_$idx" }) { rowIdx ->
+                                                items(rows.size, key = { idx -> rows[idx].firstOrNull()?.first?.path ?: "r_$idx" }, contentType = { "wf_row" }) { rowIdx ->
                                                     val row = rows[rowIdx]
                                                     val sumRatio = row.sumOf { it.second.toDouble() }.toFloat().coerceAtLeast(0.5f)
                                                     val isPartialLast = rowIdx == rows.lastIndex && sumRatio < waterfallColumns * 0.72f
@@ -644,6 +669,7 @@ fun PaneContentView(
                                     key(scrollKey) {
                                         val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                         val staggeredState = rememberLazyStaggeredGridState(saved.first, saved.second)
+                                        ObserveFastScrollIndex { staggeredState.firstVisibleItemIndex }
                                         DisposableEffect(scrollKey) {
                                             onDispose {
                                                 scrollPositions[scrollKey] = staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
@@ -673,7 +699,7 @@ fun PaneContentView(
                                                     onSelectionChange = onSelectKeys
                                                 )
                                         ) {
-                                            items(items, key = { it.path }) { item ->
+                                            items(items, key = { it.path }, contentType = { if (it.isDirectory) "dir_wf" else "file_wf" }) { item ->
                                                 LocalWaterfallCard(
                                                     item = item,
                                                     selected = item.path in pane.selectedKeys,
@@ -690,6 +716,7 @@ fun PaneContentView(
                                     key(scrollKey) {
                                         val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                         val gridState = rememberLazyGridState(saved.first, saved.second)
+                                        ObserveFastScrollIndex { gridState.firstVisibleItemIndex }
                                         DisposableEffect(scrollKey) {
                                             onDispose {
                                                 scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
@@ -725,6 +752,7 @@ fun PaneContentView(
                                             items(
                                                 items = flatEntries,
                                                 key = { it.renderKey },
+                                                contentType = { if (it is GroupedRenderEntry.Header) "group_header" else "grid_tile" },
                                                 span = { entry ->
                                                     if (entry is GroupedRenderEntry.Header) GridItemSpan(maxLineSpan)
                                                     else GridItemSpan(1)
@@ -770,6 +798,7 @@ fun PaneContentView(
                                     key(scrollKey) {
                                         val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                         val listState = rememberLazyListState(saved.first, saved.second)
+                                        ObserveFastScrollIndex { listState.firstVisibleItemIndex }
                                         DisposableEffect(scrollKey) {
                                             onDispose {
                                                 scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -802,7 +831,7 @@ fun PaneContentView(
                                                     onSelectionChange = filterHeaderKeys
                                                 )
                                         ) {
-                                            items(flatEntries, key = { it.renderKey }) { entry ->
+                                            items(flatEntries, key = { it.renderKey }, contentType = { if (it is GroupedRenderEntry.Header) "group_header" else "list_row" }) { entry ->
                                                 when (entry) {
                                                     is GroupedRenderEntry.Header -> {
                                                         FileGroupHeaderRow(
@@ -881,6 +910,7 @@ fun PaneContentView(
                             key(scrollKey) {
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val listState = rememberLazyListState(saved.first, saved.second)
+                                ObserveFastScrollIndex { listState.firstVisibleItemIndex }
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -904,7 +934,7 @@ fun PaneContentView(
                                             onSelectionChange = onSelectKeys
                                         )
                                 ) {
-                                    items(entries, key = { it.entryPath }) { entry ->
+                                    items(entries, key = { it.entryPath }, contentType = { if (it.isDirectory) "zip_dir" else "zip_file" }) { entry ->
                                         ZipEntryRow(
                                             entry = entry,
                                             compact = isDualPane,
@@ -960,6 +990,7 @@ fun PaneContentView(
                             key(scrollKey) {
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val listState = rememberLazyListState(saved.first, saved.second)
+                                ObserveFastScrollIndex { listState.firstVisibleItemIndex }
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -990,7 +1021,7 @@ fun PaneContentView(
                                         verticalArrangement = Arrangement.spacedBy(gap),
                                         modifier = Modifier.fillMaxSize()
                                     ) {
-                                        items(rows.size, key = { idx -> rows[idx].firstOrNull()?.first?.remotePath ?: "rr_$idx" }) { rowIdx ->
+                                        items(rows.size, key = { idx -> rows[idx].firstOrNull()?.first?.remotePath ?: "rr_$idx" }, contentType = { "rwf_row" }) { rowIdx ->
                                             val row = rows[rowIdx]
                                             val sumRatio = row.sumOf { it.second.toDouble() }.toFloat().coerceAtLeast(0.5f)
                                             val isPartialLast = rowIdx == rows.lastIndex && sumRatio < waterfallColumns * 0.72f
@@ -1005,7 +1036,7 @@ fun PaneContentView(
                                             ) {
                                                 row.forEach { (entry, ratio) ->
                                                     val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
-                                                    val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
+                                                    val canThumb = entry.isImage || entry.isVideo || entry.extension == "mp3" || entry.extension == "flac" || (savedLocally && entry.extension == "apk")
                                                     Box(
                                                         modifier = if (isPartialLast) {
                                                             Modifier.height(rowHeight).aspectRatio(ratio)
@@ -1036,6 +1067,7 @@ fun PaneContentView(
                             key(scrollKey) {
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val staggeredState = rememberLazyStaggeredGridState(saved.first, saved.second)
+                                ObserveFastScrollIndex { staggeredState.firstVisibleItemIndex }
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
@@ -1065,9 +1097,9 @@ fun PaneContentView(
                                             onSelectionChange = onSelectKeys
                                         )
                                 ) {
-                                    items(entries, key = { it.remotePath }) { entry ->
+                                    items(entries, key = { it.remotePath }, contentType = { if (it.isDirectory) "rdir_wf" else "rfile_wf" }) { entry ->
                                         val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
-                                        val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
+                                        val canThumb = entry.isImage || entry.isVideo || entry.extension == "mp3" || entry.extension == "flac" || (savedLocally && entry.extension == "apk")
                                         RemoteWaterfallCard(
                                             entry = entry,
                                             selected = entry.remotePath in pane.selectedKeys,
@@ -1086,6 +1118,7 @@ fun PaneContentView(
                             key(scrollKey) {
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val gridState = rememberLazyGridState(saved.first, saved.second)
+                                ObserveFastScrollIndex { gridState.firstVisibleItemIndex }
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
@@ -1121,6 +1154,7 @@ fun PaneContentView(
                                     items(
                                         items = flatEntries,
                                         key = { it.renderKey },
+                                        contentType = { if (it is GroupedRenderEntry.Header) "group_header" else "rgrid_tile" },
                                         span = { entry ->
                                             if (entry is GroupedRenderEntry.Header) GridItemSpan(maxLineSpan)
                                             else GridItemSpan(1)
@@ -1141,7 +1175,7 @@ fun PaneContentView(
                                             is GroupedRenderEntry.Item -> {
                                                 val entry = itemEntry.value
                                                 val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
-                                                val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
+                                                val canThumb = entry.isImage || entry.isVideo || entry.extension == "mp3" || entry.extension == "flac" || (savedLocally && entry.extension == "apk")
                                                 RemoteFileGridTile(
                                                     entry = entry,
                                                     columns = gridColumns,
@@ -1163,6 +1197,7 @@ fun PaneContentView(
                             key(scrollKey) {
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val listState = rememberLazyListState(saved.first, saved.second)
+                                ObserveFastScrollIndex { listState.firstVisibleItemIndex }
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -1199,7 +1234,7 @@ fun PaneContentView(
                                             onSelectionChange = filterHeaderKeys
                                         )
                                 ) {
-                                    items(flatEntries, key = { it.renderKey }) { itemEntry ->
+                                    items(flatEntries, key = { it.renderKey }, contentType = { if (it is GroupedRenderEntry.Header) "group_header" else "list_row" }) { itemEntry ->
                                         when (itemEntry) {
                                             is GroupedRenderEntry.Header -> {
                                                 FileGroupHeaderRow(
@@ -1215,7 +1250,7 @@ fun PaneContentView(
                                             is GroupedRenderEntry.Item -> {
                                                 val entry = itemEntry.value
                                                 val savedLocally = !entry.isDirectory && isRemoteEntrySaved(entry)
-                                                val canThumb = entry.isImage || entry.isVideo || (savedLocally && entry.extension == "apk")
+                                                val canThumb = entry.isImage || entry.isVideo || entry.extension == "mp3" || entry.extension == "flac" || (savedLocally && entry.extension == "apk")
                                                 val shareRatio = if (!entry.isDirectory && maxRemoteBytes > 0L && entry.sizeBytes > 0L) {
                                                     (entry.sizeBytes.toFloat() / maxRemoteBytes.toFloat()).coerceIn(0.02f, 1f)
                                                 } else 0f
@@ -1255,1601 +1290,3 @@ fun PaneContentView(
     }
 }
 
-@Composable
-private fun FileGroupHeaderRow(
-    title: String,
-    count: Int,
-    collapsed: Boolean,
-    allSelected: Boolean,
-    compact: Boolean,
-    onToggleCollapse: () -> Unit,
-    onToggleSelectGroup: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = if (compact) 4.dp else 6.dp, bottom = 2.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onToggleCollapse)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(horizontal = if (compact) 6.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp)
-        ) {
-            Icon(
-                imageVector = if (collapsed) Icons.Rounded.ChevronRight else Icons.Rounded.ExpandMore,
-                contentDescription = if (collapsed) "展开分组" else "折叠分组",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp)
-            )
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "($count)",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f)
-            )
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = if (allSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onToggleSelectGroup)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DoneAll,
-                        contentDescription = null,
-                        tint = if (allSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    if (!compact) {
-                        Text(
-                            text = if (allSelected) "取消整组" else "全选整组",
-                            fontSize = 10.sp,
-                            color = if (allSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LocateIconCornerBadge(modifier: Modifier = Modifier) {
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .offset(x = 3.dp, y = (-3).dp)
-            .size(16.dp)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.primary)
-            .border(1.2.dp, MaterialTheme.colorScheme.surface, CircleShape)
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.MyLocation,
-            contentDescription = "定位目标",
-            tint = MaterialTheme.colorScheme.onPrimary,
-            modifier = Modifier.size(10.dp)
-        )
-    }
-}
-
-@Composable
-private fun LocateTargetPill(modifier: Modifier = Modifier) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = modifier
-            .clip(RoundedCornerShape(5.dp))
-            .background(MaterialTheme.colorScheme.primary)
-            .padding(horizontal = 5.dp, vertical = 1.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.MyLocation,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onPrimary,
-            modifier = Modifier.size(10.dp)
-        )
-        Text(
-            text = "定位",
-            color = MaterialTheme.colorScheme.onPrimary,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.SemiBold
-        )
-    }
-}
-
-@Composable
-private fun CloudPresetsPaneContent(
-    compact: Boolean,
-    onSelectPreset: (LanPeer) -> Unit,
-    onCustomManual: () -> Unit
-) {
-    LazyColumn(
-        contentPadding = PaddingValues(if (compact) 10.dp else 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.CloudQueue,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(if (compact) 26.dp else 34.dp)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "主流网盘与家庭 NAS 一键接入",
-                        style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = "点击模板即可自动预填协议、端口、路径与自签证书设置，保存后将常驻远端存储列表。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-        items(BUILTIN_CLOUD_PRESETS, key = { it.id }) { preset ->
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = blinkGlassBorder(),
-                tonalElevation = 1.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable { onSelectPreset(preset.seedPeer) }
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(if (compact) 10.dp else 14.dp)
-                ) {
-                    Icon(
-                        imageVector = if (preset.seedPeer.protocol == RemoteProtocol.WEBDAV) Icons.Rounded.CloudQueue else Icons.Rounded.Dns,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(if (compact) 24.dp else 30.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = preset.title,
-                            style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = preset.subtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-        item {
-            OutlinedButton(
-                onClick = onCustomManual,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.size(6.dp))
-                Text("自定义添加任意 WebDAV / SFTP / SMB / NFS")
-            }
-        }
-    }
-}
-
-@Composable
-private fun CategoryFolderRow(
-    group: CategoryFolderGroup,
-    compact: Boolean,
-    onClick: () -> Unit
-) {
-    val cover = group.coverItem
-    Surface(
-        shape = RoundedCornerShape(if (compact) 6.dp else 12.dp),
-        color = if (compact) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surface,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = if (compact) 1.dp else 3.dp)
-            .clip(RoundedCornerShape(if (compact) 6.dp else 12.dp))
-            .clickable(onClick = onClick)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
-            modifier = Modifier.padding(
-                horizontal = if (compact) 6.dp else 12.dp,
-                vertical = if (compact) 6.dp else 9.dp
-            )
-        ) {
-            if (cover != null && (cover.isImage || cover.isVideo)) {
-                LocalFileThumbnail(item = cover, size = if (compact) 34.dp else 44.dp)
-            } else {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(if (compact) 34.dp else 44.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(FolderAmber.copy(alpha = 0.14f))
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Folder,
-                        contentDescription = null,
-                        tint = FolderAmber,
-                        modifier = Modifier.size(if (compact) 20.dp else 26.dp)
-                    )
-                }
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = group.folderName,
-                    fontSize = if (compact) 13.sp else 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "${group.count} 项 · ${group.folderPath}",
-                    fontSize = if (compact) 10.sp else 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-private object WaterfallVisualCache {
-    private val ratioCache = ConcurrentHashMap<String, Float>()
-    private val folderCoverCache = ConcurrentHashMap<String, String>()
-    private const val NO_COVER = "__NONE__"
-
-    fun peekRatio(path: String): Float? = ratioCache[path]
-
-    fun resolveImageRatio(file: File): Float {
-        ratioCache[file.absolutePath]?.let { return it }
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }
-        val ratio = if (opts.outWidth > 0 && opts.outHeight > 0) {
-            (opts.outWidth.toFloat() / opts.outHeight.toFloat()).coerceIn(0.45f, 2.2f)
-        } else {
-            1f
-        }
-        ratioCache[file.absolutePath] = ratio
-        return ratio
-    }
-
-    fun peekFolderCover(folderPath: String): File? {
-        val v = folderCoverCache[folderPath] ?: return null
-        return if (v == NO_COVER) null else File(v)
-    }
-
-    fun hasFolderCoverEntry(folderPath: String): Boolean = folderCoverCache.containsKey(folderPath)
-
-    fun resolveFolderCover(dir: File): File? {
-        folderCoverCache[dir.absolutePath]?.let { cached ->
-            return if (cached == NO_COVER) null else File(cached)
-        }
-        val found = runCatching {
-            dir.listFiles()?.firstOrNull { f ->
-                !f.isDirectory && !f.name.startsWith(".") && run {
-                    val ext = f.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                    ext in LocalFileItem.IMAGE_EXTS || ext in LocalFileItem.VIDEO_EXTS
-                }
-            }
-        }.getOrNull()
-        folderCoverCache[dir.absolutePath] = found?.absolutePath ?: NO_COVER
-        return found
-    }
-}
-
-@Composable
-private fun CategoryFolderGridCard(
-    group: CategoryFolderGroup,
-    onClick: () -> Unit
-) {
-    val cover = group.coverItem
-    val shape = RoundedCornerShape(4.dp)
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(1f)
-            .clip(shape)
-            .background(
-                if (cover != null && (cover.isImage || cover.isVideo)) {
-                    MaterialTheme.colorScheme.surfaceVariant
-                } else {
-                    FolderAmber.copy(alpha = 0.14f)
-                }
-            )
-            .clickable(onClick = onClick)
-    ) {
-        val scrimHeight = (maxHeight / 8f).coerceAtLeast(20.dp)
-        if (cover != null && (cover.isImage || cover.isVideo)) {
-            val ctx = LocalContext.current
-            val coverKey = "${cover.path}_${cover.lastModified}_320"
-            val coverReq = remember(coverKey) {
-                ImageRequest.Builder(ctx)
-                    .data(cover.thumbnailModel)
-                    .memoryCacheKey(coverKey)
-                    .diskCacheKey(coverKey)
-                    .size(320)
-                    .allowRgb565(true)
-                    .crossfade(120)
-                    .build()
-            }
-            AsyncImage(
-                model = coverReq,
-                contentDescription = group.folderName,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Icon(
-                imageVector = Icons.Rounded.Folder,
-                contentDescription = null,
-                tint = FolderAmber,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(44.dp)
-            )
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(scrimHeight)
-                .background(Color.Black.copy(alpha = 0.56f))
-                .padding(horizontal = 6.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Folder,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.9f),
-                modifier = Modifier.size(12.dp)
-            )
-            Text(
-                text = group.folderName,
-                color = Color.White,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = "${group.count}",
-                color = Color.White.copy(alpha = 0.8f),
-                fontSize = 10.sp,
-                maxLines = 1
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun LocalWaterfallCard(
-    item: LocalFileItem,
-    selected: Boolean,
-    isLocated: Boolean = false,
-    fixedHeight: Boolean = false,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
-) {
-    val shape = RoundedCornerShape(4.dp)
-    val locateBorderMod = if (isLocated) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
-    when {
-        item.isImage || item.isVideo -> {
-            val initialRatio = item.aspectRatio ?: WaterfallVisualCache.peekRatio(item.path) ?: 1f
-            val ratio by produceState(initialValue = initialRatio, key1 = item.path) {
-                if (item.aspectRatio == null && WaterfallVisualCache.peekRatio(item.path) == null && item.isImage) {
-                    value = withContext(Dispatchers.IO) { WaterfallVisualCache.resolveImageRatio(item.file) }
-                }
-            }
-            val ctx = LocalContext.current
-            val wfKey = "${item.path}_${item.lastModified}_480"
-            val wfReq = remember(wfKey) {
-                ImageRequest.Builder(ctx)
-                    .data(item.thumbnailModel)
-                    .memoryCacheKey(wfKey)
-                    .diskCacheKey(wfKey)
-                    .size(480)
-                    .allowRgb565(item.extension != "png" && item.extension != "webp")
-                    .crossfade(120)
-                    .build()
-            }
-            Box(
-                modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(ratio))
-                    .clip(shape)
-                    .then(locateBorderMod)
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            ) {
-                AsyncImage(
-                    model = wfReq,
-                    contentDescription = item.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-                if (item.isVideo) {
-                    val dur = item.formattedDuration
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(4.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Color.Black.copy(alpha = 0.62f))
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        if (dur != null) {
-                            Text(text = dur, color = Color.White, fontSize = 10.sp)
-                        }
-                    }
-                }
-                if (isLocated && !selected) {
-                    LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
-                }
-                if (selected) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(5.dp)
-                            .size(20.dp)
-                            .background(Color.White, RoundedCornerShape(10.dp))
-                    )
-                }
-            }
-        }
-
-        item.isDirectory -> {
-            val coverFile by produceState<File?>(
-                initialValue = WaterfallVisualCache.peekFolderCover(item.path),
-                key1 = item.path
-            ) {
-                if (!WaterfallVisualCache.hasFolderCoverEntry(item.path)) {
-                    value = withContext(Dispatchers.IO) { WaterfallVisualCache.resolveFolderCover(item.file) }
-                }
-            }
-            BoxWithConstraints(
-                modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
-                    .clip(shape)
-                    .then(locateBorderMod)
-                    .background(
-                        if (coverFile != null) MaterialTheme.colorScheme.surfaceVariant
-                        else FolderAmber.copy(alpha = 0.14f)
-                    )
-                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            ) {
-                val scrimHeight = (maxHeight / 8f).coerceAtLeast(18.dp)
-                val cover = coverFile
-                if (cover != null) {
-                    val ctx = LocalContext.current
-                    val coverKey = "${cover.absolutePath}_${cover.lastModified()}_320"
-                    val dirCoverReq = remember(coverKey) {
-                        ImageRequest.Builder(ctx)
-                            .data(cover)
-                            .memoryCacheKey(coverKey)
-                            .diskCacheKey(coverKey)
-                            .size(320)
-                            .allowRgb565(true)
-                            .crossfade(120)
-                            .build()
-                    }
-                    AsyncImage(
-                        model = dirCoverReq,
-                        contentDescription = item.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Folder,
-                        contentDescription = null,
-                        tint = FolderAmber,
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(40.dp)
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(scrimHeight)
-                        .background(Color.Black.copy(alpha = 0.56f))
-                        .padding(horizontal = 6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Folder,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.9f),
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = item.name,
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                if (isLocated && !selected) {
-                    LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
-                }
-                if (selected) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(5.dp)
-                            .size(20.dp)
-                            .background(Color.White, RoundedCornerShape(10.dp))
-                    )
-                }
-            }
-        }
-
-        else -> {
-            val (icon, tint) = iconForFile(isDirectory = false, extension = item.extension)
-            BoxWithConstraints(
-                modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
-                    .clip(shape)
-                    .then(locateBorderMod)
-                    .background(tint.copy(alpha = 0.14f))
-                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            ) {
-                val scrimHeight = (maxHeight / 8f).coerceAtLeast(18.dp)
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = tint,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(38.dp)
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(scrimHeight)
-                        .background(Color.Black.copy(alpha = 0.56f))
-                        .padding(horizontal = 6.dp)
-                ) {
-                    Text(
-                        text = item.name,
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                if (isLocated && !selected) {
-                    LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
-                }
-                if (selected) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(5.dp)
-                            .size(20.dp)
-                            .background(Color.White, RoundedCornerShape(10.dp))
-                    )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun RemoteHubPaneContent(
-    compact: Boolean,
-    savedPeers: List<LanPeer>,
-    unsavedDiscoveredPeers: List<LanPeer>,
-    isScanning: Boolean,
-    onScan: () -> Unit,
-    onAddManual: () -> Unit,
-    onOpenPeer: (LanPeer) -> Unit,
-    onLongPressSavedPeer: (LanPeer) -> Unit,
-    onSaveDiscoveredPeer: (LanPeer) -> Unit
-) {
-    LazyColumn(
-        contentPadding = PaddingValues(if (compact) 8.dp else 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxSize()
-    ) {
-        item {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Button(onClick = onAddManual, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.size(4.dp))
-                    Text(if (compact) "添加" else "添加 WebDAV / SFTP / SMB / NFS", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Button(onClick = onScan, enabled = !isScanning) {
-                    if (isScanning) {
-                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                    } else {
-                        Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
-                        if (!compact) {
-                            Spacer(Modifier.size(4.dp))
-                            Text("扫描局域网")
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Text(
-                text = if (savedPeers.isEmpty()) "已添加的远端存储" else "已添加的远端存储（长按可编辑或排序）",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        if (savedPeers.isEmpty()) {
-            item {
-                Card(
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "暂无已添加的远端存储。手动添加的 SMB / NFS / SFTP / WebDAV 或从下方添加的局域网主机都会显示在这里与左侧菜单中。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(14.dp)
-                    )
-                }
-            }
-        } else {
-            items(savedPeers, key = { "saved_${it.id}" }) { peer ->
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = blinkGlassBorder(),
-                    tonalElevation = 1.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .combinedClickable(
-                            onClick = { onOpenPeer(peer) },
-                            onLongClick = { onLongPressSavedPeer(peer) }
-                        )
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(if (compact) 10.dp else 14.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (peer.protocol == RemoteProtocol.WEBDAV) Icons.Rounded.Computer else Icons.Rounded.Dns,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(if (compact) 26.dp else 32.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = peer.deviceName,
-                                style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${peer.protocol.label} · ${peer.ip}:${peer.port}" +
-                                    if (peer.isManual) " · 手动" else " · 局域网",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "局域网扫描到的 Blink 设备",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        if (unsavedDiscoveredPeers.isEmpty() && !isScanning) {
-            item {
-                Text(
-                    text = "暂未发现新的局域网 Blink 主机，点击上方「扫描」可重新探测。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        } else {
-            items(unsavedDiscoveredPeers, key = { "lan_${it.id}" }) { peer ->
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onOpenPeer(peer) }
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(if (compact) 10.dp else 12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Computer,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(if (compact) 24.dp else 30.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = peer.deviceName,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${peer.protocol.label} · ${peer.ip}:${peer.port} · ${peer.shareCount} 个共享",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
-                            )
-                        }
-                        if (compact) {
-                            IconButton(onClick = { onSaveDiscoveredPeer(peer) }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Rounded.BookmarkAdd, contentDescription = "添加到远端存储")
-                            }
-                        } else {
-                            TextButton(onClick = { onSaveDiscoveredPeer(peer) }) {
-                                Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(4.dp))
-                                Text("添加")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun LocalFileListRow(
-    item: LocalFileItem,
-    compact: Boolean,
-    selected: Boolean,
-    isLocated: Boolean = false,
-    folderSizeBytes: Long? = null,
-    sizeShareRatio: Float = 0f,
-    showParentPath: Boolean = false,
-    showHidden: Boolean = false,
-    diffBadge: DiffBadge? = null,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    onLocateInFolder: (() -> Unit)? = null,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
-    onUnzip: (() -> Unit)?,
-    onProperties: () -> Unit
-) {
-    var menuOpen by remember { mutableStateOf(false) }
-    val dateFmt = remember(compact) { SimpleDateFormat(if (compact) "MM-dd HH:mm" else "yyyy-MM-dd HH:mm", Locale.getDefault()) }
-    val dirCount by produceState(
-        initialValue = if (item.childCount >= 0) item.childCount else (FolderChildCountCache.peek("${item.path}|$showHidden", item.lastModified) ?: -1),
-        key1 = item.path,
-        key2 = item.lastModified,
-        key3 = showHidden
-    ) {
-        if (item.isDirectory && value < 0) {
-            value = withContext(Dispatchers.IO) { FolderChildCountCache.resolve(item.file, showHidden) }
-        }
-    }
-
-    val bg = when {
-        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
-        compact -> MaterialTheme.colorScheme.background
-        else -> MaterialTheme.colorScheme.surface
-    }
-    val shape = RoundedCornerShape(if (compact) 6.dp else 12.dp)
-
-    Surface(
-        shape = shape,
-        color = bg,
-        border = if (isLocated) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = if (compact) 1.dp else 3.dp)
-            .clip(shape)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            // Soft theme-colored proportional size tint backdrop + bottom bar
-            if (sizeShareRatio > 0f && !selected) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(sizeShareRatio)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = if (item.isDirectory) 0.07f else 0.045f))
-                    )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .height(2.5.dp)
-                            .fillMaxWidth(sizeShareRatio)
-                            .background(
-                                if (item.isDirectory) FolderAmber.copy(alpha = 0.55f)
-                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
-                            )
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
-                modifier = Modifier.padding(
-                    horizontal = if (compact) 6.dp else 12.dp,
-                    vertical = if (compact) 6.dp else 9.dp
-                )
-            ) {
-                Box {
-                    LocalFileThumbnail(item = item, size = if (compact) 32.dp else 42.dp)
-                    if (isLocated) {
-                        LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
-                    }
-                    if (selected) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .size(15.dp)
-                                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
-                        )
-                    }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = item.name,
-                            fontSize = if (compact) 13.sp else 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (isLocated) LocateTargetPill()
-                        if (diffBadge != null) DiffBadgePill(diffBadge)
-                    }
-                    val meta = if (item.isDirectory) {
-                        val cntLabel = if (dirCount >= 0) "$dirCount 项" else "文件夹"
-                        val sizePart = if (folderSizeBytes != null) " · ${formatFileSize(folderSizeBytes)}" else ""
-                        "$cntLabel$sizePart · ${dateFmt.format(Date(item.lastModified))}"
-                    } else {
-                        "${formatFileSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModified))}"
-                    }
-                    val fullMeta = if (showParentPath) {
-                        val parent = item.file.parentFile?.absolutePath ?: "/"
-                        "$meta · $parent"
-                    } else meta
-                    Text(
-                        text = fullMeta,
-                        fontSize = if (compact) 10.sp else 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (onLocateInFolder != null) {
-                    IconButton(onClick = onLocateInFolder, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.MyLocation,
-                            contentDescription = "定位所在目录",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                if (!compact) {
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            if (onLocateInFolder != null) {
-                                DropdownMenuItem(text = { Text("定位所在目录") }, onClick = { menuOpen = false; onLocateInFolder() })
-                            }
-                            DropdownMenuItem(text = { Text("属性") }, onClick = { menuOpen = false; onProperties() })
-                            DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
-                            if (onUnzip != null) {
-                                DropdownMenuItem(text = { Text("解压到当前目录") }, onClick = { menuOpen = false; onUnzip() })
-                            }
-                            DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun LocalFileGridTile(
-    item: LocalFileItem,
-    columns: Int,
-    selected: Boolean,
-    isLocated: Boolean = false,
-    folderSizeBytes: Long? = null,
-    showHidden: Boolean = false,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
-) {
-    val bg = when {
-        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
-        else -> MaterialTheme.colorScheme.surface
-    }
-    val dense = columns >= 5
-    val thumbSize = when (columns) {
-        2 -> 96.dp
-        3 -> 72.dp
-        4 -> 56.dp
-        5 -> 44.dp
-        else -> 36.dp
-    }
-    val dirCount by produceState(
-        initialValue = if (item.childCount >= 0) item.childCount else (FolderChildCountCache.peek("${item.path}|$showHidden", item.lastModified) ?: -1),
-        key1 = item.path,
-        key2 = item.lastModified,
-        key3 = showHidden
-    ) {
-        if (item.isDirectory && !dense && value < 0) {
-            value = withContext(Dispatchers.IO) { FolderChildCountCache.resolve(item.file, showHidden) }
-        }
-    }
-    val shape = RoundedCornerShape(if (dense) 10.dp else 14.dp)
-    Card(
-        shape = shape,
-        border = if (isLocated) BorderStroke(1.6.dp, MaterialTheme.colorScheme.primary) else null,
-        colors = CardDefaults.cardColors(containerColor = bg),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(if (dense) 6.dp else 10.dp)
-        ) {
-            Box {
-                LocalFileThumbnail(item = item, size = thumbSize)
-                if (isLocated) {
-                    LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
-                }
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(16.dp)
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
-                    )
-                }
-            }
-            Spacer(Modifier.height(if (dense) 4.dp else 6.dp))
-            Text(
-                text = item.name,
-                fontSize = if (dense) 10.sp else 12.sp,
-                textAlign = TextAlign.Center,
-                maxLines = if (dense) 1 else 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (!dense) {
-                val sub = if (item.isDirectory) {
-                    val base = if (dirCount >= 0) "$dirCount 项" else "文件夹"
-                    if (folderSizeBytes != null) "$base · ${formatFileSize(folderSizeBytes)}" else base
-                } else {
-                    formatFileSize(item.sizeBytes)
-                }
-                Text(
-                    text = sub,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun RemoteEntryRow(
-    entry: WebDavEntry,
-    compact: Boolean,
-    selected: Boolean,
-    isLocated: Boolean = false,
-    sizeShareRatio: Float = 0f,
-    showParentPath: Boolean = false,
-    isSavedLocally: Boolean = false,
-    diffBadge: DiffBadge? = null,
-    thumbInfo: RemoteThumbRequest?,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    onLocateInFolder: (() -> Unit)? = null,
-    onDownload: () -> Unit,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
-    onProperties: () -> Unit
-) {
-    var menuOpen by remember { mutableStateOf(false) }
-    val dateFmt = remember(compact) { SimpleDateFormat(if (compact) "MM-dd HH:mm" else "yyyy-MM-dd HH:mm", Locale.getDefault()) }
-    val bg = when {
-        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
-        compact -> MaterialTheme.colorScheme.background
-        else -> MaterialTheme.colorScheme.surface
-    }
-    val shape = RoundedCornerShape(if (compact) 6.dp else 12.dp)
-
-    Surface(
-        shape = shape,
-        color = bg,
-        border = if (isLocated) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = if (compact) 1.dp else 3.dp)
-            .clip(shape)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            if (sizeShareRatio > 0f && !selected) {
-                Box(modifier = Modifier.matchParentSize()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(sizeShareRatio)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.045f))
-                    )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .height(2.5.dp)
-                            .fillMaxWidth(sizeShareRatio)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
-                modifier = Modifier.padding(
-                    horizontal = if (compact) 6.dp else 12.dp,
-                    vertical = if (compact) 6.dp else 9.dp
-                )
-            ) {
-                val iconSize = if (compact) 32.dp else 42.dp
-                Box {
-                    RemoteEntryThumbnail(
-                        entry = entry,
-                        thumbInfo = thumbInfo,
-                        size = iconSize,
-                        targetPx = 160
-                    )
-                    if (isLocated) {
-                        LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
-                    }
-                    if (selected) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .size(15.dp)
-                                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
-                        )
-                    } else if (isSavedLocally) {
-                        SavedLocallyBadge(modifier = Modifier.align(Alignment.BottomEnd))
-                    }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = entry.name,
-                            fontSize = if (compact) 13.sp else 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (isLocated) LocateTargetPill()
-                        if (diffBadge != null) DiffBadgePill(diffBadge)
-                    }
-                    val timePart = if (entry.lastModified > 0L) " · ${dateFmt.format(Date(entry.lastModified))}" else ""
-                    val meta = if (entry.isDirectory) {
-                        "文件夹$timePart"
-                    } else {
-                        "${formatFileSize(entry.sizeBytes)}$timePart"
-                    }
-                    val fullMeta = if (showParentPath) {
-                        val parent = entry.remotePath.trimEnd('/').substringBeforeLast('/', "").ifEmpty { "/" }
-                        "$meta · $parent"
-                    } else meta
-                    Text(
-                        text = fullMeta,
-                        fontSize = if (compact) 10.sp else 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (onLocateInFolder != null) {
-                    IconButton(onClick = onLocateInFolder, modifier = Modifier.size(34.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.MyLocation,
-                            contentDescription = "定位所在目录",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                if (!compact) {
-                    if (!entry.isDirectory && (entry.isVideo || entry.isAudio)) {
-                        IconButton(onClick = onClick) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "播放媒体", tint = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = "更多")
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            if (onLocateInFolder != null) {
-                                DropdownMenuItem(text = { Text("定位所在目录") }, onClick = { menuOpen = false; onLocateInFolder() })
-                            }
-                            DropdownMenuItem(text = { Text("属性") }, onClick = { menuOpen = false; onProperties() })
-                            DropdownMenuItem(text = { Text("重命名") }, onClick = { menuOpen = false; onRename() })
-                            DropdownMenuItem(
-                                text = { Text(if (entry.isDirectory) "下载整个文件夹" else if (isSavedLocally) "重新下载到本地" else "保存到本地") },
-                                onClick = { menuOpen = false; onDownload() }
-                            )
-                            DropdownMenuItem(text = { Text("删除") }, onClick = { menuOpen = false; onDelete() })
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun RemoteWaterfallCard(
-    entry: WebDavEntry,
-    selected: Boolean,
-    isLocated: Boolean = false,
-    isSavedLocally: Boolean = false,
-    fixedHeight: Boolean = false,
-    thumbInfo: RemoteThumbRequest?,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
-) {
-    val shape = RoundedCornerShape(4.dp)
-    val locateBorderMod = if (isLocated) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
-    if (thumbInfo != null && (entry.isImage || entry.isVideo)) {
-        val ctx = LocalContext.current
-        val keyStr = "${thumbInfo.cacheKey}_480"
-        var thumbLoaded by remember(keyStr) { mutableStateOf(false) }
-        val preserveAlpha = entry.extension == "png" || entry.extension == "webp"
-        val req = remember(keyStr) {
-            ImageRequest.Builder(ctx)
-                .data(thumbInfo)
-                .memoryCacheKey(keyStr)
-                .size(480)
-                .allowRgb565(!preserveAlpha)
-                .crossfade(100)
-                .build()
-        }
-        val (icon, tint) = iconForFile(isDirectory = false, extension = entry.extension)
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
-                .clip(shape)
-                .then(locateBorderMod)
-                .background(if (thumbLoaded) MaterialTheme.colorScheme.surfaceVariant else tint.copy(alpha = 0.14f))
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-        ) {
-            if (!thumbLoaded) {
-                Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(32.dp))
-            }
-            AsyncImage(
-                model = req,
-                contentDescription = entry.name,
-                contentScale = ContentScale.Crop,
-                onSuccess = { thumbLoaded = true },
-                modifier = Modifier.fillMaxSize()
-            )
-            if (entry.isVideo) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(4.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp)
-                    )
-                }
-            }
-            if (isLocated && !selected) {
-                LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
-            }
-            if (selected) {
-                Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)))
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).size(20.dp).background(Color.White, RoundedCornerShape(10.dp))
-                )
-            } else if (isSavedLocally) {
-                SavedLocallyBadge(
-                    size = 18.dp,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)
-                )
-            }
-        }
-    } else {
-        val (icon, tint) = iconForFile(isDirectory = entry.isDirectory, extension = entry.extension)
-        BoxWithConstraints(
-            modifier = (if (fixedHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(1f))
-                .clip(shape)
-                .then(locateBorderMod)
-                .background(tint.copy(alpha = 0.14f))
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-        ) {
-            val scrimHeight = (maxHeight / 8f).coerceAtLeast(18.dp)
-            if (thumbInfo != null && entry.extension == "apk") {
-                RemoteEntryThumbnail(
-                    entry = entry,
-                    thumbInfo = thumbInfo,
-                    size = 48.dp,
-                    targetPx = 192,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-            } else {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = tint,
-                    modifier = Modifier.align(Alignment.Center).size(38.dp)
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(scrimHeight)
-                    .background(Color.Black.copy(alpha = 0.56f))
-                    .padding(horizontal = 6.dp)
-            ) {
-                if (entry.isDirectory) {
-                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(12.dp))
-                }
-                Text(
-                    text = entry.name,
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            if (isLocated && !selected) {
-                LocateTargetPill(modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
-            }
-            if (selected) {
-                Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)))
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).size(20.dp).background(Color.White, RoundedCornerShape(10.dp))
-                )
-            } else if (isSavedLocally && !isLocated) {
-                SavedLocallyBadge(
-                    size = 18.dp,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(5.dp)
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun RemoteFileGridTile(
-    entry: WebDavEntry,
-    columns: Int,
-    selected: Boolean,
-    isLocated: Boolean = false,
-    isSavedLocally: Boolean = false,
-    thumbInfo: RemoteThumbRequest?,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
-) {
-    val bg = when {
-        selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-        isLocated -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
-        else -> MaterialTheme.colorScheme.surface
-    }
-    val dense = columns >= 5
-    val thumbSize = when (columns) {
-        2 -> 96.dp
-        3 -> 72.dp
-        4 -> 56.dp
-        5 -> 44.dp
-        else -> 36.dp
-    }
-    val shape = RoundedCornerShape(if (dense) 10.dp else 14.dp)
-    Card(
-        shape = shape,
-        border = if (isLocated) BorderStroke(1.6.dp, MaterialTheme.colorScheme.primary) else null,
-        colors = CardDefaults.cardColors(containerColor = bg),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(if (dense) 6.dp else 10.dp)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                RemoteEntryThumbnail(
-                    entry = entry,
-                    thumbInfo = thumbInfo,
-                    size = thumbSize,
-                    targetPx = 256
-                )
-                if (isLocated) {
-                    LocateIconCornerBadge(modifier = Modifier.align(Alignment.TopEnd))
-                }
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(16.dp)
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
-                    )
-                } else if (isSavedLocally) {
-                    SavedLocallyBadge(modifier = Modifier.align(Alignment.BottomEnd))
-                }
-            }
-            Spacer(Modifier.height(if (dense) 4.dp else 6.dp))
-            Text(
-                text = entry.name,
-                fontSize = if (dense) 10.sp else 12.sp,
-                textAlign = TextAlign.Center,
-                maxLines = if (dense) 1 else 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth()
-            )
-            if (!dense) {
-                Text(
-                    text = if (entry.isDirectory) "文件夹" else formatFileSize(entry.sizeBytes),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DiffBadgePill(badge: DiffBadge) {
-    val bg = when (badge) {
-        DiffBadge.ONLY_HERE -> Color(0xFF10B981).copy(alpha = 0.16f)
-        DiffBadge.NEWER -> Color(0xFF0EA5E9).copy(alpha = 0.16f)
-    }
-    val fg = when (badge) {
-        DiffBadge.ONLY_HERE -> Color(0xFF059669)
-        DiffBadge.NEWER -> Color(0xFF0284C7)
-    }
-    Text(
-        text = badge.label,
-        color = fg,
-        fontSize = 10.sp,
-        modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(bg)
-            .padding(horizontal = 4.dp, vertical = 1.dp)
-    )
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ZipEntryRow(
-    entry: ZipVirtualEntry,
-    compact: Boolean,
-    selected: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
-) {
-    val bg = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
-    } else if (compact) {
-        MaterialTheme.colorScheme.background
-    } else {
-        MaterialTheme.colorScheme.surface
-    }
-    Surface(
-        shape = RoundedCornerShape(if (compact) 6.dp else 12.dp),
-        color = bg,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = if (compact) 1.dp else 3.dp)
-            .clip(RoundedCornerShape(if (compact) 6.dp else 12.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
-            modifier = Modifier.padding(
-                horizontal = if (compact) 6.dp else 12.dp,
-                vertical = if (compact) 6.dp else 9.dp
-            )
-        ) {
-            Box {
-                RemoteFileIcon(
-                    isDirectory = entry.isDirectory,
-                    extension = entry.extension,
-                    size = if (compact) 32.dp else 42.dp
-                )
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(15.dp)
-                            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
-                    )
-                }
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = entry.name,
-                    fontSize = if (compact) 13.sp else 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (entry.isDirectory) "压缩包文件夹" else formatFileSize(entry.sizeBytes),
-                    fontSize = if (compact) 10.sp else 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PaneErrorState(
-    error: String,
-    onRetry: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = modifier.padding(16.dp)
-    ) {
-        Text(text = error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-        Spacer(Modifier.height(10.dp))
-        Button(onClick = onRetry) { Text("重试") }
-    }
-}

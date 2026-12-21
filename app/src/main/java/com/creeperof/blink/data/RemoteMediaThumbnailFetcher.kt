@@ -27,8 +27,8 @@ import com.creeperof.blink.protocol.RemoteStreamProxyServer
 import com.creeperof.blink.protocol.WebDavEntry
 import com.creeperof.blink.ui.viewer.VideoPlaybackCoordinator
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -49,15 +49,17 @@ data class RemoteThumbRequest(
 }
 
 /**
- * All-protocol remote image, video & locally-saved APK thumbnail fetcher (WebDAV / SFTP / SMB / NFS):
- * 1. If the remote entry is already saved locally (`RemoteSavedRegistry`), decodes directly from
- *    the local file (including real Android `.apk` app icon extraction) with zero network traffic!
- * 2. Persistent JPEG disk cache under `cacheDir/blink_remote_thumbs` (~1ms hit on revisit/restart).
- * 3. Concurrency capped at 3 simultaneous image fetches and 2 simultaneous video frame decodes,
- *    automatically yielding hardware MediaCodec & network bandwidth while ExoPlayer is active.
- * 4. For JPEG photos, reads only the first 64 KB to extract the embedded EXIF thumbnail first.
- * 5. For videos across ALL 4 protocols (including WebDAV), extracts a single keyframe through
- *    `RemoteStreamProxyServer` so LAN socket binding, Basic Auth, and self-signed HTTPS work 100%.
+ * All-protocol remote image, video, audio cover & locally-saved APK thumbnail fetcher
+ * (WebDAV / SFTP / SMB / NFS):
+ * 0. Persistent WebP disk cache under `cacheDir/blink_remote_thumbs` (~1ms hit, backward-compatible
+ *    with legacy `.jpg`/`.png` entries, zero double-caching).
+ * 1. Zero-network fast path when remote entry is already saved locally (`RemoteSavedRegistry`).
+ * 2. Blink dual-end server-side `?blink_thumb=<px>` fast path for WebDAV peers (fetches ~15 KB
+ *    pre-sampled WebP thumbnail in 1 request even for 50 MB PNGs or 4 GB 4K videos, with instant
+ *    `X-Blink-Thumb` header circuit-breaker on third-party WebDAV servers!).
+ * 3. LIFO (Last-In-First-Out) viewport-first schedulers + fling throttling so items currently on
+ *    screen ALWAYS load ahead of scrolled-past items.
+ * 4. Embedded ID3v2 / FLAC `METADATA_BLOCK_PICTURE` album cover extraction from first 192 KB.
  */
 class RemoteMediaThumbnailFetcher(
     private val context: Context,
@@ -74,18 +76,17 @@ class RemoteMediaThumbnailFetcher(
         val fileName = request.remotePath.substringAfterLast('/').ifEmpty { "file" }
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val isVideo = ext in LocalFileItem.VIDEO_EXTS
+        val isAudioCoverCandidate = ext == "mp3" || ext == "flac"
         val isApk = ext == "apk"
+        val preserveAlpha = ext == "png" || ext == "webp"
 
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
-        val preserveAlpha = ext == "png" || ext == "webp"
-        val cacheExt = if (preserveAlpha) "png" else "jpg"
         val keyHash = sha1("${request.peer.id}|${request.remotePath}|${request.sizeBytes}|${request.lastModified}|$targetPx")
-        val cacheFile = File(cacheDir, "$keyHash.$cacheExt")
+        val cacheFile = File(cacheDir, "$keyHash.webp")
 
-        // 0. Check persistent disk cache first (~1 ms, zero MediaCodec or network usage)
-        if (!isApk && cacheFile.exists() && cacheFile.length() > 0L) {
-            val cached = runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
-            if (cached != null) {
+        // 0. Check persistent WebP (or legacy .jpg/.png) disk cache first (~1 ms, zero network or fling delay)
+        if (!isApk) {
+            decodeCachedThumbnail(cacheDir, keyHash, cacheFile, preserveAlpha)?.let { cached ->
                 return@withContext DrawableResult(
                     drawable = BitmapDrawable(context.resources, cached),
                     isSampled = true,
@@ -126,10 +127,11 @@ class RemoteMediaThumbnailFetcher(
                 }
             } else if (isVideo) {
                 VideoPlaybackCoordinator.waitUntilPlaybackIdle()
-                val localVideoBmp = MediaThumbnailFetcher.videoDecodeSemaphore.withPermit {
+                val localVideoBmp = MediaThumbnailFetcher.videoLifoScheduler.withPermit {
+                    currentCoroutineContext().ensureActive()
                     VideoPlaybackCoordinator.waitUntilPlaybackIdle()
                     decodeLocalVideoFrame(savedLocal, targetPx)?.also {
-                        persistBitmap(it, cacheFile, asPng = false)
+                        persistWebpBitmap(it, cacheFile)
                     }
                 }
                 if (localVideoBmp != null) {
@@ -139,8 +141,21 @@ class RemoteMediaThumbnailFetcher(
                         dataSource = DataSource.DISK
                     )
                 }
+            } else if (isAudioCoverCandidate) {
+                val coverBmp = MediaThumbnailFetcher.extractLocalAudioCover(savedLocal, targetPx)?.also {
+                    persistWebpBitmap(it, cacheFile)
+                }
+                if (coverBmp != null) {
+                    return@withContext DrawableResult(
+                        drawable = BitmapDrawable(context.resources, coverBmp),
+                        isSampled = true,
+                        dataSource = DataSource.DISK
+                    )
+                }
             } else {
-                val localImgBmp = decodeSampledFile(savedLocal, targetPx, preserveAlpha = preserveAlpha)
+                val localImgBmp = decodeSampledFile(savedLocal, targetPx, preserveAlpha = preserveAlpha)?.also {
+                    persistWebpBitmap(it, cacheFile)
+                }
                 if (localImgBmp != null) {
                     return@withContext DrawableResult(
                         drawable = BitmapDrawable(context.resources, localImgBmp),
@@ -155,15 +170,65 @@ class RemoteMediaThumbnailFetcher(
             throw IOException("远端未保存 APK 不预拉取整包图标")
         }
 
-        // 2a. Remote video thumbnail via unified localhost RemoteStreamProxyServer (all 4 protocols!)
+        // Wait briefly if user is actively flinging at high velocity so transient off-screen rows cancel cleanly
+        ThumbnailScrollCoordinator.awaitScrollSettled()
+        currentCoroutineContext().ensureActive()
+
+        // 2. Blink dual-end ultra-fast server-side `?blink_thumb=<px>` endpoint (WebDAV peers)
+        if (request.peer.protocol == RemoteProtocol.WEBDAV) {
+            val serverThumbBmp = serverThumbLifoScheduler.withPermit {
+                currentCoroutineContext().ensureActive()
+                decodeCachedThumbnail(cacheDir, keyHash, cacheFile, preserveAlpha)?.let { return@withPermit it }
+                val bytes = webDavClient.fetchServerThumbnailBytes(
+                    peer = request.peer,
+                    remotePath = request.remotePath,
+                    targetPx = targetPx,
+                    credentials = request.credentials
+                )
+                if (bytes != null && bytes.isNotEmpty()) {
+                    decodeSampledBytes(bytes, targetPx, preserveAlpha = preserveAlpha)?.also {
+                        persistWebpBitmap(it, cacheFile)
+                    }
+                } else null
+            }
+            if (serverThumbBmp != null) {
+                return@withContext DrawableResult(
+                    drawable = BitmapDrawable(context.resources, serverThumbBmp),
+                    isSampled = true,
+                    dataSource = DataSource.NETWORK
+                )
+            }
+        }
+
+        // 3a. Embedded audio album cover (`.mp3` ID3v2 APIC / `.flac` METADATA_BLOCK_PICTURE)
+        if (isAudioCoverCandidate) {
+            val audioCoverBmp = remoteImageLifoScheduler.withPermit {
+                currentCoroutineContext().ensureActive()
+                decodeCachedThumbnail(cacheDir, keyHash, cacheFile, preserveAlpha = false)?.let { return@withPermit it }
+                val head = readHeadBytes(request, AUDIO_COVER_HEAD_BYTES)
+                val imgBytes = if (head != null) EmbeddedAudioCoverExtractor.extractCoverImageBytes(head) else null
+                if (imgBytes != null) {
+                    decodeSampledBytes(imgBytes, targetPx, preserveAlpha = false)?.also {
+                        persistWebpBitmap(it, cacheFile)
+                    }
+                } else null
+            } ?: throw IOException("未检测到远端音频内嵌封面：${request.remotePath}")
+
+            return@withContext DrawableResult(
+                drawable = BitmapDrawable(context.resources, audioCoverBmp),
+                isSampled = true,
+                dataSource = DataSource.NETWORK
+            )
+        }
+
+        // 3b. Remote video thumbnail via unified localhost RemoteStreamProxyServer (all 4 protocols, LIFO prioritized!)
         if (isVideo) {
             VideoPlaybackCoordinator.waitUntilPlaybackIdle()
-            val videoBmp = remoteVideoThumbSemaphore.withPermit {
+            val videoBmp = remoteVideoLifoScheduler.withPermit {
+                currentCoroutineContext().ensureActive()
                 VideoPlaybackCoordinator.waitUntilPlaybackIdle()
-                if (cacheFile.exists() && cacheFile.length() > 0L) {
-                    return@withPermit runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
-                }
-                decodeRemoteVideoFrame(request, targetPx)?.also { persistBitmap(it, cacheFile, asPng = false) }
+                decodeCachedThumbnail(cacheDir, keyHash, cacheFile, preserveAlpha = false)?.let { return@withPermit it }
+                decodeRemoteVideoFrame(request, targetPx)?.also { persistWebpBitmap(it, cacheFile) }
             } ?: throw IOException("无法生成远端视频缩略图：${request.remotePath}")
 
             return@withContext DrawableResult(
@@ -173,11 +238,10 @@ class RemoteMediaThumbnailFetcher(
             )
         }
 
-        // 2b. Network image fetch under 3-permit semaphore
-        val bitmap = remoteThumbSemaphore.withPermit {
-            if (cacheFile.exists() && cacheFile.length() > 0L) {
-                return@withPermit runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
-            }
+        // 3c. Network image fetch under 4-permit LIFO scheduler
+        val bitmap = remoteImageLifoScheduler.withPermit {
+            currentCoroutineContext().ensureActive()
+            decodeCachedThumbnail(cacheDir, keyHash, cacheFile, preserveAlpha)?.let { return@withPermit it }
 
             val isJpeg = ext == "jpg" || ext == "jpeg"
             if (isJpeg) {
@@ -187,30 +251,39 @@ class RemoteMediaThumbnailFetcher(
                         ExifInterface(ByteArrayInputStream(headBytes)).thumbnailBitmap
                     }.getOrNull()
                     if (exifBmp != null && exifBmp.width >= 64 && exifBmp.height >= 64) {
-                        persistBitmap(exifBmp, cacheFile, asPng = false)
+                        persistWebpBitmap(exifBmp, cacheFile)
                         return@withPermit exifBmp
                     }
                     if (request.sizeBytes in 1L..EXIF_HEAD_BYTES.toLong()) {
-                        val direct = decodeSampledBytes(headBytes, targetPx)
+                        val direct = decodeSampledBytes(headBytes, targetPx, preserveAlpha = false)
                         if (direct != null) {
-                            persistBitmap(direct, cacheFile, asPng = false)
+                            persistWebpBitmap(direct, cacheFile)
                             return@withPermit direct
                         }
                     }
                 }
+            } else if (request.sizeBytes in 1L..SMALL_IMAGE_INLINE_BYTES.toLong()) {
+                val fullSmall = readHeadBytes(request, request.sizeBytes.toInt())
+                if (fullSmall != null && fullSmall.isNotEmpty()) {
+                    val direct = decodeSampledBytes(fullSmall, targetPx, preserveAlpha = preserveAlpha)
+                    if (direct != null) {
+                        persistWebpBitmap(direct, cacheFile)
+                        return@withPermit direct
+                    }
+                }
             }
 
+            currentCoroutineContext().ensureActive()
             if (request.sizeBytes > MAX_FALLBACK_DOWNLOAD_BYTES) return@withPermit null
             val tmpDownload = File(cacheDir, "${keyHash}.dl.tmp")
             try {
-                downloadToTemp(request, tmpDownload)
+                downloadToTempCancellable(request, tmpDownload)
+                currentCoroutineContext().ensureActive()
                 val decoded = decodeSampledFile(tmpDownload, targetPx, preserveAlpha = preserveAlpha)
                 if (decoded != null) {
-                    persistBitmap(decoded, cacheFile, asPng = preserveAlpha)
+                    persistWebpBitmap(decoded, cacheFile)
                 }
                 decoded
-            } catch (_: Throwable) {
-                null
             } finally {
                 tmpDownload.delete()
             }
@@ -221,6 +294,25 @@ class RemoteMediaThumbnailFetcher(
             isSampled = true,
             dataSource = DataSource.NETWORK
         )
+    }
+
+    private fun decodeCachedThumbnail(
+        cacheDir: File,
+        keyHash: String,
+        webpFile: File,
+        preserveAlpha: Boolean
+    ): Bitmap? {
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = if (preserveAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
+        }
+        if (webpFile.exists() && webpFile.length() > 0L) {
+            runCatching { BitmapFactory.decodeFile(webpFile.absolutePath, opts) }.getOrNull()?.let { return it }
+        }
+        val legacyFile = File(cacheDir, "$keyHash.${if (preserveAlpha) "png" else "jpg"}")
+        if (legacyFile.exists() && legacyFile.length() > 0L) {
+            runCatching { BitmapFactory.decodeFile(legacyFile.absolutePath, opts) }.getOrNull()?.let { return it }
+        }
+        return null
     }
 
     private fun decodeLocalVideoFrame(videoFile: File, targetPx: Int): Bitmap? {
@@ -290,22 +382,24 @@ class RemoteMediaThumbnailFetcher(
         }
     }
 
-    private suspend fun downloadToTemp(req: RemoteThumbRequest, dest: File) {
+    private suspend fun downloadToTempCancellable(req: RemoteThumbRequest, dest: File) {
+        val ctx = currentCoroutineContext()
+        val guard: (Long, Long) -> Unit = { _, _ -> ctx.ensureActive() }
         when (req.peer.protocol) {
-            RemoteProtocol.WEBDAV -> webDavClient.downloadFile(req.peer, req.remotePath, dest, req.credentials)
-            RemoteProtocol.SFTP -> sftpClient.downloadFile(req.peer, req.remotePath, dest, req.credentials)
-            RemoteProtocol.SMB -> smbClient.downloadFile(req.peer, req.remotePath, dest, req.credentials)
-            RemoteProtocol.NFS -> nfsClient.downloadFile(req.peer, req.remotePath, dest)
+            RemoteProtocol.WEBDAV -> webDavClient.downloadFile(req.peer, req.remotePath, dest, req.credentials, guard)
+            RemoteProtocol.SFTP -> sftpClient.downloadFile(req.peer, req.remotePath, dest, req.credentials, guard)
+            RemoteProtocol.SMB -> smbClient.downloadFile(req.peer, req.remotePath, dest, req.credentials, guard)
+            RemoteProtocol.NFS -> nfsClient.downloadFile(req.peer, req.remotePath, dest, guard)
         }
     }
 
-    private fun decodeSampledBytes(bytes: ByteArray, targetPx: Int): Bitmap? {
+    private fun decodeSampledBytes(bytes: ByteArray, targetPx: Int, preserveAlpha: Boolean = false): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, targetPx)
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = if (preserveAlpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         }
         return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
     }
@@ -321,26 +415,6 @@ class RemoteMediaThumbnailFetcher(
         return runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
     }
 
-    private fun computeInSampleSize(rawW: Int, rawH: Int, reqPx: Int): Int {
-        if (rawW <= 0 || rawH <= 0) return 1
-        var sample = 1
-        val maxSide = maxOf(rawW, rawH)
-        while ((maxSide / sample) > reqPx * 2) {
-            sample *= 2
-        }
-        return sample
-    }
-
-    private fun persistBitmap(bitmap: Bitmap, dest: File, asPng: Boolean) {
-        runCatching {
-            val tmp = File(dest.parentFile, "${dest.name}.tmp")
-            val fmt = if (asPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-            val quality = if (asPng) 90 else 82
-            FileOutputStream(tmp).use { out -> bitmap.compress(fmt, quality, out) }
-            if (!tmp.renameTo(dest)) tmp.delete()
-        }
-    }
-
     class Factory(private val context: Context) : Fetcher.Factory<RemoteThumbRequest> {
         override fun create(
             data: RemoteThumbRequest,
@@ -352,14 +426,42 @@ class RemoteMediaThumbnailFetcher(
     companion object {
         private const val CACHE_DIR_NAME = "blink_remote_thumbs"
         private const val EXIF_HEAD_BYTES = 64 * 1024
-        private const val MAX_FALLBACK_DOWNLOAD_BYTES = 12L * 1024L * 1024L
+        private const val SMALL_IMAGE_INLINE_BYTES = 256 * 1024
+        private const val AUDIO_COVER_HEAD_BYTES = 192 * 1024
+        private const val MAX_FALLBACK_DOWNLOAD_BYTES = 24L * 1024L * 1024L
 
-        private val remoteThumbSemaphore = Semaphore(permits = 3)
-        private val remoteVideoThumbSemaphore = Semaphore(permits = 2)
+        private val serverThumbLifoScheduler = LifoPermitScheduler(maxPermits = 6)
+        private val remoteImageLifoScheduler = LifoPermitScheduler(maxPermits = 4)
+        private val remoteVideoLifoScheduler = LifoPermitScheduler(maxPermits = 3)
+
         private val webDavClient = BlinkWebDavClient()
         private val sftpClient = BlinkSftpClient()
         private val smbClient = BlinkSmbClient()
         private val nfsClient = BlinkNfsClient()
+
+        internal fun computeInSampleSize(rawW: Int, rawH: Int, reqPx: Int): Int {
+            if (rawW <= 0 || rawH <= 0) return 1
+            var sample = 1
+            val maxSide = maxOf(rawW, rawH)
+            while ((maxSide / sample) > reqPx * 2) {
+                sample *= 2
+            }
+            return sample
+        }
+
+        internal fun persistWebpBitmap(bitmap: Bitmap, dest: File, quality: Int = 80) {
+            runCatching {
+                val tmp = File(dest.parentFile, "${dest.name}.tmp")
+                @Suppress("DEPRECATION")
+                val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    Bitmap.CompressFormat.WEBP
+                }
+                FileOutputStream(tmp).use { out -> bitmap.compress(fmt, quality, out) }
+                if (!tmp.renameTo(dest)) tmp.delete()
+            }
+        }
 
         private fun sha1(raw: String): String {
             val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray())

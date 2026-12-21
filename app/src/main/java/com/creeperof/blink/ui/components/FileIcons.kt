@@ -162,14 +162,16 @@ fun LocalFileThumbnail(
         }
         return
     }
-    if (item.isImage || item.isVideo) {
+    val isLocalAudioCover = !item.isDirectory && (item.extension == "mp3" || item.extension == "flac")
+    if (item.isImage || item.isVideo || isLocalAudioCover) {
         val context = LocalContext.current
         val cacheKey = "${item.path}_${item.lastModified}_256"
         var thumbLoaded by remember(cacheKey) { mutableStateOf(false) }
         val (fallbackIcon, fallbackTint) = iconForFile(false, item.extension)
+        val modelData: Any = if (isLocalAudioCover) item.file else item.thumbnailModel
         val request = remember(cacheKey) {
             ImageRequest.Builder(context)
-                .data(item.thumbnailModel)
+                .data(modelData)
                 .memoryCacheKey(cacheKey)
                 .diskCacheKey(cacheKey)
                 .size(256)
@@ -244,7 +246,8 @@ fun RemoteEntryThumbnail(
 ) {
     val (icon, tint) = iconForFile(entry.isDirectory, entry.extension)
     val isApk = !entry.isDirectory && entry.extension == "apk"
-    val canThumb = thumbInfo != null && (entry.isImage || entry.isVideo || isApk)
+    val isAudioCover = !entry.isDirectory && (entry.extension == "mp3" || entry.extension == "flac")
+    val canThumb = thumbInfo != null && (entry.isImage || entry.isVideo || isAudioCover || isApk)
 
     if (!canThumb) {
         Box(
