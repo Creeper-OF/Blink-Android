@@ -26,7 +26,10 @@ class ClipboardSyncService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannels(this)
-        val notif = buildNotification()
+        val st = ClipboardSyncManager.state.value
+        val notif = buildOngoingNotification(this, st)
+        lastRenderedSignature = computeOngoingSignature(st)
+        isForegroundActive = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -35,63 +38,101 @@ class ClipboardSyncService : Service() {
         return START_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun buildNotification(): Notification {
-        val st = ClipboardSyncManager.state.value
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val latestImgFile = st.latestReceivedImagePath?.let { File(it) }?.takeIf { it.isFile }
-        val subtitle = if (latestImgFile != null) {
-            "最新收到 ${st.latestReceivedImageSender ?: "电脑"} 图片 (${st.latestReceivedImageDims ?: ""}) · 在线 ${st.onlinePeers.size} 台"
-        } else {
-            "端口 ${st.port} · 在线 ${st.onlinePeers.size} 台 · 文本与截图免点击自动写入剪贴板"
-        }
-
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Blink 剪贴板同步运行中")
-            .setContentText(subtitle)
-            .setContentIntent(openAppIntent)
-            .setOngoing(true)
-            .setSilent(true)
-
-        if (latestImgFile != null) {
-            val sharePi = buildRelayPendingIntent(
-                context = this,
-                requestCode = 11,
-                mode = ClipboardImageRelayActivity.MODE_IMAGE_SHARE_OR_OPEN,
-                imagePath = latestImgFile.absolutePath,
-                imageMime = st.latestReceivedImageMime
-            )
-            val savePi = buildRelayPendingIntent(
-                context = this,
-                requestCode = 12,
-                mode = ClipboardImageRelayActivity.MODE_IMAGE_SAVE_GALLERY,
-                imagePath = latestImgFile.absolutePath,
-                imageMime = st.latestReceivedImageMime
-            )
-            builder.addAction(0, "分享 / 打开", sharePi)
-            builder.addAction(0, "存相册", savePi)
-        }
-
-        return builder.build()
+    override fun onDestroy() {
+        isForegroundActive = false
+        lastRenderedSignature = null
+        super.onDestroy()
     }
+
+    override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
         private const val CHANNEL_ID = "blink_clipboard_sync"
         private const val INCOMING_CHANNEL_ID = "blink_clipboard_incoming"
-        private const val NOTIFICATION_ID = 52442
+        internal const val NOTIFICATION_ID = 52442
         private const val INCOMING_TEXT_NOTIFICATION_ID = 52443
         private const val INCOMING_IMAGE_NOTIFICATION_ID = 52444
         const val ACTION_REFRESH_NOTIFICATION = "com.creeperof.blink.action.CLIP_REFRESH_NOTIF"
+
+        @Volatile
+        private var isForegroundActive: Boolean = false
+
+        @Volatile
+        private var lastRenderedSignature: String? = null
+
+        /**
+         * Computes a compact visual-content signature for the ongoing notification so steady-state
+         * heartbeats or non-visual state updates never re-post identical notifications to SystemUI
+         * or Meta Quest Horizon OS `OculusNotificationListenerService`.
+         */
+        internal fun computeOngoingSignature(st: ClipboardSyncState): String {
+            val hasValidImg = !st.latestReceivedImagePath.isNullOrBlank()
+            return buildString(96) {
+                append(st.port)
+                append('|')
+                append(st.onlinePeers.size)
+                append('|')
+                if (hasValidImg) {
+                    append(st.latestReceivedImagePath)
+                    append('|')
+                    append(st.latestReceivedImageSender.orEmpty())
+                    append('|')
+                    append(st.latestReceivedImageDims.orEmpty())
+                }
+            }
+        }
+
+        private fun buildOngoingNotification(
+            context: Context,
+            st: ClipboardSyncState = ClipboardSyncManager.state.value
+        ): Notification {
+            val appCtx = context.applicationContext
+            val openAppIntent = PendingIntent.getActivity(
+                appCtx,
+                0,
+                Intent(appCtx, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val latestImgFile = st.latestReceivedImagePath?.let { File(it) }?.takeIf { it.isFile }
+            val subtitle = if (latestImgFile != null) {
+                "最新收到 ${st.latestReceivedImageSender ?: "电脑"} 图片 (${st.latestReceivedImageDims ?: ""}) · 在线 ${st.onlinePeers.size} 台"
+            } else {
+                "端口 ${st.port} · 在线 ${st.onlinePeers.size} 台 · 文本与截图免点击自动写入剪贴板"
+            }
+
+            val builder = NotificationCompat.Builder(appCtx, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle("Blink 剪贴板同步运行中")
+                .setContentText(subtitle)
+                .setContentIntent(openAppIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+
+            if (latestImgFile != null) {
+                val sharePi = buildRelayPendingIntent(
+                    context = appCtx,
+                    requestCode = 11,
+                    mode = ClipboardImageRelayActivity.MODE_IMAGE_SHARE_OR_OPEN,
+                    imagePath = latestImgFile.absolutePath,
+                    imageMime = st.latestReceivedImageMime
+                )
+                val savePi = buildRelayPendingIntent(
+                    context = appCtx,
+                    requestCode = 12,
+                    mode = ClipboardImageRelayActivity.MODE_IMAGE_SAVE_GALLERY,
+                    imagePath = latestImgFile.absolutePath,
+                    imageMime = st.latestReceivedImageMime
+                )
+                builder.addAction(0, "分享 / 打开", sharePi)
+                builder.addAction(0, "存相册", savePi)
+            }
+
+            return builder.build()
+        }
 
         private fun ensureChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -147,14 +188,29 @@ class ClipboardSyncService : Service() {
             )
         }
 
+        /**
+         * Updates the ongoing notification in-place via `NotificationManager.notify` ONLY when
+         * visible notification text/actions actually changed, instead of repeatedly calling
+         * `startService()` + `startForeground()` on every LAN heartbeat.
+         */
         fun notifyStatusChanged(context: Context) {
-            if (!ClipboardSyncManager.state.value.isRunning) return
+            val st = ClipboardSyncManager.state.value
+            if (!st.isRunning) return
+            val sig = computeOngoingSignature(st)
+            if (sig == lastRenderedSignature && isForegroundActive) return
             runCatching {
                 val appCtx = context.applicationContext
-                val intent = Intent(appCtx, ClipboardSyncService::class.java).apply {
-                    action = ACTION_REFRESH_NOTIFICATION
+                if (isForegroundActive) {
+                    ensureChannels(appCtx)
+                    val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+                    lastRenderedSignature = sig
+                    nm.notify(NOTIFICATION_ID, buildOngoingNotification(appCtx, st))
+                } else {
+                    val intent = Intent(appCtx, ClipboardSyncService::class.java).apply {
+                        action = ACTION_REFRESH_NOTIFICATION
+                    }
+                    appCtx.startService(intent)
                 }
-                appCtx.startService(intent)
             }
         }
 

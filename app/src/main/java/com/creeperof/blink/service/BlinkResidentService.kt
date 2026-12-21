@@ -45,7 +45,9 @@ class BlinkResidentService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notif = buildNotification()
+        val notif = buildOngoingNotification(this)
+        lastRenderedSubtitle = computeSubtitle()
+        isForegroundActive = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -55,6 +57,8 @@ class BlinkResidentService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundActive = false
+        lastRenderedSubtitle = null
         releaseWifiKeepAlive()
         super.onDestroy()
     }
@@ -84,42 +88,52 @@ class BlinkResidentService : Service() {
         wifiLock = null
     }
 
-    private fun buildNotification(): Notification {
-        val openPi = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val shareOn = PhoneShareManager.state.value.isRunning
-        val clipOn = ClipboardSyncManager.state.value.isRunning
-        val activeParts = buildList {
-            if (shareOn) add("局域网文件共享:${PhoneShareManager.state.value.port}")
-            if (clipOn) add("剪贴板同步:${ClipboardSyncManager.state.value.port}")
-        }
-        val subtitle = if (activeParts.isNotEmpty()) {
-            "常驻运行中 · ${activeParts.joinToString(" · ")}"
-        } else {
-            "后台常驻守护中 · 随时响应局域网连接"
-        }
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Blink 后台常驻")
-            .setContentText(subtitle)
-            .setContentIntent(openPi)
-            .setOngoing(true)
-            .setSilent(true)
-            .build()
-    }
-
     companion object {
         private const val CHANNEL_ID = "blink_resident_keepalive"
         private const val BOOT_PROMPT_CHANNEL_ID = "blink_boot_prompt"
-        private const val NOTIFICATION_ID = 52440
+        internal const val NOTIFICATION_ID = 52440
         private const val BOOT_PROMPT_NOTIFICATION_ID = 52449
+
+        @Volatile
+        private var isForegroundActive: Boolean = false
+
+        @Volatile
+        private var lastRenderedSubtitle: String? = null
+
+        internal fun computeSubtitle(): String {
+            val shareOn = PhoneShareManager.state.value.isRunning
+            val clipOn = ClipboardSyncManager.state.value.isRunning
+            val activeParts = buildList {
+                if (shareOn) add("局域网文件共享:${PhoneShareManager.state.value.port}")
+                if (clipOn) add("剪贴板同步:${ClipboardSyncManager.state.value.port}")
+            }
+            return if (activeParts.isNotEmpty()) {
+                "常驻运行中 · ${activeParts.joinToString(" · ")}"
+            } else {
+                "后台常驻守护中 · 随时响应局域网连接"
+            }
+        }
+
+        private fun buildOngoingNotification(context: Context): Notification {
+            val appCtx = context.applicationContext
+            val openPi = PendingIntent.getActivity(
+                appCtx,
+                0,
+                Intent(appCtx, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            return NotificationCompat.Builder(appCtx, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle("Blink 后台常驻")
+                .setContentText(computeSubtitle())
+                .setContentIntent(openPi)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .build()
+        }
 
         fun syncResidentState(context: Context) {
             val appCtx = context.applicationContext
@@ -143,8 +157,16 @@ class BlinkResidentService : Service() {
         fun refreshIfRunning(context: Context) {
             val appCtx = context.applicationContext
             if (!AppSettingsStore(appCtx).allowBackgroundResident) return
+            val subtitle = computeSubtitle()
+            if (isForegroundActive && subtitle == lastRenderedSubtitle) return
             runCatching {
-                appCtx.startService(Intent(appCtx, BlinkResidentService::class.java))
+                if (isForegroundActive) {
+                    val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+                    lastRenderedSubtitle = subtitle
+                    nm.notify(NOTIFICATION_ID, buildOngoingNotification(appCtx))
+                } else {
+                    appCtx.startService(Intent(appCtx, BlinkResidentService::class.java))
+                }
             }
         }
 

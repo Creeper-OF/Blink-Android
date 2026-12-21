@@ -1,6 +1,8 @@
 package com.creeperof.blink.ui.viewer
 
 import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -40,16 +42,53 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object VideoPlaybackCoordinator {
     private val activePlayers = AtomicInteger(0)
+    private val wifiLockGuard = Any()
+    private var playbackWifiLock: WifiManager.WifiLock? = null
 
     val isPlaybackActive: Boolean
         get() = activePlayers.get() > 0
 
-    fun onPlayerOpened() {
-        activePlayers.incrementAndGet()
+    internal val activePlayerCount: Int
+        get() = activePlayers.get()
+
+    @Suppress("DEPRECATION")
+    fun onPlayerOpened(context: Context? = null) {
+        val count = activePlayers.incrementAndGet()
+        if (count >= 1 && context != null) {
+            synchronized(wifiLockGuard) {
+                if (playbackWifiLock?.isHeld != true) {
+                    runCatching {
+                        val appCtx = context.applicationContext
+                        val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                        if (wm != null) {
+                            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                            } else {
+                                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                            }
+                            playbackWifiLock = wm.createWifiLock(mode, "blink:video_playback_low_latency").apply {
+                                setReferenceCounted(false)
+                                acquire()
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun onPlayerClosed() {
-        activePlayers.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+        val remaining = activePlayers.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+        if (remaining == 0) {
+            synchronized(wifiLockGuard) {
+                runCatching {
+                    if (playbackWifiLock?.isHeld == true) {
+                        playbackWifiLock?.release()
+                    }
+                }
+                playbackWifiLock = null
+            }
+        }
     }
 
     suspend fun waitUntilPlaybackIdle(maxWaitMs: Long = 15_000L) {
@@ -357,6 +396,7 @@ object BlinkVideoPlayerEngine {
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
     }
 }

@@ -168,7 +168,7 @@ fun MxMediaPlayerView(
     var clockText by remember { mutableStateOf(formatClockNow()) }
 
     DisposableEffect(Unit) {
-        VideoPlaybackCoordinator.onPlayerOpened()
+        VideoPlaybackCoordinator.onPlayerOpened(context)
         onDispose {
             VideoPlaybackCoordinator.onPlayerClosed()
         }

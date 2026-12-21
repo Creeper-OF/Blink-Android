@@ -71,7 +71,7 @@ data class ClipboardSyncState(
     val isRunning: Boolean = false,
     val port: Int = ClipboardSyncProtocol.DEFAULT_PORT,
     val roomKey: String = "",
-    val deviceName: String = Build.MODEL.ifBlank { "Blink-Android" },
+    val deviceName: String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Blink-Android",
     val onlinePeers: List<ClipboardPeer> = emptyList(),
     val history: List<ClipboardHistoryEntry> = emptyList(),
     val latestReceivedImagePath: String? = null,
@@ -102,7 +102,7 @@ object ClipboardSyncManager {
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     @Volatile private var deviceId: String = LanNetworkUtils.getDeviceId()
     @Volatile private var guard = ClipboardStormGuard(deviceId)
 
@@ -656,16 +656,21 @@ object ClipboardSyncManager {
             if (hello.roomHash != expectedRoom) return
             val ip = LanDiscoveryClient.selectReachableIp(hello.advertisedIp, srcIp)
             if (ip.isEmpty() || ip.startsWith("127.")) return
-            synchronized(peersMap) {
-                peersMap[hello.originId] = ClipboardPeer(
-                    deviceId = hello.originId,
-                    deviceName = hello.deviceName,
-                    ip = ip,
-                    port = hello.port,
-                    lastSeenMs = nowMs
+            val metadataChanged = synchronized(peersMap) {
+                upsertPeerAndCheckMetadataChanged(
+                    peersMap,
+                    ClipboardPeer(
+                        deviceId = hello.originId,
+                        deviceName = hello.deviceName,
+                        ip = ip,
+                        port = hello.port,
+                        lastSeenMs = nowMs
+                    )
                 )
             }
-            publishPeers()
+            if (metadataChanged) {
+                publishPeers()
+            }
             if (!hello.isAck) {
                 val ack = ClipboardSyncProtocol.buildHelloPacket(
                     isAck = true,
@@ -760,9 +765,9 @@ object ClipboardSyncManager {
         nowMs: Long
     ) {
         if (srcIp.isEmpty() || srcIp.startsWith("127.")) return
-        synchronized(peersMap) {
+        val metadataChanged = synchronized(peersMap) {
             val existing = peersMap[originId]
-            peersMap[originId] = existing?.copy(
+            val updated = existing?.copy(
                 ip = srcIp,
                 deviceName = senderName.ifBlank { existing.deviceName },
                 lastSeenMs = nowMs
@@ -773,8 +778,11 @@ object ClipboardSyncManager {
                 port = defaultPort,
                 lastSeenMs = nowMs
             )
+            upsertPeerAndCheckMetadataChanged(peersMap, updated)
         }
-        publishPeers()
+        if (metadataChanged) {
+            publishPeers()
+        }
     }
 
     private fun applyToAndroidClipboard(text: String) {
@@ -1395,6 +1403,25 @@ object ClipboardSyncManager {
                 sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(ip), port))
             }
         }
+    }
+
+    /**
+     * Inserts or updates [incoming] in [map] and returns `true` ONLY when peer identity or endpoint
+     * metadata (`deviceName`, `ip`, `port`) changed or the peer is newly discovered.
+     * Steady-state heartbeat updates (`lastSeenMs` only) return `false`, eliminating 3+/sec
+     * redundant `StateFlow` allocations and foreground service `startService` / notification spam
+     * on Meta Quest Horizon OS (`OculusNotificationListenerService`).
+     */
+    internal fun upsertPeerAndCheckMetadataChanged(
+        map: MutableMap<String, ClipboardPeer>,
+        incoming: ClipboardPeer
+    ): Boolean {
+        val prev = map[incoming.deviceId]
+        map[incoming.deviceId] = incoming
+        return prev == null ||
+            prev.deviceName != incoming.deviceName ||
+            prev.ip != incoming.ip ||
+            prev.port != incoming.port
     }
 
     private fun prunePeers(nowMs: Long) {

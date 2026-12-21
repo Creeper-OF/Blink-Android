@@ -227,11 +227,13 @@ class PhoneShareService : Service() {
             .setContentText("WebDAV：$url（网页直传 ${st.webUrl}）")
             .setContentIntent(openAppIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
             .build()
     }
 
     companion object {
         private const val CHANNEL_ID = "blink_phone_share"
-        private const val NOTIFICATION_ID = 52441
+        internal const val NOTIFICATION_ID = 52441
     }
 }
