@@ -21,7 +21,10 @@ data class WebDavEntry(
 
     companion object {
         val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif")
-        val VIDEO_EXTENSIONS = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "flv", "3gp")
-        val AUDIO_EXTENSIONS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus")
+        val VIDEO_EXTENSIONS = setOf(
+            "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "mts",
+            "flv", "f4v", "3gp", "3g2", "mpg", "mpeg", "vob", "ogv"
+        )
+        val AUDIO_EXTENSIONS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "amr", "alac", "mp2")
     }
 }

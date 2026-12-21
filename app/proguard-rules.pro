@@ -2,6 +2,21 @@
 -keep class com.creeperof.blink.protocol.** { *; }
 -keep class com.creeperof.blink.data.** { *; }
 
+# Media3 & FFmpeg JNI software video/audio decoders
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-keep class androidx.media3.decoder.VideoDecoderOutputBuffer { *; }
+-keep class androidx.media3.decoder.SimpleDecoderOutputBuffer { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary$* { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoDecoder { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioDecoder { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegDecoderException { *; }
+-dontwarn io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory*
+
 # OkHttp
 -dontwarn okhttp3.**
 -dontwarn okio.**

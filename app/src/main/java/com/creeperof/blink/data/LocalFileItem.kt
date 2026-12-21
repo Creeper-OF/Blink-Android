@@ -113,8 +113,11 @@ data class LocalFileItem(
 
     companion object {
         val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif")
-        val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "flv", "3gp")
-        val AUDIO_EXTS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus")
+        val VIDEO_EXTS = setOf(
+            "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "mts",
+            "flv", "f4v", "3gp", "3g2", "mpg", "mpeg", "vob", "ogv"
+        )
+        val AUDIO_EXTS = setOf("mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "amr", "alac", "mp2")
         val DOC_EXTS = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "epub", "wps", "et", "dps", "odt", "ods", "odp")
         val ARCHIVE_EXTS = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz")
 

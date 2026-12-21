@@ -25,6 +25,7 @@ import com.creeperof.blink.protocol.PeerCredentials
 import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.RemoteStreamProxyServer
 import com.creeperof.blink.protocol.WebDavEntry
+import com.creeperof.blink.ui.viewer.VideoPlaybackCoordinator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -52,7 +53,8 @@ data class RemoteThumbRequest(
  * 1. If the remote entry is already saved locally (`RemoteSavedRegistry`), decodes directly from
  *    the local file (including real Android `.apk` app icon extraction) with zero network traffic!
  * 2. Persistent JPEG disk cache under `cacheDir/blink_remote_thumbs` (~1ms hit on revisit/restart).
- * 3. Concurrency capped at 3 simultaneous image fetches and 2 simultaneous video frame decodes.
+ * 3. Concurrency capped at 3 simultaneous image fetches and 2 simultaneous video frame decodes,
+ *    automatically yielding hardware MediaCodec & network bandwidth while ExoPlayer is active.
  * 4. For JPEG photos, reads only the first 64 KB to extract the embedded EXIF thumbnail first.
  * 5. For videos across ALL 4 protocols (including WebDAV), extracts a single keyframe through
  *    `RemoteStreamProxyServer` so LAN socket binding, Basic Auth, and self-signed HTTPS work 100%.
@@ -74,7 +76,25 @@ class RemoteMediaThumbnailFetcher(
         val isVideo = ext in LocalFileItem.VIDEO_EXTS
         val isApk = ext == "apk"
 
-        // 0. Zero-network fast path when remote file is already saved locally!
+        val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
+        val preserveAlpha = ext == "png" || ext == "webp"
+        val cacheExt = if (preserveAlpha) "png" else "jpg"
+        val keyHash = sha1("${request.peer.id}|${request.remotePath}|${request.sizeBytes}|${request.lastModified}|$targetPx")
+        val cacheFile = File(cacheDir, "$keyHash.$cacheExt")
+
+        // 0. Check persistent disk cache first (~1 ms, zero MediaCodec or network usage)
+        if (!isApk && cacheFile.exists() && cacheFile.length() > 0L) {
+            val cached = runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
+            if (cached != null) {
+                return@withContext DrawableResult(
+                    drawable = BitmapDrawable(context.resources, cached),
+                    isSampled = true,
+                    dataSource = DataSource.DISK
+                )
+            }
+        }
+
+        // 1. Zero-network fast path when remote file is already saved locally!
         val savedLocal = RemoteSavedRegistry.resolveValidLocalFile(
             context,
             request.peer.id,
@@ -105,7 +125,13 @@ class RemoteMediaThumbnailFetcher(
                     }
                 }
             } else if (isVideo) {
-                val localVideoBmp = decodeLocalVideoFrame(savedLocal, targetPx)
+                VideoPlaybackCoordinator.waitUntilPlaybackIdle()
+                val localVideoBmp = MediaThumbnailFetcher.videoDecodeSemaphore.withPermit {
+                    VideoPlaybackCoordinator.waitUntilPlaybackIdle()
+                    decodeLocalVideoFrame(savedLocal, targetPx)?.also {
+                        persistBitmap(it, cacheFile, asPng = false)
+                    }
+                }
                 if (localVideoBmp != null) {
                     return@withContext DrawableResult(
                         drawable = BitmapDrawable(context.resources, localVideoBmp),
@@ -114,7 +140,7 @@ class RemoteMediaThumbnailFetcher(
                     )
                 }
             } else {
-                val localImgBmp = decodeSampledFile(savedLocal, targetPx, preserveAlpha = ext == "png" || ext == "webp")
+                val localImgBmp = decodeSampledFile(savedLocal, targetPx, preserveAlpha = preserveAlpha)
                 if (localImgBmp != null) {
                     return@withContext DrawableResult(
                         drawable = BitmapDrawable(context.resources, localImgBmp),
@@ -129,27 +155,11 @@ class RemoteMediaThumbnailFetcher(
             throw IOException("远端未保存 APK 不预拉取整包图标")
         }
 
-        val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
-        val preserveAlpha = ext == "png" || ext == "webp"
-        val cacheExt = if (preserveAlpha) "png" else "jpg"
-        val keyHash = sha1("${request.peer.id}|${request.remotePath}|${request.sizeBytes}|${request.lastModified}|$targetPx")
-        val cacheFile = File(cacheDir, "$keyHash.$cacheExt")
-
-        // 1. Persistent disk cache hit (~1 ms)
-        if (cacheFile.exists() && cacheFile.length() > 0L) {
-            val cached = runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
-            if (cached != null) {
-                return@withContext DrawableResult(
-                    drawable = BitmapDrawable(context.resources, cached),
-                    isSampled = true,
-                    dataSource = DataSource.DISK
-                )
-            }
-        }
-
         // 2a. Remote video thumbnail via unified localhost RemoteStreamProxyServer (all 4 protocols!)
         if (isVideo) {
+            VideoPlaybackCoordinator.waitUntilPlaybackIdle()
             val videoBmp = remoteVideoThumbSemaphore.withPermit {
+                VideoPlaybackCoordinator.waitUntilPlaybackIdle()
                 if (cacheFile.exists() && cacheFile.length() > 0L) {
                     return@withPermit runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
                 }

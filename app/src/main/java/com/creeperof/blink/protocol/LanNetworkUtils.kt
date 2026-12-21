@@ -31,8 +31,8 @@ data class LanInterfaceInfo(
  * Shared LAN interface selector, true subnet-mask broadcast/matching helper, persistent device ID
  * provider, and ConnectivityManager-backed physical LAN SocketFactory/ProxySelector.
  *
- * Ensures Wi-Fi / Ethernet LAN discovery, WebDAV/SFTP/SMB traffic, and clipboard sync stay
- * routed on the local physical LAN interface even when VPN or 4G/5G cellular is active.
+ * Ensures Wi-Fi / Ethernet LAN discovery, WebDAV/SFTP/SMB traffic, localhost streaming proxy, and
+ * clipboard sync stay routed directly without interference from VPN HTTP proxies or cellular data.
  */
 object LanNetworkUtils {
 
@@ -137,6 +137,14 @@ object LanNetworkUtils {
             bytes[i] = v.toByte()
         }
         return runCatching { InetAddress.getByAddress(bytes) as? Inet4Address }.getOrNull()
+    }
+
+    fun isLoopbackHost(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        val clean = host.trim().lowercase(Locale.ROOT)
+        if (clean == "localhost" || clean == "::1" || clean == "[::1]") return true
+        val ipv4 = parseIpv4Literal(clean) ?: return false
+        return (ipv4.address[0].toInt() and 0xFF) == 127
     }
 
     fun isPrivateLanHost(host: String?): Boolean {
@@ -293,8 +301,8 @@ object LanNetworkUtils {
 
     /**
      * Resolves the Android [Network] (Wi-Fi or Ethernet) that should route traffic to [host]
-     * when [host] is an RFC1918 private IPv4 address. Returns null for public hosts or when no
-     * Android Context is available (e.g. JVM unit tests).
+     * when [host] is an RFC1918 private IPv4 address. Returns null for loopback/public hosts or
+     * when no Android Context is available (e.g. JVM unit tests).
      */
     @Suppress("DEPRECATION")
     fun resolveLanNetworkForHost(host: String?): Network? {
@@ -336,7 +344,7 @@ object LanNetworkUtils {
     /**
      * Smart [SocketFactory] that routes private IPv4 connections over the matching Wi-Fi/Ethernet
      * [Network] (preventing Android from routing no-internet LAN Wi-Fi traffic out 4G/5G), while
-     * leaving public hosts on the system default [SocketFactory].
+     * leaving loopback & public hosts on the system default [SocketFactory].
      */
     val lanAwareSocketFactory: SocketFactory = object : SocketFactory() {
         override fun createSocket(): Socket = LanRoutingSocket()
@@ -363,13 +371,14 @@ object LanNetworkUtils {
     }
 
     /**
-     * Dynamic [ProxySelector] that forces [Proxy.NO_PROXY] for private RFC1918 LAN targets so
-     * system HTTP proxies or VPN rules cannot hijack local WebDAV connections.
+     * Dynamic [ProxySelector] that forces [Proxy.NO_PROXY] for loopback (`127.0.0.1` / `localhost`
+     * `RemoteStreamProxyServer`) and private RFC1918 LAN targets so system HTTP proxies or VPN
+     * rules never hijack local video streaming or WebDAV connections.
      */
     val lanAwareProxySelector: ProxySelector = object : ProxySelector() {
         override fun select(uri: URI?): MutableList<Proxy> {
             val host = uri?.host
-            if (isPrivateLanHost(host)) {
+            if (isLoopbackHost(host) || isPrivateLanHost(host)) {
                 return mutableListOf(Proxy.NO_PROXY)
             }
             return runCatching {

@@ -1,0 +1,316 @@
+package com.creeperof.blink.ui.viewer
+
+import android.content.Context
+import android.os.Handler
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
+import androidx.media3.extractor.ts.TsExtractor
+import com.creeperof.blink.protocol.BlinkWebDavClient
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
+import kotlinx.coroutines.delay
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Coordinates hardware MediaCodec & remote NAS bandwidth between active video playback and
+ * background folder thumbnail generation so thumbnail retrievers never starve ExoPlayer.
+ */
+object VideoPlaybackCoordinator {
+    private val activePlayers = AtomicInteger(0)
+
+    val isPlaybackActive: Boolean
+        get() = activePlayers.get() > 0
+
+    fun onPlayerOpened() {
+        activePlayers.incrementAndGet()
+    }
+
+    fun onPlayerClosed() {
+        activePlayers.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+    }
+
+    suspend fun waitUntilPlaybackIdle(maxWaitMs: Long = 15_000L) {
+        var waited = 0L
+        while (isPlaybackActive && waited < maxWaitMs) {
+            delay(250L)
+            waited += 250L
+        }
+    }
+}
+
+enum class PlayerDecodeMode(val badgeLabel: String, val hudDescription: String) {
+    HW_PLUS("硬解+", "硬解优先 + FFmpeg 软解兜底"),
+    SW_FFMPEG("软解", "FFmpeg 软解优先（高兼容模式）");
+
+    fun toggled(): PlayerDecodeMode = if (this == HW_PLUS) SW_FFMPEG else HW_PLUS
+}
+
+/**
+ * Hybrid Hardware + FFmpeg (`libavcodec` + `libswscale` + `libswresample`) RenderersFactory:
+ * - `HW_PLUS`: tries hardware MediaCodec first with `enableDecoderFallback = true`, Dolby Vision
+ *   -> HEVC base-layer fallback, and FFmpeg video/audio extension renderers (`MODE_ON`) covering
+ *   10-bit/4:2:2/4:4:4 H.264, HEVC, VP8/VP9, MPEG-1/2, AC3, E-AC3/Atmos, DTS/DTS-HD, TrueHD,
+ *   FLAC, ALAC, Opus, Vorbis, MP2, and G.711.
+ * - `SW_FFMPEG`: places `FfmpegVideoRenderer` & `FfmpegAudioRenderer` ahead of hardware MediaCodec
+ *   (`MODE_PREFER`) and prioritizes Google software `c2.android.*` codecs over vendor hardware
+ *   codecs for remaining formats (such as AV1 or MPEG-4 Part 2).
+ */
+@OptIn(UnstableApi::class)
+class BlinkMediaRenderersFactory(
+    context: Context,
+    private val decodeMode: PlayerDecodeMode
+) : DefaultRenderersFactory(context) {
+
+    init {
+        setEnableDecoderFallback(true)
+        setAllowedVideoJoiningTimeMs(5_000L)
+        setExtensionRendererMode(
+            if (decodeMode == PlayerDecodeMode.SW_FFMPEG) {
+                EXTENSION_RENDERER_MODE_PREFER
+            } else {
+                EXTENSION_RENDERER_MODE_ON
+            }
+        )
+        setMediaCodecSelector(buildMediaCodecSelector(decodeMode))
+    }
+
+    override fun buildVideoRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long,
+        out: ArrayList<Renderer>
+    ) {
+        super.buildVideoRenderers(
+            context,
+            extensionRendererMode,
+            mediaCodecSelector,
+            enableDecoderFallback,
+            eventHandler,
+            eventListener,
+            allowedVideoJoiningTimeMs,
+            out
+        )
+        if (extensionRendererMode == EXTENSION_RENDERER_MODE_OFF) return
+
+        var insertionIndex = out.size
+        if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER && insertionIndex > 0) {
+            insertionIndex--
+        }
+        runCatching {
+            val ffmpegVideo = FfmpegVideoRenderer(
+                allowedVideoJoiningTimeMs,
+                eventHandler,
+                eventListener,
+                MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY
+            )
+            out.add(insertionIndex, ffmpegVideo)
+        }
+    }
+
+    override fun buildAudioRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        audioSink: AudioSink,
+        eventHandler: Handler,
+        eventListener: AudioRendererEventListener,
+        out: ArrayList<Renderer>
+    ) {
+        super.buildAudioRenderers(
+            context,
+            extensionRendererMode,
+            mediaCodecSelector,
+            enableDecoderFallback,
+            audioSink,
+            eventHandler,
+            eventListener,
+            out
+        )
+        if (extensionRendererMode == EXTENSION_RENDERER_MODE_OFF) return
+
+        var insertionIndex = out.size
+        if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER && insertionIndex > 0) {
+            insertionIndex--
+        }
+        runCatching {
+            val ffmpegAudio = FfmpegAudioRenderer(eventHandler, eventListener, audioSink)
+            out.add(insertionIndex, ffmpegAudio)
+        }
+    }
+
+    companion object {
+        private fun buildMediaCodecSelector(mode: PlayerDecodeMode): MediaCodecSelector {
+            return MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                var decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                    mimeType,
+                    requiresSecureDecoder,
+                    requiresTunnelingDecoder
+                )
+                // Fallback Dolby Vision to HEVC (H.265) base-layer decoders on non-DV devices
+                if (decoders.isEmpty() && mimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)) {
+                    decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                        MimeTypes.VIDEO_H265,
+                        requiresSecureDecoder,
+                        requiresTunnelingDecoder
+                    )
+                }
+                if (mode == PlayerDecodeMode.SW_FFMPEG && decoders.size > 1) {
+                    decoders.sortedByDescending { info -> isGoogleSoftwareCodec(info) }
+                } else {
+                    decoders
+                }
+            }
+        }
+
+        private fun isGoogleSoftwareCodec(info: MediaCodecInfo): Boolean {
+            if (info.softwareOnly) return true
+            val name = info.name.lowercase(Locale.ROOT)
+            return name.startsWith("c2.android.") ||
+                name.startsWith("omx.google.") ||
+                name.contains(".sw.")
+        }
+    }
+}
+
+object BlinkVideoPlayerEngine {
+
+    private val AUTO_SW_FALLBACK_ERROR_CODES = setOf(
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+    )
+
+    fun shouldAutoFallbackToSoftware(currentMode: PlayerDecodeMode, errorCode: Int): Boolean {
+        return currentMode == PlayerDecodeMode.HW_PLUS && errorCode in AUTO_SW_FALLBACK_ERROR_CODES
+    }
+
+    fun formatPlaybackErrorMessage(
+        errorCode: Int,
+        errorCodeName: String,
+        causeMessage: String?,
+        decodeMode: PlayerDecodeMode
+    ): String {
+        val cleanDetail = causeMessage?.lineSequence()?.firstOrNull()?.trim()?.take(96).orEmpty()
+        val detailSuffix = if (cleanDetail.isNotEmpty()) "\n详情：$cleanDetail" else ""
+        return when (errorCode) {
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
+                "远端或本地视频读取失败（$errorCodeName）：请确认远端连接在线、账号权限有效且文件仍存在。$detailSuffix"
+
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                "网络流连接超时或中断（$errorCodeName）：请检查局域网 / 云端连接后重试。$detailSuffix"
+
+            in 2000..2999 ->
+                "视频数据读取中断（$errorCodeName）：存储或网络流无法继续读取。$detailSuffix"
+
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
+                "视频容器封装异常或文件未传输完整（$errorCodeName）。$detailSuffix"
+
+            else -> {
+                val modeTag = decodeMode.badgeLabel
+                "解码播放失败 [$modeTag]（$errorCodeName）：可尝试切换软/硬解或使用外部播放器打开。$detailSuffix"
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    fun createExoPlayer(
+        context: Context,
+        item: MediaViewerPayload,
+        decodeMode: PlayerDecodeMode
+    ): ExoPlayer {
+        val httpClient = if (item.allowSelfSigned || item.remotePeer?.allowSelfSigned == true) {
+            BlinkWebDavClient.sharedSelfSignedStreamingHttpClient
+        } else {
+            BlinkWebDavClient.sharedStreamingHttpClient
+        }
+        val okHttpFactory = OkHttpDataSource.Factory(httpClient)
+        if (!item.authHeader.isNullOrBlank()) {
+            okHttpFactory.setDefaultRequestProperties(mapOf("Authorization" to item.authHeader))
+        }
+        // DefaultDataSource wraps OkHttpDataSource so file://, content://, http://, and https://
+        // (including mixed local/remote playlists & local external subtitles) all work seamlessly.
+        val unifiedDataSourceFactory = DefaultDataSource.Factory(context, okHttpFactory)
+
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+            .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            )
+            .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(unifiedDataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(/* minimumLoadableRetryCount = */ 4))
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 50_000,
+                /* bufferForPlaybackMs = */ 1_200,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val trackSelector = DefaultTrackSelector(context).apply {
+            setParameters(
+                buildUponParameters()
+                    .setExceedVideoConstraintsIfNecessary(true)
+                    .setExceedRendererCapabilitiesIfNecessary(true)
+                    .setExceedAudioConstraintsIfNecessary(true)
+            )
+        }
+
+        val renderersFactory = BlinkMediaRenderersFactory(context, decodeMode)
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        return ExoPlayer.Builder(context, renderersFactory)
+            .setTrackSelector(trackSelector)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+    }
+}

@@ -11,7 +11,9 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -49,6 +51,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -73,6 +76,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -88,12 +92,8 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import com.creeperof.blink.protocol.BlinkWebDavClient
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import java.text.SimpleDateFormat
@@ -142,6 +142,9 @@ fun MxMediaPlayerView(
     val currentItem = playlist[currentIndex.coerceIn(0, playlist.lastIndex)]
     val mediaKey = currentItem.localFile?.absolutePath ?: currentItem.remoteUrl ?: currentItem.title
 
+    var decodeMode by remember(currentItem) { mutableStateOf(PlayerDecodeMode.HW_PLUS) }
+    var retryNonce by remember(currentItem) { mutableIntStateOf(0) }
+
     var controlsVisible by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(true) }
@@ -153,12 +156,19 @@ fun MxMediaPlayerView(
     var isTempBoost by remember { mutableStateOf(false) }
     var scaleMode by remember { mutableStateOf(MxScaleMode.FIT) }
     var isLandscape by remember { mutableStateOf(false) }
-    var errorText by remember(currentItem) { mutableStateOf<String?>(null) }
+    var errorText by remember(currentItem, decodeMode, retryNonce) { mutableStateOf<String?>(null) }
     var hudText by remember { mutableStateOf<String?>(null) }
     var hudType by remember { mutableStateOf(MxGestureKind.NONE) }
     var showTracksDialog by remember { mutableStateOf(false) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var clockText by remember { mutableStateOf(formatClockNow()) }
+
+    DisposableEffect(Unit) {
+        VideoPlaybackCoordinator.onPlayerOpened()
+        onDispose {
+            VideoPlaybackCoordinator.onPlayerClosed()
+        }
+    }
 
     DisposableEffect(activity) {
         val window = activity?.window
@@ -178,23 +188,10 @@ fun MxMediaPlayerView(
         }
     }
 
-    val exoPlayer = remember(currentItem) {
-        val builder = ExoPlayer.Builder(context)
-        if (currentItem.remoteUrl != null) {
-            val httpClient = if (currentItem.allowSelfSigned) {
-                BlinkWebDavClient.sharedSelfSignedHttpClient
-            } else {
-                BlinkWebDavClient.sharedLanHttpClient
-            }
-            val dataSourceFactory = OkHttpDataSource.Factory(httpClient)
-            if (!currentItem.authHeader.isNullOrBlank()) {
-                dataSourceFactory.setDefaultRequestProperties(
-                    mapOf("Authorization" to currentItem.authHeader)
-                )
-            }
-            builder.setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-        }
-        builder.build().apply {
+    val exoPlayer = remember(currentItem, decodeMode, retryNonce) {
+        errorText = null
+        isBuffering = true
+        BlinkVideoPlayerEngine.createExoPlayer(context, currentItem, decodeMode).apply {
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
@@ -204,14 +201,33 @@ fun MxMediaPlayerView(
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) {
                         durationMs = duration.coerceAtLeast(0L)
+                        errorText = null
                     }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (BlinkVideoPlayerEngine.shouldAutoFallbackToSoftware(decodeMode, error.errorCode)) {
+                        val resumePos = currentPosition.coerceAtLeast(positionMs)
+                        if (resumePos > 0L) {
+                            PlaybackPositionCache.positions[mediaKey] = resumePos
+                        }
+                        errorText = null
+                        isBuffering = true
+                        decodeMode = PlayerDecodeMode.SW_FFMPEG
+                        hudType = MxGestureKind.NONE
+                        hudText = "硬解受限，已自动切换 FFmpeg 软解"
+                        return
+                    }
                     isBuffering = false
-                    errorText = "播放失败（${error.errorCodeName}）：编码不受系统解码器支持或网络中断。"
+                    errorText = BlinkVideoPlayerEngine.formatPlaybackErrorMessage(
+                        errorCode = error.errorCode,
+                        errorCodeName = error.errorCodeName,
+                        causeMessage = error.cause?.message ?: error.message,
+                        decodeMode = decodeMode
+                    )
                 }
             })
+
             val uri = currentItem.localFile?.let { Uri.fromFile(it) } ?: Uri.parse(currentItem.remoteUrl)
             val mediaItemBuilder = MediaItem.Builder().setUri(uri)
             if (currentItem.externalSubtitles.isNotEmpty()) {
@@ -226,7 +242,7 @@ fun MxMediaPlayerView(
             }
             setMediaItem(mediaItemBuilder.build())
             val savedPos = PlaybackPositionCache.positions[mediaKey] ?: 0L
-            if (savedPos > 3_000L) seekTo(savedPos)
+            if (savedPos > 1_000L) seekTo(savedPos)
             playbackParameters = PlaybackParameters(speed)
             prepare()
             playWhenReady = true
@@ -237,9 +253,9 @@ fun MxMediaPlayerView(
         onDispose {
             val pos = exoPlayer.currentPosition
             val dur = exoPlayer.duration
-            if (dur > 0L && pos > 3_000L && pos < dur - 5_000L) {
+            if (dur > 0L && pos > 1_500L && pos < dur - 4_000L) {
                 PlaybackPositionCache.positions[mediaKey] = pos
-            } else if (dur > 0L && pos >= dur - 5_000L) {
+            } else if (dur > 0L && pos >= dur - 4_000L) {
                 PlaybackPositionCache.positions.remove(mediaKey)
             }
             exoPlayer.release()
@@ -267,7 +283,7 @@ fun MxMediaPlayerView(
 
     LaunchedEffect(hudText) {
         if (hudText != null && hudType == MxGestureKind.NONE) {
-            delay(1100L)
+            delay(1300L)
             hudText = null
         }
     }
@@ -525,6 +541,36 @@ fun MxMediaPlayerView(
                         fontSize = 11.sp
                     )
                 }
+
+                // MX-style 1-tap [硬解+] / [软解] decoder switch pill
+                val isSw = decodeMode == PlayerDecodeMode.SW_FFMPEG
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isSw) Color(0xFF0284C7).copy(alpha = 0.85f) else Color.White.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.42f)),
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            val resumePos = exoPlayer.currentPosition.coerceAtLeast(positionMs)
+                            if (resumePos > 0L) {
+                                PlaybackPositionCache.positions[mediaKey] = resumePos
+                            }
+                            val nextMode = decodeMode.toggled()
+                            decodeMode = nextMode
+                            hudType = MxGestureKind.NONE
+                            hudText = "已切换：${nextMode.hudDescription}"
+                        }
+                ) {
+                    Text(
+                        text = decodeMode.badgeLabel,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
                 IconButton(onClick = { showTracksDialog = true }) {
                     Icon(Icons.Rounded.Subtitles, contentDescription = "音轨与字幕", tint = Color.White)
                 }
@@ -670,8 +716,25 @@ fun MxMediaPlayerView(
                 Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TextButton(onClick = onBack) { Text("返回", color = Color.White) }
+                    OutlinedButton(
+                        onClick = {
+                            if (positionMs > 0L) {
+                                PlaybackPositionCache.positions[mediaKey] = positionMs
+                            }
+                            if (decodeMode == PlayerDecodeMode.HW_PLUS) {
+                                decodeMode = PlayerDecodeMode.SW_FFMPEG
+                            } else {
+                                retryNonce++
+                            }
+                        }
+                    ) {
+                        Text(
+                            if (decodeMode == PlayerDecodeMode.HW_PLUS) "切换 FFmpeg 软解重试" else "重新加载",
+                            color = Color.White
+                        )
+                    }
                     Button(onClick = { onOpenExternal(currentItem) }) {
-                        Text("用外部播放器打开")
+                        Text("外部播放器")
                     }
                 }
             }

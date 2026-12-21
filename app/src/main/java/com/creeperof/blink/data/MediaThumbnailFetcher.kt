@@ -20,15 +20,15 @@ import coil.fetch.Fetcher
 import coil.fetch.SourceResult
 import coil.request.Options
 import coil.size.pxOrElse
+import com.creeperof.blink.ui.viewer.VideoPlaybackCoordinator
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import okio.FileSystem
-import okio.Path.Companion.toOkioPath
 import okio.buffer
 import okio.source
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.coroutines.resume
@@ -38,10 +38,9 @@ import kotlin.coroutines.resume
  * 1. For MediaStore content://media/... thumbnails (images & videos) on Android 10+ (API 29+),
  *    hits Android's pre-generated system thumbnail cache via ContentResolver.loadThumbnail().
  * 2. For local video files (e.g. browsed via Main Storage), maintains a persistent JPEG disk
- *    cache under cacheDir/blink_video_thumbs and caps concurrent video frame decoding to 2
- *    permits so scrolling large 4K/HEVC video folders never saturates hardware decoders.
- * 3. Only intercepts thumbnail-sized requests (<= 640px) so full-screen viewing stays lossless,
- *    and always falls back to SourceResult if system thumbnail generation is unavailable.
+ *    cache under cacheDir/blink_video_thumbs, pauses while ExoPlayer is actively playing so
+ *    thumbnails never steal hardware MediaCodec decoders, and caps concurrent video frame
+ *    decoding to 2 permits without falling through to Coil's unbounded VideoFrameDecoder.
  */
 class MediaThumbnailFetcher(
     private val context: Context,
@@ -56,6 +55,10 @@ class MediaThumbnailFetcher(
 
         // 1. Fast path: Android 10+ system MediaStore thumbnail cache
         if (uri != null) {
+            val isMediaVideoUri = uri.toString().contains("/video/", ignoreCase = true)
+            if (isMediaVideoUri) {
+                VideoPlaybackCoordinator.waitUntilPlaybackIdle()
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val bitmap = loadSystemThumbnail(context, uri, targetW, targetH)
                 if (bitmap != null) {
@@ -66,7 +69,9 @@ class MediaThumbnailFetcher(
                     )
                 }
             }
-            // Safe fallback to Coil's built-in decoders (e.g. VideoFrameDecoder / BitmapFactoryDecoder)
+            if (isMediaVideoUri) {
+                throw IOException("系统视频缩略图不可用：$uri")
+            }
             val stream = checkNotNull(context.contentResolver.openInputStream(uri)) {
                 "Unable to open $uri"
             }
@@ -96,8 +101,9 @@ class MediaThumbnailFetcher(
                     )
                 }
             }
-            throw java.io.IOException("无法解析 APK 图标")
+            throw IOException("无法解析 APK 图标")
         }
+
         val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
         val key = videoCacheKey(targetFile.absolutePath, targetFile.lastModified(), maxOf(targetW, targetH))
         val cacheFile = File(cacheDir, "$key.jpg")
@@ -114,8 +120,12 @@ class MediaThumbnailFetcher(
             }
         }
 
+        // Yield hardware MediaCodec slots while ExoPlayer is actively opening/playing a video
+        VideoPlaybackCoordinator.waitUntilPlaybackIdle()
+
         // Disk cache miss: decode at most 2 videos concurrently & persist JPEG thumbnail
         val decoded = videoDecodeSemaphore.withPermit {
+            VideoPlaybackCoordinator.waitUntilPlaybackIdle()
             if (cacheFile.exists() && cacheFile.length() > 0L) {
                 runCatching { BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
             } else {
@@ -123,20 +133,11 @@ class MediaThumbnailFetcher(
                     persistThumbnail(bmp, cacheFile)
                 }
             }
-        }
+        } ?: throw IOException("无法提取视频缩略图：${targetFile.name}")
 
-        if (decoded != null) {
-            return DrawableResult(
-                drawable = BitmapDrawable(context.resources, decoded),
-                isSampled = true,
-                dataSource = DataSource.DISK
-            )
-        }
-
-        // Safe fallback to Coil's VideoFrameDecoder
-        return SourceResult(
-            source = ImageSource(targetFile.toOkioPath(), FileSystem.SYSTEM),
-            mimeType = null,
+        return DrawableResult(
+            drawable = BitmapDrawable(context.resources, decoded),
+            isSampled = true,
             dataSource = DataSource.DISK
         )
     }
@@ -228,7 +229,7 @@ class MediaThumbnailFetcher(
     companion object {
         const val MAX_THUMB_PX = 640
         private const val CACHE_DIR_NAME = "blink_video_thumbs"
-        private val videoDecodeSemaphore = Semaphore(permits = 2)
+        internal val videoDecodeSemaphore = Semaphore(permits = 2)
 
         fun isVideoFile(file: File): Boolean {
             val ext = file.name.substringAfterLast('.', "").lowercase(Locale.ROOT)

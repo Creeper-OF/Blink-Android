@@ -332,8 +332,24 @@ class BlinkWebDavClient(
         val sharedLanHttpClient: OkHttpClient by lazy { defaultHttpClient() }
         val sharedSelfSignedHttpClient: OkHttpClient by lazy { buildSelfSignedClient(sharedLanHttpClient) }
 
+        val sharedStreamingHttpClient: OkHttpClient by lazy {
+            sharedLanHttpClient.newBuilder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+        val sharedSelfSignedStreamingHttpClient: OkHttpClient by lazy {
+            buildSelfSignedClient(sharedStreamingHttpClient)
+        }
+
         fun httpClientForPeer(peer: LanPeer): OkHttpClient =
             if (peer.useHttps && peer.allowSelfSigned) sharedSelfSignedHttpClient else sharedLanHttpClient
+
+        fun streamingHttpClientForPeer(peer: LanPeer): OkHttpClient =
+            if (peer.useHttps && peer.allowSelfSigned) sharedSelfSignedStreamingHttpClient else sharedStreamingHttpClient
 
         fun joinRemotePath(parent: String, child: String): String {
             val base = WebDavXmlParser.normalizeDavPath(parent)

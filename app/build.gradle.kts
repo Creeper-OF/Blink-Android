@@ -12,8 +12,12 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 34
-        versionName = "0.9.3"
+        versionCode = 35
+        versionName = "0.9.4"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
 
         resourceConfigurations += listOf("zh", "en")
 
@@ -128,10 +132,16 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.coil-kt:coil-video:2.7.0")
 
-    // Media3 ExoPlayer for direct online streaming (HTTP Range / Basic Auth)
-    implementation("androidx.media3:media3-exoplayer:1.5.1")
-    implementation("androidx.media3:media3-ui:1.5.1")
-    implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
+    // Media3 ExoPlayer + prebuilt FFmpeg video/audio software decoders (H.264/HEVC/VP9/MPEG2/AC3/EAC3/DTS/TrueHD/ALAC/Opus)
+    val media3Version = "1.8.0"
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-extractor:$media3Version")
+    implementation("androidx.media3:media3-datasource:$media3Version")
+    implementation("androidx.media3:media3-ui:$media3Version")
+    implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
+    implementation("io.github.anilbeesetti:nextlib-media3ext:1.8.0-0.9.0") {
+        exclude(group = "org.jetbrains.kotlin")
+    }
 
     // Unit tests
     testImplementation("junit:junit:4.13.2")
