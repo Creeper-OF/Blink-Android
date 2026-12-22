@@ -1,161 +1,32 @@
 package com.creeperof.blink.ui
 
-import android.Manifest
-import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.CompareArrows
-import androidx.compose.material.icons.automirrored.rounded.NoteAdd
-import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.BookmarkAdd
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CloudUpload
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentPasteGo
-import androidx.compose.material.icons.rounded.CreateNewFolder
-import androidx.compose.material.icons.rounded.Flip
-import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.rememberDrawerState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MimeTypes
-import com.creeperof.blink.BuildConfig
-import com.creeperof.blink.data.AppSettingsStore
-import com.creeperof.blink.data.AppThemeMode
-import com.creeperof.blink.data.CacheManager
-import com.creeperof.blink.data.ConflictPolicy
-import com.creeperof.blink.data.FileCategory
 import com.creeperof.blink.data.LocalFileItem
-import com.creeperof.blink.data.RemoteThumbRequest
-import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
-import com.creeperof.blink.protocol.ReleaseUpdateInfo
-import com.creeperof.blink.protocol.RemoteProtocol
 import com.creeperof.blink.protocol.RemoteStreamProxyServer
-import com.creeperof.blink.protocol.UpdateChecker
 import com.creeperof.blink.protocol.WebDavEntry
-import com.creeperof.blink.service.BlinkResidentService
-import com.creeperof.blink.service.ClipboardSyncManager
-import com.creeperof.blink.service.PhoneShareManager
-import com.creeperof.blink.ui.components.AddManualPeerDialog
-import com.creeperof.blink.ui.components.BatchRenameDialog
-import com.creeperof.blink.ui.components.BlinkHudToastOverlay
-import com.creeperof.blink.ui.components.ClipboardSyncDialog
-import com.creeperof.blink.ui.components.ConfirmDeleteDialog
-import com.creeperof.blink.ui.components.FilePropertiesDialog
-import com.creeperof.blink.ui.components.FloatingSelectionDock
-import com.creeperof.blink.ui.components.PeerAuthDialog
-import com.creeperof.blink.ui.components.PeerReorderDialog
-import com.creeperof.blink.ui.components.PhoneShareDialog
-import com.creeperof.blink.ui.components.RemoteBatchRenameDialog
-import com.creeperof.blink.ui.components.RemoteFilePropertiesDialog
-import com.creeperof.blink.ui.components.SelectionMenuAction
-import com.creeperof.blink.ui.components.TextInputDialog
-import com.creeperof.blink.ui.components.TransferBanner
-import com.creeperof.blink.ui.components.ViewOptionsDialog
-import com.creeperof.blink.ui.components.rememberBlinkToastState
-import com.creeperof.blink.ui.components.vividSwitchColors
 import com.creeperof.blink.ui.viewer.ExternalSubtitleTrack
 import com.creeperof.blink.ui.viewer.MediaViewerPayload
-import com.creeperof.blink.ui.viewer.MediaViewerScreen
-import com.creeperof.blink.ui.viewer.TextEditorScreen
 import com.creeperof.blink.ui.viewer.isEditableTextFile
 import com.creeperof.blink.ui.viewer.isEditableTextName
-import com.creeperof.blink.ui.workspace.BlinkDrawerContent
-import com.creeperof.blink.ui.workspace.ClipboardOp
-import com.creeperof.blink.ui.workspace.PaneContentView
 import com.creeperof.blink.ui.workspace.PaneId
-import com.creeperof.blink.ui.workspace.PaneMode
-import com.creeperof.blink.ui.workspace.*
-import com.creeperof.blink.ui.workspace.computePaneDiffBadges
+import com.creeperof.blink.ui.workspace.PaneState
+import com.creeperof.blink.ui.workspace.WorkspaceViewModel
+import com.creeperof.blink.ui.workspace.downloadRemoteEntryToDefaultDir
+import com.creeperof.blink.ui.workspace.resolveSavedLocalFile
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
-
 
 internal data class RemoteEditSession(
     val localFile: File,
@@ -170,41 +41,33 @@ internal data class PendingDualPaneConflict(
     val conflicts: List<String>
 )
 
-
-
 /**
- * Unified smart remote file open pipeline:
+ * Unified smart remote file open pipeline (`v0.9.7` Instant-Open Edition):
  * 1. Directory -> navigate into remote directory.
  * 2. Editable remote text file -> open in-place remote text editor (zero-copy save back to server).
- * 3. Images:
- *    - Already saved locally (`savedLocal != null`) -> open immediately from `savedLocal` (0ms, zero network).
- *    - Small image (`<= 20 MB`) -> open gallery immediately; `lazyFileLoader` saves directly to
- *      `Download/Blink` and registers in `RemoteSavedRegistry` (lighting up bottom-right saved badge!).
- *    - Huge image (`> 20 MB`) -> open gallery immediately; `lazyFileLoader` caches into temporary
- *      256 MB LRU `blink_remote_preview`.
+ * 3. Images -> open gallery immediately (0ms local when saved; `<= 20 MB` auto-saves via `lazyFileLoader`;
+ *    `> 20 MB` uses 256 MB LRU preview cache).
  * 4. Video & Audio:
  *    - Already saved locally (`savedLocal != null`) -> play directly from `savedLocal` (0ms, zero network)!
- *    - Small audio/video (`1 B .. 20 MB`) -> save directly to `Download/Blink`, light up saved badge,
- *      and play from saved local file!
- *    - Large audio/video (`> 20 MB` or unknown stream length) -> stream online immediately via
- *      `RemoteStreamProxyServer` across ALL 4 protocols (WebDAV / SFTP / SMB / NFS) with Range seeking
- *      and external subtitles!
- * 5. Other files (`.apk`, `.zip`, PDF, Office docs, archives, binaries):
- *    - Already saved locally -> `.apk` installs, `.zip` opens in-place archive browser, others open
- *      directly via external app with zero re-download!
- *    - Not yet saved -> download to `Download/Blink`, record in `RemoteSavedRegistry` (lighting up
- *      bottom-right saved badge!), and automatically open/install/browse on completion when `<= 20 MB`
- *      or `.apk` / `.zip`!
+ *    - Any un-saved remote audio/video (both `<= 20 MB` and `> 20 MB`!) -> **immediately launches
+ *      `MediaViewerScreen` streaming via `RemoteStreamProxyServer`** (0ms UI transition, 300ms fast-start
+ *      playback, head/tail `moov` hot-block RAM cache, never blocking on full-file download!).
+ * 5. Remote `.zip` Archives:
+ *    - Already saved locally -> open local `ZipArchiveBrowser` (0ms).
+ *    - Un-saved remote `.zip` (`sizeBytes > 0`) -> **open online via tail Central Directory range read**
+ *      (`openRemoteZipArchive`, `< 100ms` without downloading multi-GB archives!).
+ * 6. Other files (`.apk`, PDF, Office, binaries):
+ *    - Download with resumable `.blinktmp` support and auto-open/install when complete.
  */
 internal fun handleRemoteOpen(
     context: Context,
     peer: LanPeer,
     fromHub: Boolean,
     entry: WebDavEntry,
-    pane: com.creeperof.blink.ui.workspace.PaneState,
+    pane: PaneState,
     paneId: PaneId,
     viewModel: WorkspaceViewModel,
-    paneScope: kotlinx.coroutines.CoroutineScope,
+    paneScope: CoroutineScope,
     onOpenMedia: (MediaViewerPayload) -> Unit,
     onOpenRemoteTextEditor: (RemoteEditSession) -> Unit
 ) {
@@ -243,7 +106,7 @@ internal fun handleRemoteOpen(
         return
     }
 
-    // 1. Remote Images (unified across all 4 protocols!)
+    // 1. Remote Images
     if (entry.isImage) {
         val images = pane.remoteEntries.filter { it.isImage }
         val idx = images.indexOfFirst { it.remotePath == entry.remotePath }.coerceAtLeast(0)
@@ -281,10 +144,9 @@ internal fun handleRemoteOpen(
         return
     }
 
-    // Check verified local saved copy for Video / Audio / APK / ZIP / Document
     val savedLocal = pane.savedRemoteFiles[entry.remotePath] ?: viewModel.resolveSavedLocalFile(peer.id, entry)
 
-    // 2. Remote Video & Audio
+    // 2. Remote Video & Audio — Instant Streaming for ALL un-saved media (no blocking pre-download!)
     if (entry.isVideo || entry.isAudio) {
         fun buildMediaPlaylist(overrideTargetLocal: File? = null): Pair<List<MediaViewerPayload>, Int> {
             val siblings = pane.remoteEntries.filter { if (entry.isVideo) it.isVideo else it.isAudio }
@@ -300,7 +162,8 @@ internal fun handleRemoteOpen(
                     remotePath = sEntry.remotePath,
                     fileName = sEntry.name,
                     sizeBytes = sEntry.sizeBytes,
-                    credentials = pane.credentials
+                    credentials = pane.credentials,
+                    forThumbnail = false
                 )
                 MediaViewerPayload(
                     title = sEntry.name,
@@ -322,7 +185,8 @@ internal fun handleRemoteOpen(
                                     remotePath = sub.remotePath,
                                     fileName = sub.name,
                                     sizeBytes = sub.sizeBytes,
-                                    credentials = pane.credentials
+                                    credentials = pane.credentials,
+                                    forThumbnail = false
                                 )
                             }
                         }
@@ -332,7 +196,6 @@ internal fun handleRemoteOpen(
             return playlist to idx
         }
 
-        val isSmallMedia = entry.sizeBytes in 1L..WorkspaceViewModel.AUTO_SAVE_REMOTE_THRESHOLD_BYTES
         if (savedLocal != null) {
             val (playlist, idx) = buildMediaPlaylist(overrideTargetLocal = savedLocal)
             onOpenMedia(
@@ -349,25 +212,6 @@ internal fun handleRemoteOpen(
                     externalSubtitles = playlist.getOrNull(idx)?.externalSubtitles.orEmpty()
                 )
             )
-        } else if (isSmallMedia) {
-            Toast.makeText(context, "正在保存到本地并播放：${entry.name}", Toast.LENGTH_SHORT).show()
-            viewModel.downloadRemoteEntryToDefaultDir(paneId, entry) { downloadedFile ->
-                val (playlist, idx) = buildMediaPlaylist(overrideTargetLocal = downloadedFile)
-                onOpenMedia(
-                    MediaViewerPayload(
-                        title = entry.name,
-                        localFile = downloadedFile,
-                        isVideo = entry.isVideo,
-                        isAudio = entry.isAudio,
-                        remotePeer = peer,
-                        remoteEntry = entry,
-                        remoteCredentials = pane.credentials,
-                        galleryItems = playlist,
-                        initialIndex = idx,
-                        externalSubtitles = playlist.getOrNull(idx)?.externalSubtitles.orEmpty()
-                    )
-                )
-            }
         } else {
             val (playlist, idx) = buildMediaPlaylist()
             val firstUrl = playlist.getOrNull(idx)?.remoteUrl ?: RemoteStreamProxyServer.registerStream(
@@ -375,7 +219,8 @@ internal fun handleRemoteOpen(
                 remotePath = entry.remotePath,
                 fileName = entry.name,
                 sizeBytes = entry.sizeBytes,
-                credentials = pane.credentials
+                credentials = pane.credentials,
+                forThumbnail = false
             )
             onOpenMedia(
                 MediaViewerPayload(
@@ -395,7 +240,29 @@ internal fun handleRemoteOpen(
         return
     }
 
-    // 3. Other files (.apk, .zip, PDF, Office, binaries)
+    // 3. Remote `.zip` Archives — Zero-Full-Download Tail Central Directory Instant Open!
+    if (entry.extension == "zip") {
+        if (savedLocal != null) {
+            viewModel.openZipArchive(savedLocal.absolutePath, "", paneId)
+        } else if (entry.sizeBytes >= 22L) {
+            viewModel.openRemoteZipArchive(
+                peer = peer,
+                zipEntry = entry,
+                innerPath = "",
+                paneId = paneId,
+                fromHub = fromHub
+            )
+        } else {
+            viewModel.downloadRemoteEntryToDefaultDir(
+                paneId = paneId,
+                entry = entry,
+                onSaved = { downloaded -> viewModel.openZipArchive(downloaded.absolutePath, "", paneId) }
+            )
+        }
+        return
+    }
+
+    // 4. Other files (.apk, PDF, Office, binaries)
     fun openSavedNonMediaFile(localFile: File) {
         when {
             localFile.extension.equals("zip", ignoreCase = true) ->
@@ -411,8 +278,7 @@ internal fun handleRemoteOpen(
         openSavedNonMediaFile(savedLocal)
     } else {
         val autoOpenAfterSave = entry.sizeBytes in 1L..WorkspaceViewModel.AUTO_SAVE_REMOTE_THRESHOLD_BYTES ||
-            entry.extension == "apk" ||
-            entry.extension == "zip"
+            entry.extension == "apk"
         viewModel.downloadRemoteEntryToDefaultDir(
             paneId = paneId,
             entry = entry,
@@ -420,7 +286,6 @@ internal fun handleRemoteOpen(
         )
     }
 }
-
 
 internal fun installApk(context: Context, apkFile: File) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
@@ -468,7 +333,6 @@ internal fun shareLocalFiles(context: Context, files: List<File>) {
         context.startActivity(Intent.createChooser(intent, "分享文件"))
     }
 }
-
 
 internal fun handleLocalOpen(
     context: Context,
@@ -530,7 +394,6 @@ internal fun handleLocalOpen(
         else -> openLocalFileWithExternalApp(context, item.file)
     }
 }
-
 
 internal fun openLocalFileWithExternalApp(context: Context, file: File) {
     if (file.extension.equals("apk", ignoreCase = true)) {

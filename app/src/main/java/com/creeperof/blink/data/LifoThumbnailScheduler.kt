@@ -8,10 +8,8 @@ import kotlin.coroutines.resume
 
 /**
  * LIFO (Last-In-First-Out) cancellable permit scheduler for remote & video thumbnail pipelines:
- * - Standard `Semaphore` is FIFO, so scrolling rapidly down a 500-photo NAS folder forces currently
- *   visible items at the bottom to wait behind dozens of earlier requests!
- * - `LifoPermitScheduler` always wakes the **most recently visible** (`removeLast()`) request next,
- *   and immediately purges scrolled-off cancelled waiters in-place without wasting a single permit.
+ * - Always wakes the **most recently visible** (`removeLast()`) request next, and immediately
+ *   purges scrolled-off cancelled waiters in-place without wasting a single permit.
  */
 class LifoPermitScheduler(private val maxPermits: Int) {
     init {
@@ -62,7 +60,6 @@ class LifoPermitScheduler(private val maxPermits: Int) {
                     activePermits = (activePermits - 1).coerceAtLeast(0)
                     null
                 } else {
-                    // LIFO: wake the newest visible viewport item first!
                     waiters.removeLast()
                 }
             }
@@ -71,7 +68,6 @@ class LifoPermitScheduler(private val maxPermits: Int) {
                 nextToWake.resume(Unit)
                 return
             }
-            // If `nextToWake` was concurrently cancelled right before resume, loop to pick the next LIFO waiter
         }
     }
 
@@ -80,14 +76,13 @@ class LifoPermitScheduler(private val maxPermits: Int) {
 }
 
 /**
- * Lightweight scroll-velocity fling coordinator:
- * While the user is actively flinging a list/grid at high speed, newly composed items stay on screen
- * for only 1–2 frames before being disposed. Waiting ~65ms during active flings lets Compose cancel
- * transient items BEFORE they ever hit the network or spin up video decoders, while disk-cached
- * thumbnails still render immediately in 0ms!
+ * Fling-only scroll velocity coordinator (`v0.9.7` zero-latency normal scroll):
+ * - Normal / slow finger scrolling has **0ms artificial delay** so thumbnails start loading on frame 0!
+ * - Only when high-velocity inertial flinging occurs (`notifyFastScrollTick`) do transient rows wait
+ *   a tight `55ms` quiet window so Compose cancels off-screen rows before touching the network.
  */
 object ThumbnailScrollCoordinator {
-    private const val FLING_QUIET_WINDOW_MS = 95L
+    internal const val FLING_QUIET_WINDOW_MS = 55L
     private val lastFastScrollTickMs = AtomicLong(0L)
 
     fun notifyFastScrollTick(nowMs: Long = System.currentTimeMillis()) {
@@ -96,11 +91,11 @@ object ThumbnailScrollCoordinator {
 
     suspend fun awaitScrollSettled() {
         var guard = 0
-        while (guard < 8) {
+        while (guard < 6) {
             val elapsed = System.currentTimeMillis() - lastFastScrollTickMs.get()
             if (elapsed >= FLING_QUIET_WINDOW_MS) return
             guard++
-            delay((FLING_QUIET_WINDOW_MS - elapsed).coerceIn(25L, 70L))
+            delay((FLING_QUIET_WINDOW_MS - elapsed).coerceIn(18L, 50L))
         }
     }
 }
@@ -113,14 +108,12 @@ object EmbeddedAudioCoverExtractor {
 
     fun extractCoverImageBytes(headBytes: ByteArray): ByteArray? {
         if (headBytes.size < 16) return null
-        // 1. ID3v2 header ("ID3")
         if (headBytes[0] == 'I'.code.toByte() &&
             headBytes[1] == 'D'.code.toByte() &&
             headBytes[2] == '3'.code.toByte()
         ) {
             return extractId3v2Apic(headBytes)
         }
-        // 2. Native FLAC stream ("fLaC")
         if (headBytes[0] == 'f'.code.toByte() &&
             headBytes[1] == 'L'.code.toByte() &&
             headBytes[2] == 'a'.code.toByte() &&
@@ -133,14 +126,13 @@ object EmbeddedAudioCoverExtractor {
 
     private fun extractId3v2Apic(buf: ByteArray): ByteArray? {
         if (buf.size < 14) return null
-        val version = buf[3].toInt() and 0xFF // 3 = ID3v2.3, 4 = ID3v2.4
+        val version = buf[3].toInt() and 0xFF
         if (version != 3 && version != 4) return null
         val flags = buf[5].toInt() and 0xFF
         val tagSize = readSynchsafeInt(buf, 6)
         val limit = minOf(buf.size, 10 + tagSize)
         var pos = 10
 
-        // Skip optional extended header
         if ((flags and 0x40) != 0) {
             if (pos + 4 > limit) return null
             val extSize = if (version == 4) readSynchsafeInt(buf, pos) else readBigEndianInt(buf, pos)
@@ -149,7 +141,7 @@ object EmbeddedAudioCoverExtractor {
 
         while (pos + 10 <= limit) {
             val id0 = buf[pos].toInt() and 0xFF
-            if (id0 == 0) break // Padding reached
+            if (id0 == 0) break
             val frameId = String(buf, pos, 4, Charsets.ISO_8859_1)
             val frameSize = if (version == 4) readSynchsafeInt(buf, pos + 4) else readBigEndianInt(buf, pos + 4)
             val frameFlags2 = buf[pos + 9].toInt() and 0xFF
@@ -158,7 +150,6 @@ object EmbeddedAudioCoverExtractor {
 
             if (frameId == "APIC") {
                 val frameEnd = minOf(limit, pos + frameSize)
-                // If unsynchronisation or data-length indicator is set on ID3v2.4 frame, skip 4-byte len if present
                 var dataStart = pos
                 if (version == 4 && (frameFlags2 and 0x01) != 0) {
                     dataStart += 4
@@ -175,14 +166,12 @@ object EmbeddedAudioCoverExtractor {
         if (start + 4 >= end) return null
         val encoding = buf[start].toInt() and 0xFF
         var p = start + 1
-        // Null-terminated ASCII MIME type
         while (p < end && buf[p].toInt() != 0) p++
-        p++ // skip MIME NUL
+        p++
         if (p >= end) return null
-        p++ // skip picture type byte (1 byte)
+        p++
         if (p >= end) return null
 
-        // Skip description string terminated according to text encoding (0/3 = single NUL, 1/2 = UTF-16 double NUL)
         if (encoding == 1 || encoding == 2) {
             while (p + 1 < end) {
                 if (buf[p].toInt() == 0 && buf[p + 1].toInt() == 0) {
@@ -195,7 +184,6 @@ object EmbeddedAudioCoverExtractor {
             while (p < end && buf[p].toInt() != 0) p++
             p++
         }
-        // Fallback magic-byte scan in case a non-compliant tag omitted description NUL accurately
         val imgStart = locateImageMagic(buf, p.coerceAtLeast(start + 2), end) ?: p
         if (imgStart >= end || end - imgStart < 32) return null
         return buf.copyOfRange(imgStart, end)
@@ -215,14 +203,13 @@ object EmbeddedAudioCoverExtractor {
 
             if (blockType == 6) {
                 val blockEnd = minOf(buf.size, pos + blockLen)
-                var p = pos + 4 // skip picture type (uint32)
+                var p = pos + 4
                 if (p + 4 > blockEnd) return null
                 val mimeLen = readBigEndianInt(buf, p)
                 p += 4 + mimeLen
                 if (p + 4 > blockEnd) return null
                 val descLen = readBigEndianInt(buf, p)
                 p += 4 + descLen
-                // Skip width, height, color depth, colors used (4 * 4 = 16 bytes)
                 p += 16
                 if (p + 4 > blockEnd) return null
                 val dataLen = readBigEndianInt(buf, p)
@@ -244,9 +231,7 @@ object EmbeddedAudioCoverExtractor {
             val b0 = buf[i].toInt() and 0xFF
             val b1 = buf[i + 1].toInt() and 0xFF
             val b2 = buf[i + 2].toInt() and 0xFF
-            // JPEG SOI: FF D8 FF
             if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return i
-            // PNG Signature: 89 50 4E 47
             if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && (buf[i + 3].toInt() and 0xFF) == 0x47) return i
         }
         return null

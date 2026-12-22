@@ -12,8 +12,8 @@ android {
         applicationId = "com.creeperof.blink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "0.9.6"
+        versionCode = 38
+        versionName = "0.9.7"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

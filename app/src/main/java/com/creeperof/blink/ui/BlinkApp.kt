@@ -408,6 +408,7 @@ fun BlinkApp(
                                 if (activePaneState.mode is PaneMode.LocalDir ||
                                     activePaneState.mode is PaneMode.LocalCategory ||
                                     activePaneState.mode is PaneMode.LocalZip ||
+                                    activePaneState.mode is PaneMode.RemoteZip ||
                                     activePaneState.mode is PaneMode.RemoteDir
                                 ) {
                                     IconButton(onClick = {
@@ -558,10 +559,7 @@ fun BlinkApp(
                 },
                 floatingActionButton = {
                     val remoteMode = activePaneState.mode as? PaneMode.RemoteDir
-                    val canUploadHere = remoteMode != null &&
-                        (remoteMode.peer.protocol != RemoteProtocol.WEBDAV ||
-                            remoteMode.peer.basePath.isNotBlank() ||
-                            remoteMode.remotePath != "/")
+                    val canUploadHere = remoteMode != null && !remoteMode.peer.isVirtualShareRoot(remoteMode.remotePath)
                     if (!state.isDualPane && canUploadHere && !activePaneState.isSelectionMode && state.clipboard == null) {
                         FloatingActionButton(onClick = { uploadPicker.launch(arrayOf("*/*")) }) {
                             Icon(Icons.Rounded.CloudUpload, contentDescription = "上传本地文件")
@@ -814,11 +812,12 @@ fun BlinkApp(
                         isSelectionMode = activePaneState.isSelectionMode,
                         selectedCount = activePaneState.selectedKeys.size,
                         isDualPane = state.isDualPane,
-                        isZipMode = activePaneState.mode is PaneMode.LocalZip,
+                        isZipMode = activePaneState.mode is PaneMode.LocalZip || activePaneState.mode is PaneMode.RemoteZip,
                         canCopyOrMove = state.isDualPane ||
                             activePaneState.mode is PaneMode.LocalDir ||
                             activePaneState.mode is PaneMode.LocalCategory ||
                             activePaneState.mode is PaneMode.LocalZip ||
+                            activePaneState.mode is PaneMode.RemoteZip ||
                             activePaneState.mode is PaneMode.RemoteDir,
                         onCopy = {
                             if (state.isDualPane) triggerDualPaneTransfer(false)
@@ -902,9 +901,12 @@ fun BlinkApp(
     }
     if (authPaneId != null) {
         val authPane = state.pane(authPaneId)
-        val peerName = (authPane.mode as? PaneMode.RemoteDir)?.peer?.deviceName ?: "远端存储"
+        val authPeer = (authPane.mode as? PaneMode.RemoteDir)?.peer
+            ?: (authPane.mode as? PaneMode.RemoteZip)?.peer
+        val peerName = authPeer?.deviceName ?: "远端存储"
         PeerAuthDialog(
             peerName = peerName,
+            protocol = authPeer?.protocol ?: RemoteProtocol.WEBDAV,
             initialCredentials = authPane.credentials,
             onDismiss = { viewModel.dismissAuth(authPaneId) },
             onConfirm = { creds -> viewModel.submitCredentials(authPaneId, creds) }
@@ -1349,31 +1351,63 @@ private fun PaneSlot(
             if (pane.isSelectionMode) {
                 viewModel.toggleSelection(paneId, entry.entryPath)
             } else {
-                val zipMode = pane.mode as? PaneMode.LocalZip ?: return@PaneContentView
-                if (entry.isDirectory) {
-                    viewModel.openZipArchive(zipMode.zipPath, entry.entryPath, paneId)
-                } else {
-                    paneScope.launch {
-                        val res = viewModel.extractZipEntryToCache(zipMode.zipPath, entry)
-                        res.fold(
-                            onSuccess = { extracted ->
-                                when {
-                                    extracted.extension.equals("apk", ignoreCase = true) -> installApk(context, extracted)
-                                    isEditableTextFile(extracted) -> onOpenTextEditor(extracted)
-                                    entry.isImage || entry.isVideo || entry.isAudio -> onOpenMedia(
-                                        MediaViewerPayload(
-                                            title = entry.name,
-                                            localFile = extracted,
-                                            isVideo = entry.isVideo,
-                                            isAudio = entry.isAudio
-                                        )
-                                    )
-                                    else -> openLocalFileWithExternalApp(context, extracted)
-                                }
-                            },
-                            onFailure = { err -> Toast.makeText(context, "提取预览失败：${err.message}", Toast.LENGTH_SHORT).show() }
-                        )
+                when (val zm = pane.mode) {
+                    is PaneMode.LocalZip -> {
+                        if (entry.isDirectory) {
+                            viewModel.openZipArchive(zm.zipPath, entry.entryPath, paneId)
+                        } else {
+                            paneScope.launch {
+                                val res = viewModel.extractZipEntryToCache(zm.zipPath, entry)
+                                res.fold(
+                                    onSuccess = { extracted ->
+                                        when {
+                                            extracted.extension.equals("apk", ignoreCase = true) -> installApk(context, extracted)
+                                            isEditableTextFile(extracted) -> onOpenTextEditor(extracted)
+                                            entry.isImage || entry.isVideo || entry.isAudio -> onOpenMedia(
+                                                MediaViewerPayload(
+                                                    title = entry.name,
+                                                    localFile = extracted,
+                                                    isVideo = entry.isVideo,
+                                                    isAudio = entry.isAudio
+                                                )
+                                            )
+                                            else -> openLocalFileWithExternalApp(context, extracted)
+                                        }
+                                    },
+                                    onFailure = { err -> Toast.makeText(context, "提取预览失败：${err.message}", Toast.LENGTH_SHORT).show() }
+                                )
+                            }
+                        }
                     }
+                    is PaneMode.RemoteZip -> {
+                        if (entry.isDirectory) {
+                            viewModel.openRemoteZipArchive(zm.peer, zm.zipEntry, entry.entryPath, paneId, fromHub = zm.fromHub)
+                        } else {
+                            paneScope.launch {
+                                Toast.makeText(context, "正在按需提取：${entry.name}…", Toast.LENGTH_SHORT).show()
+                                val res = viewModel.extractRemoteZipEntryToCache(zm.peer, zm.zipEntry, pane.credentials, entry)
+                                res.fold(
+                                    onSuccess = { extracted ->
+                                        when {
+                                            extracted.extension.equals("apk", ignoreCase = true) -> installApk(context, extracted)
+                                            isEditableTextFile(extracted) -> onOpenTextEditor(extracted)
+                                            entry.isImage || entry.isVideo || entry.isAudio -> onOpenMedia(
+                                                MediaViewerPayload(
+                                                    title = entry.name,
+                                                    localFile = extracted,
+                                                    isVideo = entry.isVideo,
+                                                    isAudio = entry.isAudio
+                                                )
+                                            )
+                                            else -> openLocalFileWithExternalApp(context, extracted)
+                                        }
+                                    },
+                                    onFailure = { err -> Toast.makeText(context, "在线提取失败：${err.message}", Toast.LENGTH_SHORT).show() }
+                                )
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
             }
         },

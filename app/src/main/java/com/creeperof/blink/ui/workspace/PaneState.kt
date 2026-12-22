@@ -30,6 +30,12 @@ sealed interface PaneMode {
     data class LocalDir(val path: String) : PaneMode
     data class LocalCategory(val category: FileCategory) : PaneMode
     data class LocalZip(val zipPath: String, val innerPath: String = "") : PaneMode
+    data class RemoteZip(
+        val peer: LanPeer,
+        val zipEntry: WebDavEntry,
+        val innerPath: String = "",
+        val fromHub: Boolean = false
+    ) : PaneMode
     data object RemoteHub : PaneMode
     data class RemoteDir(val peer: LanPeer, val remotePath: String, val fromHub: Boolean = false) : PaneMode
     data object CloudPlaceholder : PaneMode
@@ -47,20 +53,23 @@ data class PendingClipboard(
     val remoteEntries: List<WebDavEntry> = emptyList(),
     val remoteCredentials: PeerCredentials? = null,
     val zipSourcePath: String? = null,
+    val remoteZipEntry: WebDavEntry? = null,
     val zipEntryPaths: Set<String> = emptySet()
 ) {
-    val isRemote: Boolean get() = remotePeer != null && remoteEntries.isNotEmpty()
-    val isZip: Boolean get() = !zipSourcePath.isNullOrBlank() && zipEntryPaths.isNotEmpty()
+    val isRemoteZip: Boolean get() = remotePeer != null && remoteZipEntry != null && zipEntryPaths.isNotEmpty()
+    val isZip: Boolean get() = (!zipSourcePath.isNullOrBlank() || isRemoteZip) && zipEntryPaths.isNotEmpty()
+    val isRemote: Boolean get() = !isRemoteZip && remotePeer != null && remoteEntries.isNotEmpty()
     val itemCount: Int
         get() = when {
-            isRemote -> remoteEntries.size
             isZip -> zipEntryPaths.size
+            isRemote -> remoteEntries.size
             else -> files.size
         }
     val summaryLabel: String
         get() = when {
-            isRemote -> "远端(${remotePeer?.deviceName ?: "远端"}) ${remoteEntries.size} 项"
+            isRemoteZip -> "远端压缩包内 ${zipEntryPaths.size} 项"
             isZip -> "压缩包内 ${zipEntryPaths.size} 项"
+            isRemote -> "远端(${remotePeer?.deviceName ?: "远端"}) ${remoteEntries.size} 项"
             else -> "${files.size} 项"
         }
 }
@@ -134,20 +143,20 @@ val BUILTIN_CLOUD_PRESETS: List<CloudServicePreset> = listOf(
     CloudServicePreset(
         id = "nas_smb",
         title = "飞牛 fnOS / 极空间 / 绿联 / Windows 共享 (SMB)",
-        subtitle = "SMB2/3 端口 445 · 高速局域网直连流媒体",
+        subtitle = "SMB2/3 端口 445 · 免填路径自动枚举全部共享 · 高速流媒体",
         seedPeer = LanPeer(
             deviceName = "家庭 NAS (SMB)",
             ip = "192.168.1.",
             port = 445,
             isManual = true,
             protocol = RemoteProtocol.SMB,
-            basePath = "Public"
+            basePath = ""
         )
     ),
     CloudServicePreset(
         id = "linux_sftp",
         title = "Linux 服务器 / 软路由 / VPS (SFTP)",
-        subtitle = "SSH/SFTP 端口 22 · 免配置直连",
+        subtitle = "SSH/SFTP 端口 22 · 支持密码与 SSH 私钥 (.pem / Ed25519 / RSA)",
         seedPeer = LanPeer(
             deviceName = "Linux SFTP",
             ip = "192.168.1.",
@@ -203,6 +212,10 @@ data class PaneState(
             is PaneMode.LocalZip -> {
                 val zipName = File(m.zipPath).name
                 if (m.innerPath.isBlank()) "ZIP · $zipName" else "$zipName · /${m.innerPath}"
+            }
+            is PaneMode.RemoteZip -> {
+                val zipName = m.zipEntry.name
+                if (m.innerPath.isBlank()) "远端 ZIP · $zipName" else "$zipName · /${m.innerPath}"
             }
             PaneMode.RemoteHub -> "远端存储"
             is PaneMode.RemoteDir -> "${m.peer.deviceName} · ${m.remotePath}"

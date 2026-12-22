@@ -103,21 +103,27 @@ class SavedPeerStore(context: Context) {
     }
 
     fun getCredentials(peerId: String): PeerCredentials? {
-        val raw = prefs.getString("$KEY_CRED_PREFIX$peerId", null) ?: return null
-        return runCatching {
-            val obj = JSONObject(raw)
-            PeerCredentials(
-                username = obj.optString("username", "blink"),
-                password = obj.optString("password", "")
-            )
-        }.getOrNull()
+        val prefKey = "$KEY_CRED_PREFIX$peerId"
+        val stored = prefs.getString(prefKey, null) ?: return null
+        val wasEncrypted = CredentialVault.isEncryptedPayload(stored)
+        val plainJson = if (wasEncrypted) {
+            CredentialVault.decrypt(stored) ?: return null
+        } else {
+            stored
+        }
+        val parsed = parseCredentialsJson(plainJson) ?: return null
+        if (!wasEncrypted) {
+            runCatching {
+                prefs.edit().putString(prefKey, CredentialVault.encrypt(plainJson)).apply()
+            }
+        }
+        return parsed
     }
 
     fun saveCredentials(peerId: String, credentials: PeerCredentials) {
-        val obj = JSONObject()
-            .put("username", credentials.username)
-            .put("password", credentials.password)
-        prefs.edit().putString("$KEY_CRED_PREFIX$peerId", obj.toString()).apply()
+        val plainJson = serializeCredentialsJson(credentials)
+        val encrypted = runCatching { CredentialVault.encrypt(plainJson) }.getOrDefault(plainJson)
+        prefs.edit().putString("$KEY_CRED_PREFIX$peerId", encrypted).apply()
     }
 
     fun removeCredentials(peerId: String) {
@@ -159,6 +165,131 @@ class SavedPeerStore(context: Context) {
         private const val KEY_LEGACY_MANUAL_PEERS = "manual_peers"
         private const val KEY_CRED_PREFIX = "cred_"
 
+        /**
+         * Pure-Kotlin RFC 8259 JSON serializer & parser for [PeerCredentials] (100% compatible
+         * with legacy `org.json.JSONObject` credential payloads while working identically in
+         * pure-JVM unit tests without `android.jar` stub nulls).
+         */
+        internal fun serializeCredentialsJson(credentials: PeerCredentials): String {
+            return buildString(128 + credentials.privateKeyPem.length) {
+                append('{')
+                append("\"username\":").append(encodeJsonString(credentials.username)).append(',')
+                append("\"password\":").append(encodeJsonString(credentials.password)).append(',')
+                append("\"privateKeyPem\":").append(encodeJsonString(credentials.privateKeyPem)).append(',')
+                append("\"privateKeyPassphrase\":").append(encodeJsonString(credentials.privateKeyPassphrase))
+                append('}')
+            }
+        }
+
+        internal fun parseCredentialsJson(plainJson: String): PeerCredentials? {
+            val trimmed = plainJson.trim()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+            val fields = parseFlatJsonStringObject(trimmed) ?: return null
+            return PeerCredentials(
+                username = fields["username"] ?: "blink",
+                password = fields["password"] ?: "",
+                privateKeyPem = fields["privateKeyPem"] ?: "",
+                privateKeyPassphrase = fields["privateKeyPassphrase"] ?: ""
+            )
+        }
+
+        private fun encodeJsonString(value: String): String = buildString(value.length + 8) {
+            append('"')
+            for (ch in value) {
+                when (ch) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        append("\\u%04x".format(ch.code))
+                    } else {
+                        append(ch)
+                    }
+                }
+            }
+            append('"')
+        }
+
+        private fun parseFlatJsonStringObject(json: String): Map<String, String>? {
+            val map = HashMap<String, String>(4)
+            var idx = 0
+            val n = json.length
+
+            fun skipWs() {
+                while (idx < n && json[idx].isWhitespace()) idx++
+            }
+
+            fun readQuotedString(): String? {
+                skipWs()
+                if (idx >= n || json[idx] != '"') return null
+                idx++ // skip opening '"'
+                val sb = StringBuilder()
+                while (idx < n) {
+                    val c = json[idx++]
+                    if (c == '"') return sb.toString()
+                    if (c == '\\') {
+                        if (idx >= n) return null
+                        when (val esc = json[idx++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            '/' -> sb.append('/')
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (idx + 4 > n) return null
+                                val code = json.substring(idx, idx + 4).toIntOrNull(16) ?: return null
+                                sb.append(code.toChar())
+                                idx += 4
+                            }
+                            else -> sb.append(esc)
+                        }
+                    } else {
+                        sb.append(c)
+                    }
+                }
+                return null
+            }
+
+            skipWs()
+            if (idx >= n || json[idx] != '{') return null
+            idx++
+            skipWs()
+            if (idx < n && json[idx] == '}') return map
+
+            while (idx < n) {
+                val key = readQuotedString() ?: return null
+                skipWs()
+                if (idx >= n || json[idx] != ':') return null
+                idx++
+                skipWs()
+                if (idx < n && json[idx] == '"') {
+                    val value = readQuotedString() ?: return null
+                    map[key] = value
+                } else {
+                    // Skip non-string primitive (e.g. null / boolean / number) gracefully
+                    val start = idx
+                    while (idx < n && json[idx] != ',' && json[idx] != '}') idx++
+                    val literal = json.substring(start, idx).trim()
+                    if (literal != "null") map[key] = literal
+                }
+                skipWs()
+                if (idx >= n) return null
+                when (json[idx]) {
+                    ',' -> idx++
+                    '}' -> return map
+                    else -> return null
+                }
+            }
+            return null
+        }
+
         fun insertWithPriority(existing: List<LanPeer>, incoming: LanPeer): List<LanPeer> {
             val list = existing.filterNot { it.id == incoming.id }.toMutableList()
             if (incoming.isManual) {
@@ -170,11 +301,6 @@ class SavedPeerStore(context: Context) {
             return list
         }
 
-        /**
-         * Pure DHCP migration helper: matches discovered peers by non-empty [LanPeer.deviceId]
-         * and identical [LanPeer.protocol]. When IP, port, or requireAuth changed, updates the
-         * saved peer in-place and returns `(updatedPeers, listOf(oldPeerId to newPeerId))`.
-         */
         fun reconcileDiscoveredPeers(
             saved: List<LanPeer>,
             discovered: List<LanPeer>

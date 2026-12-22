@@ -26,4 +26,10 @@ data class LanPeer(
     val id: String get() = "${protocol.name.lowercase()}:$ip:$port:${basePath.trim('/')}"
     val scheme: String get() = if (useHttps) "https" else "http"
     val baseUrl: String get() = "$scheme://$ip:$port${basePath.trimEnd('/')}"
+
+    fun isVirtualShareRoot(remotePath: String): Boolean {
+        if (protocol == RemoteProtocol.SFTP) return false
+        if (basePath.isNotBlank()) return false
+        return remotePath.trimEnd('/').ifEmpty { "/" } == "/"
+    }
 }

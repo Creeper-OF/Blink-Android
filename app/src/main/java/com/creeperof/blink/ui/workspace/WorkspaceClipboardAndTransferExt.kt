@@ -40,6 +40,7 @@ import com.creeperof.blink.data.TransferTask
 import com.creeperof.blink.data.ViewApplyScope
 import com.creeperof.blink.data.ViewLayoutMode
 import com.creeperof.blink.data.WaterfallOrientation
+import com.creeperof.blink.data.RemoteZipArchiveBrowser
 import com.creeperof.blink.data.ZipArchiveBrowser
 import com.creeperof.blink.data.ZipVirtualEntry
 import com.creeperof.blink.protocol.BlinkNfsClient
@@ -91,8 +92,8 @@ fun WorkspaceViewModel.pasteSystemClipboardAsFile(paneId: PaneId = _uiState.valu
         showMessage("请先进入本地目录或远端共享目录，再粘贴剪贴板为文件")
         return
     }
-    if (mode is PaneMode.RemoteDir && mode.peer.protocol == RemoteProtocol.WEBDAV && mode.peer.basePath.isBlank() && mode.remotePath == "/") {
-        showMessage("请先进入电脑端具体共享目录再粘贴为文件")
+    if (mode is PaneMode.RemoteDir && mode.peer.isVirtualShareRoot(mode.remotePath)) {
+        showMessage("请先进入具体共享目录再粘贴为文件")
         return
     }
 
@@ -308,6 +309,23 @@ fun WorkspaceViewModel.startClipboard(op: ClipboardOp) {
             }
             clearSelection(paneId)
         }
+        is PaneMode.RemoteZip -> {
+            val entries = pane.selectedKeys
+            if (entries.isEmpty()) return
+            _uiState.update {
+                it.copy(
+                    clipboard = PendingClipboard(
+                        op = ClipboardOp.COPY,
+                        remotePeer = mode.peer,
+                        remoteZipEntry = mode.zipEntry,
+                        remoteCredentials = pane.credentials,
+                        zipEntryPaths = entries
+                    ),
+                    message = "已复制远端压缩包内 ${entries.size} 项，可按需直提粘贴到本地或远端目录"
+                )
+            }
+            clearSelection(paneId)
+        }
         is PaneMode.RemoteDir -> {
             val entries = pane.remoteEntries.filter { it.remotePath in pane.selectedKeys }
             if (entries.isEmpty()) return
@@ -365,15 +383,26 @@ fun WorkspaceViewModel.pasteClipboardToActivePane(conflictPolicy: ConflictPolicy
             val destDir = File(destMode.path)
             when {
                 clip.isZip -> {
-                    val zipFile = File(clip.zipSourcePath!!)
                     _uiState.update { it.copy(clipboard = null) }
+                    val zipTitle = if (clip.isRemoteZip) clip.remoteZipEntry!!.name else File(clip.zipSourcePath!!).name
                     TransferManager.enqueueLocalOperation(
                         context = app,
-                        title = "提取 ${zipFile.name} (${clip.zipEntryPaths.size}项)",
+                        title = "提取 $zipTitle (${clip.zipEntryPaths.size}项)",
                         destinationLabel = "已提取到 ${destDir.name}",
                         locateLocalPath = destDir.absolutePath,
-                        block = { _ ->
-                            ZipArchiveBrowser.extractSelectedEntries(zipFile, clip.zipEntryPaths, destDir)
+                        block = { onProgress ->
+                            if (clip.isRemoteZip) {
+                                RemoteZipArchiveBrowser.extractSelectedRemoteEntries(
+                                    peer = clip.remotePeer!!,
+                                    zipEntry = clip.remoteZipEntry!!,
+                                    credentials = clip.remoteCredentials,
+                                    entryPaths = clip.zipEntryPaths,
+                                    destDir = destDir,
+                                    onProgress = onProgress
+                                )
+                            } else {
+                                ZipArchiveBrowser.extractSelectedEntries(File(clip.zipSourcePath!!), clip.zipEntryPaths, destDir)
+                            }
                         },
                         onFinished = { res ->
                             res.fold(
@@ -473,18 +502,27 @@ fun WorkspaceViewModel.pasteClipboardToActivePane(conflictPolicy: ConflictPolicy
         }
 
         is PaneMode.RemoteDir -> {
-            if (destMode.peer.protocol == RemoteProtocol.WEBDAV && destMode.peer.basePath.isBlank() && destMode.remotePath == "/") {
-                showMessage("请先进入电脑端具体共享目录再粘贴")
+            if (destMode.peer.isVirtualShareRoot(destMode.remotePath)) {
+                showMessage("请先进入具体共享目录再粘贴")
                 return
             }
             when {
                 clip.isZip -> {
-                    val zipFile = File(clip.zipSourcePath!!)
-                    _uiState.update { it.copy(clipboard = null, message = "正在从压缩包提取并上传到远端...") }
+                    _uiState.update { it.copy(clipboard = null, message = "正在从压缩包按需提取并上传到远端...") }
                     viewModelScope.launch(Dispatchers.IO) {
                         val relayDir = File(app.cacheDir, "blink_relay_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
                         runCatching {
-                            ZipArchiveBrowser.extractSelectedEntries(zipFile, clip.zipEntryPaths, relayDir)
+                            if (clip.isRemoteZip) {
+                                RemoteZipArchiveBrowser.extractSelectedRemoteEntries(
+                                    peer = clip.remotePeer!!,
+                                    zipEntry = clip.remoteZipEntry!!,
+                                    credentials = clip.remoteCredentials,
+                                    entryPaths = clip.zipEntryPaths,
+                                    destDir = relayDir
+                                )
+                            } else {
+                                ZipArchiveBrowser.extractSelectedEntries(File(clip.zipSourcePath!!), clip.zipEntryPaths, relayDir)
+                            }
                             val extractedChildren = relayDir.listFiles().orEmpty().toList()
                             if (extractedChildren.isEmpty()) return@runCatching
                             var remaining = extractedChildren.size
@@ -632,18 +670,29 @@ fun WorkspaceViewModel.transferToOtherPane(move: Boolean, conflictPolicy: Confli
     val srcMode = srcPane.mode
     val dstMode = dstPane.mode
 
-    if (srcMode is PaneMode.LocalZip && dstMode is PaneMode.LocalDir) {
+    if ((srcMode is PaneMode.LocalZip || srcMode is PaneMode.RemoteZip) && dstMode is PaneMode.LocalDir) {
         val selected = srcPane.selectedKeys
         if (selected.isEmpty()) return
-        val zipFile = File(srcMode.zipPath)
         val destDir = File(dstMode.path)
+        val zipLabel = when (srcMode) {
+            is PaneMode.LocalZip -> File(srcMode.zipPath).name
+            is PaneMode.RemoteZip -> srcMode.zipEntry.name
+            else -> "Archive.zip"
+        }
+        val srcCreds = srcPane.credentials
         clearSelection(srcId)
         TransferManager.enqueueLocalOperation(
             context = app,
-            title = "提取 ${zipFile.name} 到另一侧",
+            title = "提取 $zipLabel 到另一侧",
             destinationLabel = "已提取到 ${destDir.name}",
             locateLocalPath = destDir.absolutePath,
-            block = { _ -> ZipArchiveBrowser.extractSelectedEntries(zipFile, selected, destDir) },
+            block = { onProgress ->
+                when (srcMode) {
+                    is PaneMode.LocalZip -> ZipArchiveBrowser.extractSelectedEntries(File(srcMode.zipPath), selected, destDir)
+                    is PaneMode.RemoteZip -> RemoteZipArchiveBrowser.extractSelectedRemoteEntries(srcMode.peer, srcMode.zipEntry, srcCreds, selected, destDir, onProgress)
+                    else -> 0
+                }
+            },
             onFinished = { res ->
                 res.fold(
                     onSuccess = {
@@ -693,7 +742,7 @@ fun WorkspaceViewModel.transferToOtherPane(move: Boolean, conflictPolicy: Confli
     }
 
     if ((srcMode is PaneMode.LocalDir || srcMode is PaneMode.LocalCategory) && dstMode is PaneMode.RemoteDir) {
-        if (dstMode.peer.protocol == RemoteProtocol.WEBDAV && dstMode.peer.basePath.isBlank() && dstMode.remotePath == "/") {
+        if (dstMode.peer.isVirtualShareRoot(dstMode.remotePath)) {
             showMessage("请先在另一侧进入具体共享目录再上传")
             return
         }
@@ -849,7 +898,7 @@ fun WorkspaceViewModel.transferToOtherPane(move: Boolean, conflictPolicy: Confli
     }
 
     if (srcMode is PaneMode.RemoteDir && dstMode is PaneMode.RemoteDir) {
-        if (dstMode.peer.protocol == RemoteProtocol.WEBDAV && dstMode.peer.basePath.isBlank() && dstMode.remotePath == "/") {
+        if (dstMode.peer.isVirtualShareRoot(dstMode.remotePath)) {
             showMessage("请先在另一侧进入具体共享目录")
             return
         }
@@ -979,7 +1028,7 @@ fun WorkspaceViewModel.uploadUriToActiveRemotePane(uri: Uri) {
     val paneId = _uiState.value.activePane
     val pane = _uiState.value.pane(paneId)
     val mode = pane.mode as? PaneMode.RemoteDir ?: return
-    if (mode.peer.protocol == RemoteProtocol.WEBDAV && mode.peer.basePath.isBlank() && mode.remotePath == "/") {
+    if (mode.peer.isVirtualShareRoot(mode.remotePath)) {
         showMessage("请先进入一个具体的共享目录再上传")
         return
     }

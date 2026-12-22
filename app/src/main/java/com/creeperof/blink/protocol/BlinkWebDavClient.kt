@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URLEncoder
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -25,7 +26,7 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 sealed class BlinkRemoteException(message: String, cause: Throwable? = null) : IOException(message, cause) {
-    class AuthRequired : BlinkRemoteException("需要输入远端存储的账号与密码")
+    class AuthRequired : BlinkRemoteException("需要输入远端存储的账号与密码（或有效私钥）")
     class ReadOnlyShare : BlinkRemoteException("该共享目录为只读模式，无法写入或删除")
     class NotFound : BlinkRemoteException("远端文件或目录不存在")
     class ServerError(val code: Int, detail: String) : BlinkRemoteException("服务器返回错误 ($code)：$detail")
@@ -33,8 +34,12 @@ sealed class BlinkRemoteException(message: String, cause: Throwable? = null) : I
 
 data class PeerCredentials(
     val username: String = "blink",
-    val password: String = ""
-)
+    val password: String = "",
+    val privateKeyPem: String = "",
+    val privateKeyPassphrase: String = ""
+) {
+    val hasPrivateKey: Boolean get() = privateKeyPem.isNotBlank()
+}
 
 enum class BlinkServerThumbCapability {
     UNKNOWN,
@@ -76,12 +81,6 @@ class BlinkWebDavClient(
         return Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
     }
 
-    /**
-     * Requests only the 4 essential RFC 4918 properties (`resourcetype`, `getcontentlength`,
-     * `getlastmodified`, `displayname`) instead of empty-body `allprop` (cutting XML payload by
-     * 50%-80% on Synology/Nextcloud/Alist/Apache), and streams directly into SAX parser.
-     * Automatically falls back to empty-body `PROPFIND` if a non-standard server returns 400/415.
-     */
     suspend fun listDirectory(
         peer: LanPeer,
         remotePath: String,
@@ -120,15 +119,6 @@ class BlinkWebDavClient(
         }
     }
 
-    /**
-     * Blink dual-end ultra-fast server-side thumbnail endpoint (`GET /dav/...?blink_thumb=<px>`):
-     * - When talking to another Blink server (Android or Windows), fetches a ~10-25 KB pre-sampled
-     *   WebP/JPEG thumbnail directly without downloading 10-50 MB PNGs/RAWs or probing 4K videos!
-     * - Safe circuit-breaker for third-party WebDAV servers (Nextcloud, Synology, Alist, Apache)
-     *   that ignore unknown query parameters and try to return the full raw file:
-     *   requires `X-Blink-Thumb: 1` response header; if missing, immediately closes the connection
-     *   before reading body bytes and permanently remembers `UNSUPPORTED` for that peer!
-     */
     suspend fun fetchServerThumbnailBytes(
         peer: LanPeer,
         remotePath: String,
@@ -158,12 +148,9 @@ class BlinkWebDavClient(
                     val bytes = body.bytes()
                     if (bytes.isNotEmpty() && bytes.size <= MAX_SERVER_THUMB_BYTES) bytes else null
                 } else {
-                    // 200 OK WITHOUT X-Blink-Thumb means server ignored ?blink_thumb and started
-                    // streaming the raw file; 400/405/501 means query unsupported -> mark UNSUPPORTED!
                     if (resp.code in 200..299 || resp.code == 501 || resp.code == 400) {
                         serverThumbCapabilities[peerKey] = BlinkServerThumbCapability.UNSUPPORTED
                     } else if (resp.header("X-Blink-Thumb") == "0") {
-                        // Blink server explicitly reports it understands blink_thumb, just not for this file
                         serverThumbCapabilities[peerKey] = BlinkServerThumbCapability.SUPPORTED
                     }
                     null
@@ -290,6 +277,13 @@ class BlinkWebDavClient(
         newRemotePath
     }
 
+    /**
+     * HTTP Range-resumable WebDAV file download:
+     * - Automatically resumes from `.blinktmp` via `Range: bytes=<offset>-` when a prior partial
+     *   transfer exists and the server responds `206 Partial Content` with matching offset.
+     * - Falls back cleanly to full stream overwrite if the server returns `200 OK` or `416`.
+     * - Preserves non-empty `.blinktmp` on network interruption so retrying continues seamlessly!
+     */
     suspend fun downloadFile(
         peer: LanPeer,
         remotePath: String,
@@ -297,42 +291,82 @@ class BlinkWebDavClient(
         credentials: PeerCredentials? = null,
         onProgress: (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.IO) {
-        val reqBuilder = Request.Builder()
-            .url(buildDavUrl(peer, remotePath))
-            .get()
-            .header("Accept-Encoding", "identity")
-        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+        destFile.parentFile?.mkdirs()
+        val resumeFiles = DownloadResumeTracker.filesFor(destFile)
+        val url = buildDavUrl(peer, remotePath)
+        val auth = buildAuthHeader(credentials)
+        val client = clientFor(peer)
 
-        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
-            checkResponseCode(resp.code, resp.message)
-            val body = resp.body ?: throw IOException("响应内容为空")
-            val total = body.contentLength()
-            destFile.parentFile?.mkdirs()
-            val tempFile = File(destFile.parentFile, ".${destFile.name}.blinktmp")
-            try {
+        val candidateExisting = if (resumeFiles.tempFile.isFile) resumeFiles.tempFile.length() else 0L
+        var attemptedRange = candidateExisting > 0L
+
+        fun buildGetRequest(rangeStart: Long): Request {
+            val rb = Request.Builder()
+                .url(url)
+                .get()
+                .header("Accept-Encoding", "identity")
+            auth?.let { rb.header("Authorization", it) }
+            if (rangeStart > 0L) {
+                rb.header("Range", "bytes=$rangeStart-")
+            }
+            return rb.build()
+        }
+
+        var knownTotal = -1L
+        try {
+            var resp = client.newCall(buildGetRequest(if (attemptedRange) candidateExisting else 0L)).execute()
+            if (attemptedRange && resp.code == 416) {
+                resp.close()
+                DownloadResumeTracker.discard(resumeFiles)
+                attemptedRange = false
+                resp = client.newCall(buildGetRequest(0L)).execute()
+            }
+
+            resp.use { r ->
+                checkResponseCode(r.code, r.message)
+                val body = r.body ?: throw IOException("响应内容为空")
+                val contentRange = r.header("Content-Range")
+                val isValidResume206 = attemptedRange &&
+                    r.code == 206 &&
+                    (contentRange == null || contentRange.startsWith("bytes $candidateExisting-", ignoreCase = true))
+
+                val baseOffset = if (isValidResume206) candidateExisting else 0L
+                val bodyLen = body.contentLength()
+                val totalFromRange = RemoteStreamProxyServer.parseTotalFromContentRange(contentRange)
+                knownTotal = when {
+                    totalFromRange > 0L -> totalFromRange
+                    bodyLen > 0L && baseOffset > 0L -> baseOffset + bodyLen
+                    bodyLen > 0L -> bodyLen
+                    else -> -1L
+                }
+
+                if (baseOffset == 0L && resumeFiles.tempFile.exists()) {
+                    DownloadResumeTracker.discard(resumeFiles)
+                }
+                if (knownTotal > 0L) {
+                    DownloadResumeTracker.writeMeta(resumeFiles.metaFile, knownTotal, 0L)
+                }
+
                 body.byteStream().use { input ->
-                    BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_BYTES).use { output ->
+                    BufferedOutputStream(FileOutputStream(resumeFiles.tempFile, baseOffset > 0L), IO_BUFFER_BYTES).use { output ->
                         val buffer = ByteArray(IO_BUFFER_BYTES)
-                        var copied = 0L
+                        var copied = baseOffset
+                        if (copied > 0L) onProgress(copied, knownTotal)
                         while (true) {
                             val read = input.read(buffer)
                             if (read <= 0) break
                             output.write(buffer, 0, read)
                             copied += read
-                            onProgress(copied, total)
+                            onProgress(copied, knownTotal)
                         }
                         output.flush()
                     }
                 }
-                if (destFile.exists()) destFile.delete()
-                if (!tempFile.renameTo(destFile)) {
-                    tempFile.copyTo(destFile, overwrite = true)
-                    tempFile.delete()
-                }
-            } catch (e: Exception) {
-                tempFile.delete()
-                throw e
+                DownloadResumeTracker.commitCompleted(resumeFiles, destFile)
             }
+        } catch (e: Throwable) {
+            DownloadResumeTracker.handleFailureCleanup(resumeFiles, knownTotal)
+            throw e
         }
     }
 
@@ -382,16 +416,33 @@ class BlinkWebDavClient(
         remotePath: String,
         maxBytes: Int,
         credentials: PeerCredentials? = null
+    ): ByteArray? = readRangeBytes(peer, remotePath, 0L, maxBytes, credentials)
+
+    suspend fun readRangeBytes(
+        peer: LanPeer,
+        remotePath: String,
+        offset: Long,
+        maxBytes: Int,
+        credentials: PeerCredentials? = null
     ): ByteArray? = withContext(Dispatchers.IO) {
+        if (offset < 0L || maxBytes <= 0) return@withContext ByteArray(0)
         runCatching {
+            val endInclusive = offset + maxBytes.toLong() - 1L
             val reqBuilder = Request.Builder()
                 .url(buildDavUrl(peer, remotePath))
                 .get()
-                .header("Range", "bytes=0-${maxBytes - 1}")
+                .header("Accept-Encoding", "identity")
+                .header("Range", "bytes=$offset-$endInclusive")
             buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
             clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.code !in 200..299) return@runCatching null
                 resp.body?.byteStream()?.use { input ->
+                    if (resp.code == 200 && offset > 0L) {
+                        // Server ignored Range header; only skip safely when offset is small (<= 16 MiB)
+                        if (offset > 16L * 1024L * 1024L || !skipFully(input, offset)) {
+                            return@runCatching null
+                        }
+                    }
                     val buf = ByteArray(maxBytes)
                     var total = 0
                     while (total < maxBytes) {
@@ -403,6 +454,22 @@ class BlinkWebDavClient(
                 }
             }
         }.getOrNull()
+    }
+
+    private fun skipFully(input: InputStream, bytesToSkip: Long): Boolean {
+        var rem = bytesToSkip
+        val scratch = ByteArray(32 * 1024)
+        while (rem > 0L) {
+            val s = input.skip(rem)
+            if (s > 0L) {
+                rem -= s
+            } else {
+                val r = input.read(scratch, 0, minOf(scratch.size.toLong(), rem).toInt())
+                if (r <= 0) return false
+                rem -= r
+            }
+        }
+        return true
     }
 
     private fun checkResponseCode(code: Int, message: String) {

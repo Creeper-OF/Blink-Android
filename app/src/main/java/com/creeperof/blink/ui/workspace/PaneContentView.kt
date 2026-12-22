@@ -139,7 +139,7 @@ private fun ObserveFastScrollIndex(indexProvider: () -> Int) {
         snapshotFlow(indexProvider).collect { curIdx ->
             val now = System.currentTimeMillis()
             val dt = (now - lastTs).coerceAtLeast(1L)
-            if (abs(curIdx - lastIdx) >= 4 && dt <= 80L) {
+            if (abs(curIdx - lastIdx) >= 8 && dt <= 65L) {
                 ThumbnailScrollCoordinator.notifyFastScrollTick(now)
             }
             lastIdx = curIdx
@@ -889,7 +889,7 @@ fun PaneContentView(
                     }
                 }
 
-                is PaneMode.LocalZip -> {
+                is PaneMode.LocalZip, is PaneMode.RemoteZip -> {
                     val entries = if (searchQuery.isBlank() || !isActive) {
                         pane.zipEntries
                     } else {
@@ -906,7 +906,11 @@ fun PaneContentView(
                             modifier = Modifier.align(Alignment.Center)
                         )
                         else -> {
-                            val scrollKey = "zip|${mode.zipPath}|${mode.innerPath}"
+                            val scrollKey = when (mode) {
+                                is PaneMode.LocalZip -> "zip|${mode.zipPath}|${mode.innerPath}"
+                                is PaneMode.RemoteZip -> "rzip|${mode.peer.id}|${mode.zipEntry.remotePath}|${mode.innerPath}"
+                                else -> "zip"
+                            }
                             key(scrollKey) {
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val listState = rememberLazyListState(saved.first, saved.second)

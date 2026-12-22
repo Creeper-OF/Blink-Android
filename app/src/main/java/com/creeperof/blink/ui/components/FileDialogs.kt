@@ -64,6 +64,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.creeperof.blink.data.AppSettingsStore
+import com.creeperof.blink.protocol.BlinkNfsClient
+import com.creeperof.blink.protocol.BlinkSmbClient
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.PeerCredentials
@@ -234,43 +236,115 @@ fun ConfirmDeleteDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PeerAuthDialog(
     peerName: String,
+    protocol: RemoteProtocol = RemoteProtocol.WEBDAV,
     initialCredentials: PeerCredentials?,
     onDismiss: () -> Unit,
     onConfirm: (PeerCredentials) -> Unit
 ) {
-    var username by remember { mutableStateOf(initialCredentials?.username ?: "blink") }
+    val context = LocalContext.current
+    var username by remember { mutableStateOf(initialCredentials?.username ?: if (protocol == RemoteProtocol.SFTP) "root" else "blink") }
     var password by remember { mutableStateOf(initialCredentials?.password ?: "") }
+    var usePrivateKey by remember { mutableStateOf(initialCredentials?.hasPrivateKey == true) }
+    var privateKeyPem by remember { mutableStateOf(initialCredentials?.privateKeyPem ?: "") }
+    var privateKeyPassphrase by remember { mutableStateOf(initialCredentials?.privateKeyPassphrase ?: "") }
+
+    val keyFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { loaded ->
+                privateKeyPem = loaded.trim()
+                usePrivateKey = true
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("连接 $peerName") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("请输入远端存储的账号密码：")
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text(if (protocol == RemoteProtocol.SFTP) "请输入 SFTP 账号密码或导入 SSH 私钥：" else "请输入远端存储的账号密码：")
+                if (protocol == RemoteProtocol.SFTP) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !usePrivateKey,
+                            onClick = { usePrivateKey = false },
+                            label = { Text("密码登录") }
+                        )
+                        FilterChip(
+                            selected = usePrivateKey,
+                            onClick = { usePrivateKey = true },
+                            label = { Text("SSH 私钥认证") }
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
-                    label = { Text("用户名") },
+                    label = { Text(if (protocol == RemoteProtocol.SMB) "用户名（访客可留空）" else "用户名") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("密码") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (protocol == RemoteProtocol.SFTP && usePrivateKey) {
+                    OutlinedButton(
+                        onClick = { keyFilePicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (privateKeyPem.isBlank()) "从本地选择私钥文件 (.pem / id_ed25519 / id_rsa)" else "已载入私钥（点击重新选择）")
+                    }
+                    OutlinedTextField(
+                        value = privateKeyPem,
+                        onValueChange = { privateKeyPem = it },
+                        label = { Text("或粘贴 PEM / OpenSSH 私钥全文") },
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = privateKeyPassphrase,
+                        onValueChange = { privateKeyPassphrase = it },
+                        label = { Text("私钥口令 Passphrase（无口令留空）") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         },
         confirmButton = {
+            val canConnect = when {
+                protocol == RemoteProtocol.SMB -> true
+                protocol == RemoteProtocol.SFTP && usePrivateKey -> username.isNotBlank() && privateKeyPem.isNotBlank()
+                else -> username.isNotBlank()
+            }
             TextButton(
-                onClick = { onConfirm(PeerCredentials(username.trim(), password)) },
-                enabled = username.isNotBlank()
+                onClick = {
+                    onConfirm(
+                        PeerCredentials(
+                            username = username.trim(),
+                            password = if (protocol == RemoteProtocol.SFTP && usePrivateKey) "" else password,
+                            privateKeyPem = if (protocol == RemoteProtocol.SFTP && usePrivateKey) privateKeyPem.trim() else "",
+                            privateKeyPassphrase = if (protocol == RemoteProtocol.SFTP && usePrivateKey) privateKeyPassphrase else ""
+                        )
+                    )
+                },
+                enabled = canConnect
             ) {
                 Text("连接")
             }
@@ -288,6 +362,8 @@ fun AddManualPeerDialog(
     onDismiss: () -> Unit,
     onConfirm: (LanPeer, PeerCredentials?) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val seed = editingPeer ?: presetPeer
     var protocol by remember(seed) { mutableStateOf(seed?.protocol ?: RemoteProtocol.WEBDAV) }
     var name by remember(seed) { mutableStateOf(seed?.deviceName ?: "") }
@@ -304,6 +380,30 @@ fun AddManualPeerDialog(
     }
     var password by remember(seed, initialCredentials) {
         mutableStateOf(initialCredentials?.password ?: "")
+    }
+    var useSftpPrivateKey by remember(seed, initialCredentials) {
+        mutableStateOf(initialCredentials?.hasPrivateKey == true)
+    }
+    var privateKeyPem by remember(seed, initialCredentials) {
+        mutableStateOf(initialCredentials?.privateKeyPem ?: "")
+    }
+    var privateKeyPassphrase by remember(seed, initialCredentials) {
+        mutableStateOf(initialCredentials?.privateKeyPassphrase ?: "")
+    }
+
+    var discoveredRoots by remember(protocol, host) { mutableStateOf<List<String>>(emptyList()) }
+    var isProbingRoots by remember { mutableStateOf(false) }
+    var probeHint by remember(protocol, host) { mutableStateOf<String?>(null) }
+
+    val keyFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { loaded ->
+                privateKeyPem = loaded.trim()
+                useSftpPrivateKey = true
+            }
+        }
     }
 
     AlertDialog(
@@ -327,6 +427,7 @@ fun AddManualPeerDialog(
                                     RemoteProtocol.NFS -> "2049"
                                 }
                                 if (proto == RemoteProtocol.SMB && username == "blink") username = ""
+                                if (proto == RemoteProtocol.SFTP && username.isBlank()) username = "root"
                             },
                             label = { Text(proto.label) }
                         )
@@ -393,22 +494,109 @@ fun AddManualPeerDialog(
                         OutlinedTextField(
                             value = basePath,
                             onValueChange = { basePath = it },
-                            label = { Text("SMB 共享名（必填，如 Public / Movies）") },
+                            label = { Text("SMB 共享名（可留空自动列出全部共享）") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedButton(
+                            enabled = host.isNotBlank() && !isProbingRoots,
+                            onClick = {
+                                val pInt = port.toIntOrNull() ?: 445
+                                isProbingRoots = true
+                                probeHint = null
+                                scope.launch {
+                                    val tempPeer = LanPeer(deviceName = "Probe", ip = host.trim(), port = pInt, protocol = RemoteProtocol.SMB)
+                                    val creds = if (username.isNotBlank()) PeerCredentials(username.trim(), password) else null
+                                    val res = runCatching { BlinkSmbClient().listServerShares(tempPeer, creds) }
+                                    isProbingRoots = false
+                                    res.fold(
+                                        onSuccess = { shares ->
+                                            discoveredRoots = shares
+                                            probeHint = if (shares.isEmpty()) "未发现公开磁盘共享（可留空直接添加）" else "点击下方共享名快速填入（或留空浏览全部）："
+                                        },
+                                        onFailure = { err ->
+                                            probeHint = err.message ?: "探测失败，可先填写下方账号密码后再探测"
+                                        }
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (isProbingRoots) "正在探测 SMB 共享目录…" else "一键探测主机共享文件夹")
+                        }
                     }
                     RemoteProtocol.NFS -> {
                         OutlinedTextField(
                             value = basePath,
                             onValueChange = { basePath = it },
-                            label = { Text("NFS 导出路径（必填，如 /volume1/share）") },
+                            label = { Text("NFS 导出路径（可留空自动列出全部挂载点）") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedButton(
+                            enabled = host.isNotBlank() && !isProbingRoots,
+                            onClick = {
+                                val pInt = port.toIntOrNull() ?: 2049
+                                isProbingRoots = true
+                                probeHint = null
+                                scope.launch {
+                                    val tempPeer = LanPeer(deviceName = "Probe", ip = host.trim(), port = pInt, protocol = RemoteProtocol.NFS)
+                                    val res = runCatching { BlinkNfsClient().listServerExports(tempPeer) }
+                                    isProbingRoots = false
+                                    res.fold(
+                                        onSuccess = { exports ->
+                                            discoveredRoots = exports
+                                            probeHint = "点击下方导出路径填入（或留空浏览全部挂载点）："
+                                        },
+                                        onFailure = { err ->
+                                            probeHint = err.message ?: "探测失败，请确认 NFS rpc.mountd 可访问"
+                                        }
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (isProbingRoots) "正在探测 NFS 导出挂载点…" else "一键探测 NFS 导出路径")
+                        }
                     }
-                    RemoteProtocol.SFTP -> Unit
+                    RemoteProtocol.SFTP -> {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = !useSftpPrivateKey,
+                                onClick = { useSftpPrivateKey = false },
+                                label = { Text("密码认证") }
+                            )
+                            FilterChip(
+                                selected = useSftpPrivateKey,
+                                onClick = { useSftpPrivateKey = true },
+                                label = { Text("SSH 私钥 (.pem / Ed25519 / RSA)") }
+                            )
+                        }
+                    }
                 }
+
+                if ((protocol == RemoteProtocol.SMB || protocol == RemoteProtocol.NFS) && (probeHint != null || discoveredRoots.isNotEmpty())) {
+                    probeHint?.let { hint ->
+                        Text(hint, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (discoveredRoots.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = basePath.isBlank(),
+                                onClick = { basePath = "" },
+                                label = { Text("全部根目录") }
+                            )
+                            discoveredRoots.forEach { item ->
+                                FilterChip(
+                                    selected = basePath == item,
+                                    onClick = { basePath = item },
+                                    label = { Text(item) }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (protocol != RemoteProtocol.NFS) {
                     OutlinedTextField(
                         value = username,
@@ -417,26 +605,49 @@ fun AddManualPeerDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("密码") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (protocol == RemoteProtocol.SFTP && useSftpPrivateKey) {
+                        OutlinedButton(
+                            onClick = { keyFilePicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (privateKeyPem.isBlank()) "从本地导入私钥文件 (.pem / id_ed25519 / id_rsa)" else "已载入私钥（点击更换）")
+                        }
+                        OutlinedTextField(
+                            value = privateKeyPem,
+                            onValueChange = { privateKeyPem = it },
+                            label = { Text("或粘贴 PEM / OpenSSH 私钥全文") },
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = privateKeyPassphrase,
+                            onValueChange = { privateKeyPassphrase = it },
+                            label = { Text("私钥口令 Passphrase（无口令留空）") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("密码") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
             val portInt = port.toIntOrNull()
-            val pathValid = when (protocol) {
-                RemoteProtocol.SMB, RemoteProtocol.NFS -> basePath.isNotBlank()
-                else -> true
-            }
+            val authReady = if (protocol == RemoteProtocol.SFTP && useSftpPrivateKey) {
+                privateKeyPem.isNotBlank()
+            } else true
             TextButton(
                 onClick = {
-                    if (host.isNotBlank() && portInt != null && portInt in 1..65535 && pathValid) {
+                    if (host.isNotBlank() && portInt != null && portInt in 1..65535 && authReady) {
                         val peer = LanPeer(
                             deviceName = name.trim().ifBlank { "${protocol.label} · ${host.trim()}" },
                             ip = host.trim(),
@@ -452,15 +663,21 @@ fun AddManualPeerDialog(
                             deviceId = editingPeer?.deviceId ?: "",
                             allowSelfSigned = useHttps && protocol == RemoteProtocol.WEBDAV && allowSelfSigned
                         )
-                        val creds = if (protocol != RemoteProtocol.NFS && username.isNotBlank()) {
-                            PeerCredentials(username.trim(), password)
+                        val useKey = protocol == RemoteProtocol.SFTP && useSftpPrivateKey && privateKeyPem.isNotBlank()
+                        val creds = if (protocol != RemoteProtocol.NFS && (username.isNotBlank() || useKey)) {
+                            PeerCredentials(
+                                username = username.trim().ifBlank { if (useKey) "root" else "" },
+                                password = if (useKey) "" else password,
+                                privateKeyPem = if (useKey) privateKeyPem.trim() else "",
+                                privateKeyPassphrase = if (useKey) privateKeyPassphrase else ""
+                            )
                         } else {
                             null
                         }
                         onConfirm(peer, creds)
                     }
                 },
-                enabled = host.isNotBlank() && portInt != null && portInt in 1..65535 && pathValid
+                enabled = host.isNotBlank() && portInt != null && portInt in 1..65535 && authReady
             ) {
                 Text(if (editingPeer == null) "添加" else "保存")
             }

@@ -48,19 +48,6 @@ data class RemoteThumbRequest(
         get() = "rthumb_${peer.id}_${remotePath}_${sizeBytes}_${lastModified}"
 }
 
-/**
- * All-protocol remote image, video, audio cover & locally-saved APK thumbnail fetcher
- * (WebDAV / SFTP / SMB / NFS):
- * 0. Persistent WebP disk cache under `cacheDir/blink_remote_thumbs` (~1ms hit, backward-compatible
- *    with legacy `.jpg`/`.png` entries, zero double-caching).
- * 1. Zero-network fast path when remote entry is already saved locally (`RemoteSavedRegistry`).
- * 2. Blink dual-end server-side `?blink_thumb=<px>` fast path for WebDAV peers (fetches ~15 KB
- *    pre-sampled WebP thumbnail in 1 request even for 50 MB PNGs or 4 GB 4K videos, with instant
- *    `X-Blink-Thumb` header circuit-breaker on third-party WebDAV servers!).
- * 3. LIFO (Last-In-First-Out) viewport-first schedulers + fling throttling so items currently on
- *    screen ALWAYS load ahead of scrolled-past items.
- * 4. Embedded ID3v2 / FLAC `METADATA_BLOCK_PICTURE` album cover extraction from first 192 KB.
- */
 class RemoteMediaThumbnailFetcher(
     private val context: Context,
     private val request: RemoteThumbRequest,
@@ -84,7 +71,6 @@ class RemoteMediaThumbnailFetcher(
         val keyHash = sha1("${request.peer.id}|${request.remotePath}|${request.sizeBytes}|${request.lastModified}|$targetPx")
         val cacheFile = File(cacheDir, "$keyHash.webp")
 
-        // 0. Check persistent WebP (or legacy .jpg/.png) disk cache first (~1 ms, zero network or fling delay)
         if (!isApk) {
             decodeCachedThumbnail(cacheDir, keyHash, cacheFile, preserveAlpha)?.let { cached ->
                 return@withContext DrawableResult(
@@ -95,7 +81,6 @@ class RemoteMediaThumbnailFetcher(
             }
         }
 
-        // 1. Zero-network fast path when remote file is already saved locally!
         val savedLocal = RemoteSavedRegistry.resolveValidLocalFile(
             context,
             request.peer.id,
@@ -170,11 +155,9 @@ class RemoteMediaThumbnailFetcher(
             throw IOException("远端未保存 APK 不预拉取整包图标")
         }
 
-        // Wait briefly if user is actively flinging at high velocity so transient off-screen rows cancel cleanly
         ThumbnailScrollCoordinator.awaitScrollSettled()
         currentCoroutineContext().ensureActive()
 
-        // 2. Blink dual-end ultra-fast server-side `?blink_thumb=<px>` endpoint (WebDAV peers)
         if (request.peer.protocol == RemoteProtocol.WEBDAV) {
             val serverThumbBmp = serverThumbLifoScheduler.withPermit {
                 currentCoroutineContext().ensureActive()
@@ -200,7 +183,6 @@ class RemoteMediaThumbnailFetcher(
             }
         }
 
-        // 3a. Embedded audio album cover (`.mp3` ID3v2 APIC / `.flac` METADATA_BLOCK_PICTURE)
         if (isAudioCoverCandidate) {
             val audioCoverBmp = remoteImageLifoScheduler.withPermit {
                 currentCoroutineContext().ensureActive()
@@ -221,7 +203,6 @@ class RemoteMediaThumbnailFetcher(
             )
         }
 
-        // 3b. Remote video thumbnail via unified localhost RemoteStreamProxyServer (all 4 protocols, LIFO prioritized!)
         if (isVideo) {
             VideoPlaybackCoordinator.waitUntilPlaybackIdle()
             val videoBmp = remoteVideoLifoScheduler.withPermit {
@@ -238,7 +219,6 @@ class RemoteMediaThumbnailFetcher(
             )
         }
 
-        // 3c. Network image fetch under 4-permit LIFO scheduler
         val bitmap = remoteImageLifoScheduler.withPermit {
             currentCoroutineContext().ensureActive()
             decodeCachedThumbnail(cacheDir, keyHash, cacheFile, preserveAlpha)?.let { return@withPermit it }
@@ -338,33 +318,36 @@ class RemoteMediaThumbnailFetcher(
     }
 
     private fun decodeRemoteVideoFrame(req: RemoteThumbRequest, targetPx: Int): Bitmap? {
+        if (VideoPlaybackCoordinator.isPlaybackActive) return null
         val fileName = req.remotePath.substringAfterLast('/').ifEmpty { "video.mp4" }
         val proxyUrl = RemoteStreamProxyServer.registerStream(
             peer = req.peer,
             remotePath = req.remotePath,
             fileName = fileName,
             sizeBytes = req.sizeBytes,
-            credentials = req.credentials
+            credentials = req.credentials,
+            forThumbnail = true
         )
 
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(proxyUrl, emptyMap())
+            if (VideoPlaybackCoordinator.isPlaybackActive) return null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
-                    1_000_000L,
+                    0L,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                     targetPx,
                     targetPx
                 ) ?: retriever.getScaledFrameAtTime(
-                    0L,
+                    1_000_000L,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                     targetPx,
                     targetPx
                 )
             } else {
-                retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             }
         } catch (_: Throwable) {
             null
@@ -425,13 +408,13 @@ class RemoteMediaThumbnailFetcher(
 
     companion object {
         private const val CACHE_DIR_NAME = "blink_remote_thumbs"
-        private const val EXIF_HEAD_BYTES = 64 * 1024
-        private const val SMALL_IMAGE_INLINE_BYTES = 256 * 1024
+        private const val EXIF_HEAD_BYTES = 96 * 1024
+        private const val SMALL_IMAGE_INLINE_BYTES = 512 * 1024
         private const val AUDIO_COVER_HEAD_BYTES = 192 * 1024
         private const val MAX_FALLBACK_DOWNLOAD_BYTES = 24L * 1024L * 1024L
 
         private val serverThumbLifoScheduler = LifoPermitScheduler(maxPermits = 6)
-        private val remoteImageLifoScheduler = LifoPermitScheduler(maxPermits = 4)
+        private val remoteImageLifoScheduler = LifoPermitScheduler(maxPermits = 6)
         private val remoteVideoLifoScheduler = LifoPermitScheduler(maxPermits = 3)
 
         private val webDavClient = BlinkWebDavClient()
