@@ -9,9 +9,11 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -33,10 +35,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
@@ -53,8 +57,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -72,11 +74,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -117,14 +123,154 @@ private enum class MxScaleMode(val label: String, val resizeMode: Int) {
     fun next(): MxScaleMode = entries[(ordinal + 1) % entries.size]
 }
 
-private enum class MxGestureKind { NONE, BRIGHTNESS, VOLUME, SEEK }
-
 private data class TrackOption(
     val label: String,
     val groupIndex: Int,
     val trackIndex: Int,
     val selected: Boolean
 )
+
+/**
+ * Bilibili-style 3-layer video progress bar (`v0.9.9`):
+ * - Layer 1 (Base): Dark translucent unbuffered track (`White 22%`)
+ * - Layer 2 (Buffer): Gray-white semi-transparent buffered track (`#E5E7EB 62%`)
+ * - Layer 3 (Played): Primary accent played track + expanding white thumb with touch halo
+ * - Operates on full-duration `[0.0 .. 1.0]` macro percentage, completely decoupled from
+ *   the screen's `9.dp = 1s` fine horizontal swipe gesture!
+ */
+@Composable
+private fun BiliBufferedSeekBar(
+    playedFraction: Float,
+    bufferedFraction: Float,
+    isHighlighted: Boolean,
+    activeColor: Color,
+    onScrubFractionChange: (Float) -> Unit,
+    onScrubFinished: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var isDraggingBar by remember { mutableStateOf(false) }
+    val expanded = isDraggingBar || isHighlighted
+    val trackHeight by animateDpAsState(targetValue = if (expanded) 6.dp else 3.5.dp, label = "bili_track_h")
+    val thumbRadius by animateDpAsState(targetValue = if (expanded) 8.dp else 5.5.dp, label = "bili_thumb_r")
+
+    Canvas(
+        modifier = modifier
+            .height(32.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                    val padPx = 8.dp.toPx()
+                    val usableWidth = (widthPx - padPx * 2f).coerceAtLeast(1f)
+
+                    fun xToFraction(x: Float): Float = ((x - padPx) / usableWidth).coerceIn(0f, 1f)
+
+                    isDraggingBar = true
+                    onScrubFractionChange(xToFraction(down.position.x))
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val activePointer = event.changes.firstOrNull { it.id == down.id }
+                                ?: event.changes.firstOrNull { it.pressed }
+                            if (activePointer == null || !activePointer.pressed) {
+                                activePointer?.consume()
+                                break
+                            }
+                            onScrubFractionChange(xToFraction(activePointer.position.x))
+                            activePointer.consume()
+                        }
+                    } finally {
+                        isDraggingBar = false
+                        onScrubFinished()
+                    }
+                }
+            }
+    ) {
+        val padPx = 8.dp.toPx()
+        val trackW = (size.width - padPx * 2f).coerceAtLeast(1f)
+        val trackH = trackHeight.toPx()
+        val topY = (size.height - trackH) / 2f
+        val corner = CornerRadius(trackH / 2f, trackH / 2f)
+
+        // 1. Base unbuffered track
+        drawRoundRect(
+            color = Color.White.copy(alpha = 0.22f),
+            topLeft = Offset(padPx, topY),
+            size = Size(trackW, trackH),
+            cornerRadius = corner
+        )
+
+        // 2. Gray-white semi-transparent buffered track (`bufferedPosition`)
+        val bufW = (trackW * bufferedFraction.coerceIn(0f, 1f))
+        if (bufW > 0.5f) {
+            drawRoundRect(
+                color = Color(0xFFE5E7EB).copy(alpha = 0.62f),
+                topLeft = Offset(padPx, topY),
+                size = Size(bufW, trackH),
+                cornerRadius = corner
+            )
+        }
+
+        // 3. Played / preview active track
+        val clampedPlayed = playedFraction.coerceIn(0f, 1f)
+        val playedW = trackW * clampedPlayed
+        if (playedW > 0.5f) {
+            drawRoundRect(
+                color = activeColor,
+                topLeft = Offset(padPx, topY),
+                size = Size(playedW, trackH),
+                cornerRadius = corner
+            )
+        }
+
+        // 4. Thumb + active halo
+        val thumbCenter = Offset(padPx + playedW, size.height / 2f)
+        val rPx = thumbRadius.toPx()
+        if (expanded) {
+            drawCircle(
+                color = activeColor.copy(alpha = 0.30f),
+                radius = rPx * 1.65f,
+                center = thumbCenter
+            )
+        }
+        drawCircle(
+            color = Color.White,
+            radius = rPx,
+            center = thumbCenter
+        )
+    }
+}
+
+/**
+ * Bilibili-style bottom-edge `2.5.dp` mini progress + gray-white buffered strip shown when
+ * full player controls auto-hide during immersive playback.
+ */
+@Composable
+private fun BiliMiniBottomProgressStrip(
+    playedFraction: Float,
+    bufferedFraction: Float,
+    activeColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+    ) {
+        val w = size.width
+        val h = size.height
+        drawRect(color = Color.White.copy(alpha = 0.14f), size = Size(w, h))
+        val bufW = w * bufferedFraction.coerceIn(0f, 1f)
+        if (bufW > 0.5f) {
+            drawRect(color = Color(0xFFE5E7EB).copy(alpha = 0.54f), size = Size(bufW, h))
+        }
+        val playW = w * playedFraction.coerceIn(0f, 1f)
+        if (playW > 0.5f) {
+            drawRect(color = activeColor.copy(alpha = 0.92f), size = Size(playW, h))
+        }
+    }
+}
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -135,6 +281,7 @@ fun MxMediaPlayerView(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val density = LocalDensity.current.density
 
     val playlist = remember(payload) {
         if (payload.galleryItems.isNotEmpty()) payload.galleryItems else listOf(payload)
@@ -154,15 +301,26 @@ fun MxMediaPlayerView(
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var durationMs by remember(currentItem) { mutableLongStateOf(0L) }
-    var positionMs by remember(currentItem) { mutableLongStateOf(0L) }
-    var isScrubbing by remember { mutableStateOf(false) }
+    var livePositionMs by remember(currentItem) { mutableLongStateOf(0L) }
+    var previewPositionMs by remember(currentItem) { mutableLongStateOf(0L) }
+    var bufferedPositionMs by remember(currentItem) { mutableLongStateOf(0L) }
+
+    var isBarScrubbing by remember { mutableStateOf(false) }
+    var isGestureSeeking by remember { mutableStateOf(false) }
+    var isGestureDragging by remember { mutableStateOf(false) }
+    var isSeekCancelledBySwipeUp by remember { mutableStateOf(false) }
+    var fineSeekDeltaSec by remember { mutableLongStateOf(0L) }
+
+    val isAnyScrubbing = isBarScrubbing || isGestureSeeking
+    val displayPositionMs = if (isAnyScrubbing && !isSeekCancelledBySwipeUp) previewPositionMs else livePositionMs
+
     var speed by remember { mutableFloatStateOf(1.0f) }
     var isTempBoost by remember { mutableStateOf(false) }
     var scaleMode by remember { mutableStateOf(MxScaleMode.FIT) }
     var isLandscape by remember { mutableStateOf(false) }
     var errorText by remember(currentItem, decodeMode, preferSoftwareAudio, retryNonce) { mutableStateOf<String?>(null) }
     var hudText by remember { mutableStateOf<String?>(null) }
-    var hudType by remember { mutableStateOf(MxGestureKind.NONE) }
+    var hudType by remember { mutableStateOf(BiliGestureMode.NONE) }
     var showTracksDialog by remember { mutableStateOf(false) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var clockText by remember { mutableStateOf(formatClockNow()) }
@@ -192,8 +350,6 @@ fun MxMediaPlayerView(
         }
     }
 
-    // Managed via DisposableEffect so old ExoPlayer ALWAYS detaches & releases its Surface and
-    // hardware codec BEFORE the new ExoPlayer is created on decodeMode / item transitions.
     var activePlayer by remember { mutableStateOf<ExoPlayer?>(null) }
 
     DisposableEffect(currentItem, decodeMode, preferSoftwareAudio, retryNonce) {
@@ -212,6 +368,7 @@ fun MxMediaPlayerView(
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     isBuffering = playbackState == Player.STATE_BUFFERING
+                    bufferedPositionMs = bufferedPosition.coerceAtLeast(0L)
                     if (playbackState == Player.STATE_READY) {
                         durationMs = duration.coerceAtLeast(0L)
                         errorText = null
@@ -227,19 +384,19 @@ fun MxMediaPlayerView(
                     )
                     when (action) {
                         DecodeFallbackAction.RETRY_HW_VIDEO_SW_AUDIO -> {
-                            val resumePos = currentPosition.coerceAtLeast(positionMs)
+                            val resumePos = currentPosition.coerceAtLeast(livePositionMs)
                             if (resumePos > 0L) {
                                 PlaybackPositionCache.positions[mediaKey] = resumePos
                             }
                             errorText = null
                             isBuffering = true
                             preferSoftwareAudio = true
-                            hudType = MxGestureKind.NONE
+                            hudType = BiliGestureMode.NONE
                             hudText = "音轨已切 FFmpeg 软解，视频保持硬解+"
                             return
                         }
                         DecodeFallbackAction.FALLBACK_FULL_SOFTWARE -> {
-                            val resumePos = currentPosition.coerceAtLeast(positionMs)
+                            val resumePos = currentPosition.coerceAtLeast(livePositionMs)
                             if (resumePos > 0L) {
                                 PlaybackPositionCache.positions[mediaKey] = resumePos
                             }
@@ -247,7 +404,7 @@ fun MxMediaPlayerView(
                             isBuffering = true
                             preferSoftwareAudio = false
                             decodeMode = PlayerDecodeMode.SW_FFMPEG
-                            hudType = MxGestureKind.NONE
+                            hudType = BiliGestureMode.NONE
                             hudText = "硬解受限，已自动切换 FFmpeg 软解"
                             return
                         }
@@ -300,32 +457,47 @@ fun MxMediaPlayerView(
         }
     }
 
+    // 200ms responsive sync for playback position AND secondary buffered headway
     LaunchedEffect(activePlayer) {
         val player = activePlayer ?: return@LaunchedEffect
+        var tick = 0
         while (isActive) {
-            if (!isScrubbing) {
-                positionMs = player.currentPosition.coerceAtLeast(0L)
-                val d = player.duration
-                if (d > 0L) durationMs = d
+            livePositionMs = player.currentPosition.coerceAtLeast(0L)
+            bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
+            val d = player.duration
+            if (d > 0L) durationMs = d
+            if (!isAnyScrubbing) {
+                previewPositionMs = livePositionMs
             }
-            clockText = formatClockNow()
-            delay(400L)
+            if (tick % 5 == 0) {
+                clockText = formatClockNow()
+            }
+            tick++
+            delay(200L)
         }
     }
 
-    LaunchedEffect(controlsVisible, isPlaying, isScrubbing, isLocked) {
-        if (controlsVisible && isPlaying && !isScrubbing && !isLocked) {
+    LaunchedEffect(controlsVisible, isPlaying, isAnyScrubbing, isLocked) {
+        if (controlsVisible && isPlaying && !isAnyScrubbing && !isLocked) {
             delay(3500L)
             controlsVisible = false
         }
     }
 
-    LaunchedEffect(hudText) {
-        if (hudText != null && hudType == MxGestureKind.NONE) {
-            delay(1300L)
+    LaunchedEffect(hudText, hudType, isBarScrubbing) {
+        if (hudText != null && hudType == BiliGestureMode.NONE && !isBarScrubbing) {
+            delay(1200L)
             hudText = null
         }
     }
+
+    val (playedFraction, bufferedFraction) = BiliPlayerGestureMath.computeProgressAndBufferFractions(
+        displayPositionMs = displayPositionMs,
+        livePlaybackPositionMs = livePositionMs,
+        bufferedPositionMs = bufferedPositionMs,
+        durationMs = durationMs
+    )
+    val primaryColor = MaterialTheme.colorScheme.primary
 
     Box(
         modifier = Modifier
@@ -333,8 +505,6 @@ fun MxMediaPlayerView(
             .background(Color.Black)
             .onSizeChanged { containerSize = it }
     ) {
-        // Keying AndroidView on (mediaKey, decodeMode, retryNonce) forces a brand-new SurfaceView
-        // whenever switching between FFmpeg SW (CPU ANativeWindow_lock) and MediaCodec HW+!
         key(mediaKey, decodeMode, retryNonce) {
             AndroidView(
                 factory = { ctx ->
@@ -361,6 +531,13 @@ fun MxMediaPlayerView(
             )
         }
 
+        // Bilibili-style gesture surface:
+        // - Single tap: toggle top/bottom control bars
+        // - Double tap ANYWHERE on screen: toggle Play / Pause ONLY (zero accidental ±10s jumps!)
+        // - Long press: temporary 2.0x speed boost until release
+        // - Left vertical drag: Brightness (with 20.dp/24.dp system edge guard)
+        // - Right vertical drag: Volume (symmetric floating-point step + edge guard)
+        // - Horizontal drag ANYWHERE: fine-grained `9.dp = 1s` second-unit seek + `56.dp` swipe-up to cancel!
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -369,36 +546,18 @@ fun MxMediaPlayerView(
                         onTap = {
                             controlsVisible = !controlsVisible
                         },
-                        onDoubleTap = { offset ->
+                        onDoubleTap = {
                             val player = activePlayer ?: return@detectTapGestures
                             if (isLocked) return@detectTapGestures
-                            val w = containerSize.width.coerceAtLeast(1)
-                            when {
-                                offset.x < w * 0.33f -> {
-                                    val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
-                                    player.seekTo(target)
-                                    positionMs = target
-                                    hudType = MxGestureKind.NONE
-                                    hudText = "快退 10 秒"
-                                }
-                                offset.x > w * 0.67f -> {
-                                    val maxDur = player.duration.coerceAtLeast(0L)
-                                    val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
-                                    player.seekTo(target)
-                                    positionMs = target
-                                    hudType = MxGestureKind.NONE
-                                    hudText = "快进 10 秒"
-                                }
-                                else -> {
-                                    if (player.isPlaying) player.pause() else player.play()
-                                    hudType = MxGestureKind.NONE
-                                    hudText = if (player.isPlaying) "播放" else "暂停"
-                                }
-                            }
+                            val willPlay = !player.isPlaying
+                            if (willPlay) player.play() else player.pause()
+                            isPlaying = willPlay
+                            hudType = BiliGestureMode.NONE
+                            hudText = if (willPlay) "继续播放" else "已暂停"
                         },
                         onLongPress = {
                             val player = activePlayer ?: return@detectTapGestures
-                            if (isLocked) return@detectTapGestures
+                            if (isLocked || isGestureDragging) return@detectTapGestures
                             isTempBoost = true
                             player.playbackParameters = PlaybackParameters(2.0f)
                         },
@@ -411,7 +570,7 @@ fun MxMediaPlayerView(
                         }
                     )
                 }
-                .pointerInput(isLocked, containerSize, activePlayer) {
+                .pointerInput(isLocked, containerSize, activePlayer, density) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val player = activePlayer
@@ -419,8 +578,18 @@ fun MxMediaPlayerView(
                             return@awaitEachGesture
                         }
                         val startPos = down.position
-                        var mode = MxGestureKind.NONE
+                        if (!BiliPlayerGestureMath.isInsideSafeGestureZone(
+                                startX = startPos.x,
+                                startY = startPos.y,
+                                containerWidthPx = containerSize.width,
+                                containerHeightPx = containerSize.height,
+                                density = density
+                            )
+                        ) {
+                            return@awaitEachGesture
+                        }
 
+                        var mode = BiliGestureMode.NONE
                         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
                         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                         val startVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat()
@@ -428,6 +597,7 @@ fun MxMediaPlayerView(
                         val startBright = (win?.attributes?.screenBrightness ?: 0.5f).let { if (it < 0f) 0.5f else it }
                         val startSeekPos = player.currentPosition.coerceAtLeast(0L)
                         var pendingSeekPos = startSeekPos
+                        var seekCancelled = false
 
                         try {
                             while (true) {
@@ -439,56 +609,90 @@ fun MxMediaPlayerView(
                                 val dx = change.position.x - startPos.x
                                 val dy = change.position.y - startPos.y
 
-                                if (mode == MxGestureKind.NONE) {
-                                    if (abs(dx) > 28f && abs(dx) > abs(dy) * 1.25f) {
-                                        mode = MxGestureKind.SEEK
-                                        hudType = MxGestureKind.SEEK
-                                        isScrubbing = true
-                                    } else if (abs(dy) > 28f && abs(dy) > abs(dx) * 1.25f) {
-                                        mode = if (startPos.x < containerSize.width / 2f) {
-                                            MxGestureKind.BRIGHTNESS
-                                        } else {
-                                            MxGestureKind.VOLUME
+                                if (mode == BiliGestureMode.NONE) {
+                                    val classified = BiliPlayerGestureMath.classifyDragGesture(
+                                        startX = startPos.x,
+                                        dx = dx,
+                                        dy = dy,
+                                        containerWidthPx = containerSize.width,
+                                        density = density
+                                    )
+                                    if (classified != BiliGestureMode.NONE) {
+                                        mode = classified
+                                        hudType = classified
+                                        isGestureDragging = true
+                                        if (isTempBoost) {
+                                            isTempBoost = false
+                                            player.playbackParameters = PlaybackParameters(speed)
                                         }
-                                        hudType = mode
+                                        if (classified == BiliGestureMode.FINE_SEEK) {
+                                            isGestureSeeking = true
+                                            isSeekCancelledBySwipeUp = false
+                                            previewPositionMs = startSeekPos
+                                            fineSeekDeltaSec = 0L
+                                        }
                                     }
                                 }
 
                                 when (mode) {
-                                    MxGestureKind.BRIGHTNESS -> {
-                                        val delta = (-dy / (containerSize.height * 0.65f))
-                                        val next = (startBright + delta).coerceIn(0.02f, 1.0f)
-                                        win?.attributes = win?.attributes?.apply { screenBrightness = next }
-                                        hudText = "亮度 ${(next * 100).toInt()}%"
+                                    BiliGestureMode.BRIGHTNESS -> {
+                                        val (nextBright, pct) = BiliPlayerGestureMath.computeBrightnessStep(
+                                            startBrightness = startBright,
+                                            dyPx = dy,
+                                            containerHeightPx = containerSize.height
+                                        )
+                                        win?.attributes = win?.attributes?.apply { screenBrightness = nextBright }
+                                        hudText = "亮度 $pct%"
                                         change.consume()
                                     }
-                                    MxGestureKind.VOLUME -> {
-                                        val delta = (-dy / (containerSize.height * 0.65f)) * maxVol
-                                        val next = (startVol + delta).toInt().coerceIn(0, maxVol)
-                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
-                                        hudText = "音量 ${(next * 100 / maxVol)}%"
+                                    BiliGestureMode.VOLUME -> {
+                                        val (nextIdx, pct) = BiliPlayerGestureMath.computeVolumeStep(
+                                            startVolume = startVol,
+                                            dyPx = dy,
+                                            containerHeightPx = containerSize.height,
+                                            maxVolume = maxVol
+                                        )
+                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextIdx, 0)
+                                        hudText = "音量 $pct%"
                                         change.consume()
                                     }
-                                    MxGestureKind.SEEK -> {
-                                        val dur = player.duration.coerceAtLeast(0L)
-                                        val spanMs = minOf(dur.coerceAtLeast(60_000L), 180_000L)
-                                        val deltaMs = ((dx / containerSize.width.toFloat()) * spanMs).toLong()
-                                        pendingSeekPos = (startSeekPos + deltaMs).coerceIn(0L, dur.coerceAtLeast(0L))
-                                        positionMs = pendingSeekPos
-                                        val sign = if (deltaMs >= 0L) "+" else "-"
-                                        hudText = "${formatPlayerTime(pendingSeekPos)} / ${formatPlayerTime(dur)} ($sign${abs(deltaMs) / 1000}s)"
+                                    BiliGestureMode.FINE_SEEK -> {
+                                        val dur = player.duration.coerceAtLeast(durationMs).coerceAtLeast(0L)
+                                        val calc = BiliPlayerGestureMath.computeFineSeek(
+                                            startPositionMs = startSeekPos,
+                                            durationMs = dur,
+                                            dxPx = dx,
+                                            dyPx = dy,
+                                            density = density
+                                        )
+                                        pendingSeekPos = calc.targetPositionMs
+                                        seekCancelled = calc.isCancelledBySwipeUp
+                                        isSeekCancelledBySwipeUp = seekCancelled
+                                        fineSeekDeltaSec = calc.deltaSeconds
+                                        previewPositionMs = pendingSeekPos
+                                        val sign = if (calc.deltaSeconds >= 0L) "+" else "-"
+                                        hudText = if (seekCancelled) {
+                                            "松开取消跳转"
+                                        } else {
+                                            "${formatPlayerTime(pendingSeekPos)} / ${formatPlayerTime(dur)}  ($sign${abs(calc.deltaSeconds)}s)"
+                                        }
                                         change.consume()
                                     }
-                                    MxGestureKind.NONE -> Unit
+                                    BiliGestureMode.NONE -> Unit
                                 }
                             }
                         } finally {
-                            if (mode == MxGestureKind.SEEK) {
-                                player.seekTo(pendingSeekPos)
-                                isScrubbing = false
+                            isGestureDragging = false
+                            if (mode == BiliGestureMode.FINE_SEEK) {
+                                if (!seekCancelled && pendingSeekPos != startSeekPos) {
+                                    player.seekTo(pendingSeekPos)
+                                    livePositionMs = pendingSeekPos
+                                }
+                                isGestureSeeking = false
+                                isSeekCancelledBySwipeUp = false
                             }
-                            if (mode != MxGestureKind.NONE) {
-                                hudType = MxGestureKind.NONE
+                            if (mode != BiliGestureMode.NONE) {
+                                hudType = BiliGestureMode.NONE
                                 hudText = null
                             }
                         }
@@ -523,22 +727,50 @@ fun MxMediaPlayerView(
         }
 
         if (hudText != null) {
+            val isCancelling = hudType == BiliGestureMode.FINE_SEEK && isSeekCancelledBySwipeUp
             Surface(
-                color = Color.Black.copy(alpha = 0.72f),
+                color = if (isCancelling) Color(0xFF7F1D1D).copy(alpha = 0.86f) else Color.Black.copy(alpha = 0.76f),
                 shape = RoundedCornerShape(14.dp),
+                border = if (hudType == BiliGestureMode.FINE_SEEK) {
+                    BorderStroke(1.dp, Color.White.copy(alpha = 0.18f))
+                } else null,
                 modifier = Modifier.align(Alignment.Center)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
                 ) {
-                    when (hudType) {
-                        MxGestureKind.BRIGHTNESS -> Icon(Icons.Rounded.Brightness6, null, tint = Color.White)
-                        MxGestureKind.VOLUME -> Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, tint = Color.White)
-                        else -> Unit
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when {
+                            hudType == BiliGestureMode.BRIGHTNESS ->
+                                Icon(Icons.Rounded.Brightness6, null, tint = Color.White)
+                            hudType == BiliGestureMode.VOLUME ->
+                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, tint = Color.White)
+                            hudType == BiliGestureMode.FINE_SEEK && isCancelling ->
+                                Icon(Icons.AutoMirrored.Rounded.Undo, null, tint = Color(0xFFFCA5A5))
+                            hudType == BiliGestureMode.FINE_SEEK && fineSeekDeltaSec >= 0L ->
+                                Icon(Icons.Rounded.FastForward, null, tint = primaryColor)
+                            hudType == BiliGestureMode.FINE_SEEK ->
+                                Icon(Icons.Rounded.FastRewind, null, tint = primaryColor)
+                        }
+                        Text(
+                            text = hudText!!,
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
-                    Text(text = hudText!!, color = Color.White, fontSize = 15.sp)
+                    if (hudType == BiliGestureMode.FINE_SEEK && !isCancelling) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "上滑取消跳转 · 按秒精调",
+                            color = Color.White.copy(alpha = 0.62f),
+                            fontSize = 10.sp
+                        )
+                    }
                 }
             }
         }
@@ -595,7 +827,6 @@ fun MxMediaPlayerView(
                     )
                 }
 
-                // MX-style 1-tap [硬解+] / [软解] decoder switch pill
                 val isSw = decodeMode == PlayerDecodeMode.SW_FFMPEG
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -605,14 +836,14 @@ fun MxMediaPlayerView(
                         .padding(horizontal = 4.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
-                            val resumePos = (activePlayer?.currentPosition ?: 0L).coerceAtLeast(positionMs)
+                            val resumePos = (activePlayer?.currentPosition ?: 0L).coerceAtLeast(livePositionMs)
                             if (resumePos > 0L) {
                                 PlaybackPositionCache.positions[mediaKey] = resumePos
                             }
                             preferSoftwareAudio = false
                             val nextMode = decodeMode.toggled()
                             decodeMode = nextMode
-                            hudType = MxGestureKind.NONE
+                            hudType = BiliGestureMode.NONE
                             hudText = "已切换：${nextMode.hudDescription}"
                         }
                 ) {
@@ -634,6 +865,7 @@ fun MxMediaPlayerView(
             }
         }
 
+        // Full bottom controls bar with 3-layer BiliBufferedSeekBar (Macro percentage seek)
         AnimatedVisibility(
             visible = !isLocked && controlsVisible,
             enter = fadeIn(),
@@ -644,7 +876,7 @@ fun MxMediaPlayerView(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
-                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)))
+                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f)))
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
@@ -653,22 +885,27 @@ fun MxMediaPlayerView(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(formatPlayerTime(positionMs), color = Color.White, fontSize = 11.sp)
-                    Slider(
-                        value = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f,
-                        onValueChange = { frac ->
-                            isScrubbing = true
-                            positionMs = (frac * durationMs).toLong()
+                    Text(formatPlayerTime(displayPositionMs), color = Color.White, fontSize = 11.sp)
+                    BiliBufferedSeekBar(
+                        playedFraction = playedFraction,
+                        bufferedFraction = bufferedFraction,
+                        isHighlighted = isGestureSeeking,
+                        activeColor = primaryColor,
+                        onScrubFractionChange = { frac ->
+                            isBarScrubbing = true
+                            val target = (frac * durationMs).toLong().coerceIn(0L, durationMs.coerceAtLeast(0L))
+                            previewPositionMs = target
+                            hudType = BiliGestureMode.NONE
+                            hudText = "${formatPlayerTime(target)} / ${formatPlayerTime(durationMs)}"
                         },
-                        onValueChangeFinished = {
-                            activePlayer?.seekTo(positionMs)
-                            isScrubbing = false
+                        onScrubFinished = {
+                            if (durationMs > 0L) {
+                                activePlayer?.seekTo(previewPositionMs)
+                                livePositionMs = previewPositionMs
+                            }
+                            isBarScrubbing = false
+                            hudText = null
                         },
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = MaterialTheme.colorScheme.primary,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                        ),
                         modifier = Modifier.weight(1f)
                     )
                     Text(formatPlayerTime(durationMs), color = Color.White, fontSize = 11.sp)
@@ -697,7 +934,11 @@ fun MxMediaPlayerView(
                             }
                         }
                         IconButton(onClick = {
-                            activePlayer?.let { p -> if (p.isPlaying) p.pause() else p.play() }
+                            activePlayer?.let { p ->
+                                val willPlay = !p.isPlaying
+                                if (willPlay) p.play() else p.pause()
+                                isPlaying = willPlay
+                            }
                         }) {
                             Icon(
                                 if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -727,7 +968,7 @@ fun MxMediaPlayerView(
                                 val nextIdx = (speeds.indexOf(speed) + 1) % speeds.size
                                 speed = speeds[nextIdx]
                                 activePlayer?.playbackParameters = PlaybackParameters(speed)
-                                hudType = MxGestureKind.NONE
+                                hudType = BiliGestureMode.NONE
                                 hudText = "倍速 ${speed}x"
                             }
                         ) {
@@ -736,7 +977,7 @@ fun MxMediaPlayerView(
                         IconButton(
                             onClick = {
                                 scaleMode = scaleMode.next()
-                                hudType = MxGestureKind.NONE
+                                hudType = BiliGestureMode.NONE
                                 hudText = "画面：${scaleMode.label}"
                             }
                         ) {
@@ -759,6 +1000,20 @@ fun MxMediaPlayerView(
             }
         }
 
+        // Immersive bottom-edge `2.5.dp` mini progress + gray-white buffered strip when controls are hidden
+        AnimatedVisibility(
+            visible = (!controlsVisible || isLocked) && errorText == null && durationMs > 0L,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            BiliMiniBottomProgressStrip(
+                playedFraction = playedFraction,
+                bufferedFraction = bufferedFraction,
+                activeColor = primaryColor
+            )
+        }
+
         if (errorText != null) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -774,8 +1029,8 @@ fun MxMediaPlayerView(
                     TextButton(onClick = onBack) { Text("返回", color = Color.White) }
                     OutlinedButton(
                         onClick = {
-                            if (positionMs > 0L) {
-                                PlaybackPositionCache.positions[mediaKey] = positionMs
+                            if (livePositionMs > 0L) {
+                                PlaybackPositionCache.positions[mediaKey] = livePositionMs
                             }
                             if (decodeMode == PlayerDecodeMode.HW_PLUS) {
                                 preferSoftwareAudio = false
