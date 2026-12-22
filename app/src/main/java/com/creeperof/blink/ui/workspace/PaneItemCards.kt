@@ -1136,7 +1136,7 @@ internal fun RemoteWaterfallCard(
                 .memoryCacheKey(keyStr)
                 .size(480)
                 .allowRgb565(!preserveAlpha)
-                .crossfade(100)
+                .crossfade(70)
                 .build()
         }
         val (icon, tint) = iconForFile(isDirectory = false, extension = entry.extension)

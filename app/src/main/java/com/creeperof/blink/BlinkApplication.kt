@@ -55,7 +55,7 @@ class BlinkApplication : Application(), ImageLoaderFactory {
             .allowRgb565(true)
             .allowHardware(true)
             .respectCacheHeaders(false)
-            .crossfade(100)
+            .crossfade(70)
             .build()
     }
 }

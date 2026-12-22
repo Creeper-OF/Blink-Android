@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -40,14 +41,17 @@ internal object LanJschSocketFactory : com.jcraft.jsch.SocketFactory {
 }
 
 /**
- * Physical SSH TCP session lane separation:
- * - [CONTROL]: Used for directory listing, file ops, and background thumbnail extraction.
+ * Physical SSH TCP session 3-lane separation (`v0.9.8` Fast/Bulk Thumbnail + Streaming Isolation):
+ * - [CONTROL]: Fast lane for directory `ls`, file ops, `<= 256 KB` EXIF/audio/small-image probes,
+ *   and `RemoteBlockMediaDataSource` `256 KB` video frame slices. Never blocked by multi-MB downloads!
+ * - [THUMB_BULK]: Dedicated slow/heavy lane for multi-MB fallback full-image thumbnail downloads
+ *   (non-EXIF PNGs/WebPs/large JPEGs) so large image streams never stall fast probes on [CONTROL].
  * - [STREAMING]: Dedicated exclusively to active `ExoPlayer` video/audio playback in
- *   `RemoteStreamProxyServer`, completely eliminating single-TCP head-of-line blocking and
- *   OpenSSH `MaxSessions 10` contention between background thumbnails and video playback!
+ *   `RemoteStreamProxyServer`, completely eliminating single-TCP head-of-line blocking!
  */
 enum class SftpSessionLane {
     CONTROL,
+    THUMB_BULK,
     STREAMING
 }
 
@@ -98,12 +102,13 @@ object SftpHostFingerprintRegistry : HostKeyRepository {
 }
 
 /**
- * Native SFTP client powered by `mwiede:jsch 2.28.9` (`v0.9.7` Dual-Session Architecture):
- * - Dual physically isolated SSH session pools (`CONTROL` vs `STREAMING`) + idle `ChannelSftp` pool.
- * - Supports both Password and SSH Private Key (`id_ed25519`, `id_rsa`, `ecdsa`, `.pem` with optional
- *   passphrase) authentication + TOFU `SHA256` host key fingerprint recording.
- * - Supports `ChannelSftp.RESUME` byte-offset download resumption and exact range slicing (`readRangeBytes`)
- *   for zero-waste video `moov` hot-block caching and online remote `.zip` Central Directory browsing.
+ * Native SFTP client powered by `mwiede:jsch 2.28.9` (`v0.9.8` Tri-Lane Zero-Handshake Architecture):
+ * - Three physically isolated SSH session pools (`CONTROL` vs `THUMB_BULK` vs `STREAMING`) +
+ *   per-lane idle `ChannelSftp` pool (`MAX_IDLE_CHANNELS_PER_HOST = 6`).
+ * - Reuses warm pooled `ChannelSftp` channels for `readRangeBytesBlocking` (`256 KB` `MediaDataSource`
+ *   blocks & `256 KB` EXIF probes), eliminating 6-RTT `openChannel("sftp")` / `disconnect()` storms!
+ * - Supports zero-`.blinktmp` in-memory bounded reads (`readBoundedBytes`) on `THUMB_BULK` for
+ *   non-EXIF images, `ChannelSftp.RESUME` byte-offset download resumption, and PEM/OpenSSH private keys.
  */
 class BlinkSftpClient {
 
@@ -112,7 +117,7 @@ class BlinkSftpClient {
         remotePath: String,
         credentials: PeerCredentials?
     ): List<WebDavEntry> = withContext(Dispatchers.IO) {
-        withPooledChannel(peer, credentials, bulkRequests = LIGHT_BULK_REQUESTS) { sftp ->
+        withPooledChannel(peer, credentials, bulkRequests = LIGHT_BULK_REQUESTS, lane = SftpSessionLane.CONTROL) { sftp ->
             val target = normalizeSftpPath(remotePath)
             @Suppress("UNCHECKED_CAST")
             val entries = sftp.ls(target) as Vector<ChannelSftp.LsEntry>
@@ -233,7 +238,6 @@ class BlinkSftpClient {
             try {
                 BufferedOutputStream(FileOutputStream(resumeFiles.tempFile, resumeOffset > 0L), IO_BUFFER_BYTES).use { fos ->
                     val mode = if (resumeOffset > 0L) ChannelSftp.RESUME else ChannelSftp.OVERWRITE
-                    // Note: JSch `get(..., RESUME, resumeOffset)` automatically calls `monitor.count(resumeOffset)` once at start!
                     sftp.get(target, fos, progressMonitor(knownTotal, onProgress), mode, resumeOffset)
                 }
                 DownloadResumeTracker.commitCompleted(resumeFiles, destFile)
@@ -307,9 +311,104 @@ class BlinkSftpClient {
     ): ByteArray? = readRangeBytes(peer, remotePath, 0L, maxBytes, credentials, SftpSessionLane.CONTROL)
 
     /**
-     * Reads an exact byte slice `[offset, offset + maxBytes)` from SFTP using tuned small
-     * `bulkRequests` (`2` for `<= 128 KB`, `4` for `<= 512 KB`, `16` otherwise) so closing the
-     * stream after `maxBytes` NEVER leaves a 1 MB in-flight packet tail clogging the SSH socket!
+     * Reads up to `maxBytes` of an image/file directly into RAM over `SftpSessionLane.THUMB_BULK`
+     * with ZERO `.blinktmp` / `.blinktmp.meta` temporary disk writes and immediate cancellation!
+     */
+    suspend fun readBoundedBytes(
+        peer: LanPeer,
+        remotePath: String,
+        expectedSize: Long,
+        maxBytes: Int,
+        credentials: PeerCredentials?,
+        lane: SftpSessionLane = SftpSessionLane.THUMB_BULK,
+        onCancelCheck: () -> Unit = {}
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (maxBytes <= 0 || expectedSize > maxBytes.toLong()) return@withContext null
+        try {
+            val target = normalizeSftpPath(remotePath)
+            withPooledChannel(
+                peer = peer,
+                credentials = credentials,
+                bulkRequests = BULK_THUMB_REQUESTS,
+                requireAuthCheck = true,
+                lane = lane
+            ) { sftp ->
+                sftp.get(target, null, 0L).use { input ->
+                    if (expectedSize in 1L..maxBytes.toLong()) {
+                        val exact = expectedSize.toInt()
+                        val buf = ByteArray(exact)
+                        var total = 0
+                        while (total < exact) {
+                            onCancelCheck()
+                            val chunk = minOf(64 * 1024, exact - total)
+                            val r = input.read(buf, total, chunk)
+                            if (r <= 0) break
+                            total += r
+                        }
+                        if (total == exact) buf else buf.copyOf(total)
+                    } else {
+                        val out = ByteArrayOutputStream(256 * 1024)
+                        val scratch = ByteArray(64 * 1024)
+                        var total = 0
+                        while (total <= maxBytes) {
+                            onCancelCheck()
+                            val r = input.read(scratch)
+                            if (r <= 0) break
+                            total += r
+                            if (total > maxBytes) return@use null
+                            out.write(scratch, 0, r)
+                        }
+                        out.toByteArray()
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Lightweight raw stream-to-temp for rare 12..24 MB giant images without `DownloadResumeTracker`
+     * `.blinktmp.meta` disk I/O, routed on `THUMB_BULK` so `CONTROL` probes never stall.
+     */
+    suspend fun streamToTempRaw(
+        peer: LanPeer,
+        remotePath: String,
+        destFile: File,
+        credentials: PeerCredentials?,
+        lane: SftpSessionLane = SftpSessionLane.THUMB_BULK,
+        onCancelCheck: () -> Unit = {}
+    ) = withContext(Dispatchers.IO) {
+        val target = normalizeSftpPath(remotePath)
+        destFile.parentFile?.mkdirs()
+        withPooledChannel(
+            peer = peer,
+            credentials = credentials,
+            bulkRequests = BULK_THUMB_REQUESTS,
+            requireAuthCheck = true,
+            lane = lane
+        ) { sftp ->
+            sftp.get(target, null, 0L).use { input ->
+                BufferedOutputStream(FileOutputStream(destFile), IO_BUFFER_BYTES).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        onCancelCheck()
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                    }
+                    out.flush()
+                }
+            }
+        }
+    }
+
+    /**
+     * Reads an exact byte slice `[offset, offset + maxBytes)` from SFTP reusing a pooled
+     * `ChannelSftp` (`0` channel open/close handshakes!) with pipelined `bulkRequests` (`8` = `256 KB`
+     * single-RTT burst for `MediaDataSource` & EXIF `256 KB` probes).
      */
     suspend fun readRangeBytes(
         peer: LanPeer,
@@ -332,17 +431,23 @@ class BlinkSftpClient {
         private const val IO_BUFFER_BYTES = 256 * 1024
         private const val PROBE_BULK_REQUESTS = 2
         private const val LIGHT_BULK_REQUESTS = 4
+        private const val BLOCK_256K_BULK_REQUESTS = 8
+        private const val BULK_THUMB_REQUESTS = 24
         private const val TRANSFER_BULK_REQUESTS = 32
-        private const val MAX_IDLE_CHANNELS_PER_HOST = 4
-        private const val CHANNEL_IDLE_TTL_MS = 60_000L
+        private const val MAX_IDLE_CHANNELS_PER_HOST = 6
+        private const val CHANNEL_IDLE_TTL_MS = 90_000L
 
         private val poolLock = Any()
         private val controlSessionPool = ConcurrentHashMap<String, Session>()
+        private val thumbBulkSessionPool = ConcurrentHashMap<String, Session>()
         private val streamingSessionPool = ConcurrentHashMap<String, Session>()
         private val idleChannels = HashMap<String, ArrayDeque<IdleSftpChannel>>()
 
-        private fun sessionMapFor(lane: SftpSessionLane): ConcurrentHashMap<String, Session> =
-            if (lane == SftpSessionLane.STREAMING) streamingSessionPool else controlSessionPool
+        internal fun sessionMapFor(lane: SftpSessionLane): ConcurrentHashMap<String, Session> = when (lane) {
+            SftpSessionLane.CONTROL -> controlSessionPool
+            SftpSessionLane.THUMB_BULK -> thumbBulkSessionPool
+            SftpSessionLane.STREAMING -> streamingSessionPool
+        }
 
         private fun resolveCredentials(peer: LanPeer, credentials: PeerCredentials?): PeerCredentials {
             return when {
@@ -394,9 +499,7 @@ class BlinkSftpClient {
                 val existing = targetMap[key]
                 if (existing != null && existing.isConnected) return existing
                 targetMap.remove(key)
-                if (lane == SftpSessionLane.CONTROL) {
-                    clearIdleChannelsLocked(key)
-                }
+                clearIdleChannelsLocked(key)
             }
 
             val jsch = JSch().apply {
@@ -436,7 +539,6 @@ class BlinkSftpClient {
                 connect(8_000)
             }
 
-            // Record negotiated host key fingerprint in TOFU registry
             runCatching {
                 fresh.hostKey?.let { hk -> SftpHostFingerprintRegistry.add(hk, null) }
             }
@@ -481,9 +583,7 @@ class BlinkSftpClient {
                 val cur = targetMap[key]
                 if (cur != null && (failedSession == null || cur === failedSession || !cur.isConnected)) {
                     toClose = targetMap.remove(key)
-                    if (lane == SftpSessionLane.CONTROL) {
-                        clearIdleChannelsLocked(key)
-                    }
+                    clearIdleChannelsLocked(key)
                 }
             }
             toClose?.let { runCatching { it.disconnect() } }
@@ -493,9 +593,10 @@ class BlinkSftpClient {
             peer: LanPeer,
             credentials: PeerCredentials?,
             bulkRequests: Int,
-            requireAuthCheck: Boolean = true
+            requireAuthCheck: Boolean = true,
+            lane: SftpSessionLane = SftpSessionLane.CONTROL
         ): Triple<String, Session, ChannelSftp> {
-            val key = poolKeyFor(peer, credentials, SftpSessionLane.CONTROL)
+            val key = poolKeyFor(peer, credentials, lane)
             val now = System.currentTimeMillis()
             synchronized(poolLock) {
                 val q = idleChannels[key]
@@ -513,7 +614,7 @@ class BlinkSftpClient {
                     }
                 }
             }
-            val session = acquireOrConnectSession(peer, credentials, requireAuthCheck, SftpSessionLane.CONTROL)
+            val session = acquireOrConnectSession(peer, credentials, requireAuthCheck, lane)
             val channel = (session.openChannel("sftp") as ChannelSftp).apply {
                 runCatching { setBulkRequests(bulkRequests) }
                 connect(8_000)
@@ -521,15 +622,21 @@ class BlinkSftpClient {
             return Triple(key, session, channel)
         }
 
-        private fun recycleChannel(key: String, session: Session, channel: ChannelSftp) {
+        private fun recycleChannel(
+            key: String,
+            session: Session,
+            channel: ChannelSftp,
+            lane: SftpSessionLane
+        ) {
             if (!session.isConnected || !channel.isConnected || channel.isClosed) {
                 runCatching { channel.disconnect() }
                 return
             }
             val now = System.currentTimeMillis()
+            val targetMap = sessionMapFor(lane)
             var overflow: ChannelSftp? = null
             synchronized(poolLock) {
-                if (controlSessionPool[key] !== session) {
+                if (targetMap[key] !== session) {
                     overflow = channel
                 } else {
                     val q = idleChannels.getOrPut(key) { ArrayDeque() }
@@ -553,6 +660,7 @@ class BlinkSftpClient {
             credentials: PeerCredentials?,
             bulkRequests: Int = LIGHT_BULK_REQUESTS,
             requireAuthCheck: Boolean = true,
+            lane: SftpSessionLane = SftpSessionLane.CONTROL,
             block: (ChannelSftp) -> T
         ): T {
             var attempt = 0
@@ -562,7 +670,7 @@ class BlinkSftpClient {
                 var channel: ChannelSftp? = null
                 var reusable = false
                 try {
-                    val borrowed = borrowChannel(peer, credentials, bulkRequests, requireAuthCheck)
+                    val borrowed = borrowChannel(peer, credentials, bulkRequests, requireAuthCheck, lane)
                     key = borrowed.first
                     session = borrowed.second
                     channel = borrowed.third
@@ -579,11 +687,11 @@ class BlinkSftpClient {
                         msg.contains("Auth cancel", ignoreCase = true) ||
                         msg.contains("USERAUTH fail", ignoreCase = true)
                     ) {
-                        if (key.isNotEmpty()) evictSessionIfMatches(key, session, SftpSessionLane.CONTROL)
+                        if (key.isNotEmpty()) evictSessionIfMatches(key, session, lane)
                         throw BlinkRemoteException.AuthRequired()
                     }
                     if (session?.isConnected == false && key.isNotEmpty()) {
-                        evictSessionIfMatches(key, session, SftpSessionLane.CONTROL)
+                        evictSessionIfMatches(key, session, lane)
                     }
                     if (attempt == 0) {
                         attempt++
@@ -594,7 +702,7 @@ class BlinkSftpClient {
                     reusable = false
                     if (e is BlinkRemoteException) throw e
                     if (session?.isConnected == false && key.isNotEmpty()) {
-                        evictSessionIfMatches(key, session, SftpSessionLane.CONTROL)
+                        evictSessionIfMatches(key, session, lane)
                     }
                     if (attempt == 0) {
                         attempt++
@@ -606,7 +714,7 @@ class BlinkSftpClient {
                     val sess = session
                     if (ch != null) {
                         if (reusable && sess != null && key.isNotEmpty()) {
-                            recycleChannel(key, sess, ch)
+                            recycleChannel(key, sess, ch, lane)
                         } else {
                             runCatching { ch.disconnect() }
                         }
@@ -670,6 +778,14 @@ class BlinkSftpClient {
             }
         }
 
+        /**
+         * Zero-channel-handshake slice reader:
+         * - For `CONTROL` / `THUMB_BULK`, borrows a warm `ChannelSftp` from `idleChannels`, reads
+         *   exact `[offset, offset + maxBytes)`, cleanly drains/closes the SFTP file handle via `.use`,
+         *   and recycles the channel back to `idleChannels` (eliminating 6-RTT channel setup per slice!).
+         * - For `STREAMING` (ExoPlayer tail `moov` fetch), uses `withPooledChannel` on `STREAMING` too
+         *   so ExoPlayer's `head` + `tail` probes share one warm `STREAMING` channel!
+         */
         internal fun readRangeBytesBlocking(
             peer: LanPeer,
             remotePath: String,
@@ -681,13 +797,13 @@ class BlinkSftpClient {
         ): ByteArray? {
             if (offset < 0L || maxBytes <= 0) return ByteArray(0)
             val bulk = when {
-                maxBytes <= 128 * 1024 -> PROBE_BULK_REQUESTS
-                maxBytes <= 512 * 1024 -> LIGHT_BULK_REQUESTS
+                maxBytes <= 64 * 1024 -> PROBE_BULK_REQUESTS
+                maxBytes <= 256 * 1024 -> BLOCK_256K_BULK_REQUESTS
                 else -> 16
             }
             return try {
                 val target = normalizeSftpPath(remotePath)
-                withFreshChannelOnPooledSession(
+                withPooledChannel(
                     peer = peer,
                     credentials = credentials,
                     bulkRequests = bulk,

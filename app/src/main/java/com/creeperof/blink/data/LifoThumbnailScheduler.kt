@@ -76,7 +76,7 @@ class LifoPermitScheduler(private val maxPermits: Int) {
 }
 
 /**
- * Fling-only scroll velocity coordinator (`v0.9.7` zero-latency normal scroll):
+ * Fling-only scroll velocity coordinator (`v0.9.8` zero-latency normal scroll + prefetch gating):
  * - Normal / slow finger scrolling has **0ms artificial delay** so thumbnails start loading on frame 0!
  * - Only when high-velocity inertial flinging occurs (`notifyFastScrollTick`) do transient rows wait
  *   a tight `55ms` quiet window so Compose cancels off-screen rows before touching the network.
@@ -87,6 +87,10 @@ object ThumbnailScrollCoordinator {
 
     fun notifyFastScrollTick(nowMs: Long = System.currentTimeMillis()) {
         lastFastScrollTickMs.set(nowMs)
+    }
+
+    fun isFlinging(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return (nowMs - lastFastScrollTickMs.get()) < FLING_QUIET_WINDOW_MS
     }
 
     suspend fun awaitScrollSettled() {

@@ -105,6 +105,9 @@ import com.creeperof.blink.data.FolderChildCountCache
 import com.creeperof.blink.data.FolderTreeSizeCache
 import com.creeperof.blink.data.LocalFileItem
 import com.creeperof.blink.data.RemoteThumbRequest
+import com.creeperof.blink.data.RemoteThumbnailPrefetcher
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import com.creeperof.blink.data.StorageSpaceInfo
 import com.creeperof.blink.data.ViewLayoutMode
 import com.creeperof.blink.data.WaterfallOrientation
@@ -144,6 +147,44 @@ private fun ObserveFastScrollIndex(indexProvider: () -> Int) {
             }
             lastIdx = curIdx
             lastTs = now
+        }
+    }
+}
+
+private val PREFETCH_HEADER_SENTINEL = WebDavEntry(
+    name = "",
+    remotePath = "",
+    isDirectory = true,
+    sizeBytes = 0L,
+    lastModified = 0L
+)
+
+@Composable
+private fun ObserveRemoteThumbnailPrefetch(
+    scrollKey: String,
+    orderedEntries: List<WebDavEntry>,
+    viewportRangeProvider: () -> Pair<Int, Int>,
+    remoteThumbProvider: (WebDavEntry) -> RemoteThumbRequest?,
+    isRemoteEntrySaved: (WebDavEntry) -> Boolean
+) {
+    val ctx = LocalContext.current
+    LaunchedEffect(scrollKey, orderedEntries) {
+        if (orderedEntries.isEmpty()) return@LaunchedEffect
+        snapshotFlow(viewportRangeProvider).collectLatest { (firstIdx, visCount) ->
+            delay(140L)
+            val candidates = RemoteThumbnailPrefetcher.selectCandidateSlice(
+                entries = orderedEntries,
+                firstVisibleItemIndex = firstIdx,
+                visibleItemCount = visCount
+            )
+            if (candidates.isNotEmpty()) {
+                RemoteThumbnailPrefetcher.runIdlePrefetchPass(
+                    context = ctx,
+                    candidates = candidates,
+                    thumbProvider = remoteThumbProvider,
+                    isSavedLocally = isRemoteEntrySaved
+                )
+            }
         }
     }
 }
@@ -978,6 +1019,11 @@ fun PaneContentView(
                             keyOf = { it.remotePath }
                         )
                     }
+                    val alignedPrefetchEntries = remember(flatEntries) {
+                        flatEntries.map { entry ->
+                            if (entry is GroupedRenderEntry.Item) entry.value else PREFETCH_HEADER_SENTINEL
+                        }
+                    }
                     val locateTargetNorm = pane.locateTargetKey?.trimEnd('/')
 
                     when {
@@ -1008,6 +1054,19 @@ fun PaneContentView(
                                         } else 1f
                                     }
                                 }
+                                ObserveRemoteThumbnailPrefetch(
+                                    scrollKey = scrollKey,
+                                    orderedEntries = entries,
+                                    viewportRangeProvider = {
+                                        val rIdx = listState.firstVisibleItemIndex.coerceAtLeast(0)
+                                        val visRows = listState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: 4
+                                        val startItem = rows.take(rIdx).sumOf { it.size }
+                                        val countItems = rows.drop(rIdx).take(visRows).sumOf { it.size }.coerceAtLeast(waterfallColumns * 2)
+                                        startItem to countItems
+                                    },
+                                    remoteThumbProvider = remoteThumbProvider,
+                                    isRemoteEntrySaved = isRemoteEntrySaved
+                                )
                                 LaunchedEffect(locateTargetNorm, pane.locatePulseToken, rows.size) {
                                     val target = locateTargetNorm ?: return@LaunchedEffect
                                     val rowIdx = rows.indexOfFirst { r -> r.any { it.first.remotePath.trimEnd('/') == target } }
@@ -1072,6 +1131,16 @@ fun PaneContentView(
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val staggeredState = rememberLazyStaggeredGridState(saved.first, saved.second)
                                 ObserveFastScrollIndex { staggeredState.firstVisibleItemIndex }
+                                ObserveRemoteThumbnailPrefetch(
+                                    scrollKey = scrollKey,
+                                    orderedEntries = entries,
+                                    viewportRangeProvider = {
+                                        val vis = staggeredState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: (waterfallColumns * 3)
+                                        staggeredState.firstVisibleItemIndex to vis
+                                    },
+                                    remoteThumbProvider = remoteThumbProvider,
+                                    isRemoteEntrySaved = isRemoteEntrySaved
+                                )
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
@@ -1123,6 +1192,16 @@ fun PaneContentView(
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val gridState = rememberLazyGridState(saved.first, saved.second)
                                 ObserveFastScrollIndex { gridState.firstVisibleItemIndex }
+                                ObserveRemoteThumbnailPrefetch(
+                                    scrollKey = scrollKey,
+                                    orderedEntries = alignedPrefetchEntries,
+                                    viewportRangeProvider = {
+                                        val vis = gridState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: (gridColumns * 4)
+                                        gridState.firstVisibleItemIndex to vis
+                                    },
+                                    remoteThumbProvider = remoteThumbProvider,
+                                    isRemoteEntrySaved = isRemoteEntrySaved
+                                )
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
@@ -1202,6 +1281,16 @@ fun PaneContentView(
                                 val saved = scrollPositions[scrollKey] ?: (0 to 0)
                                 val listState = rememberLazyListState(saved.first, saved.second)
                                 ObserveFastScrollIndex { listState.firstVisibleItemIndex }
+                                ObserveRemoteThumbnailPrefetch(
+                                    scrollKey = scrollKey,
+                                    orderedEntries = alignedPrefetchEntries,
+                                    viewportRangeProvider = {
+                                        val vis = listState.layoutInfo.visibleItemsInfo.size.takeIf { it > 0 } ?: 10
+                                        listState.firstVisibleItemIndex to vis
+                                    },
+                                    remoteThumbProvider = remoteThumbProvider,
+                                    isRemoteEntrySaved = isRemoteEntrySaved
+                                )
                                 DisposableEffect(scrollKey) {
                                     onDispose {
                                         scrollPositions[scrollKey] = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset

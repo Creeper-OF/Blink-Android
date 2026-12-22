@@ -11,6 +11,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -425,8 +426,18 @@ class BlinkWebDavClient(
         maxBytes: Int,
         credentials: PeerCredentials? = null
     ): ByteArray? = withContext(Dispatchers.IO) {
-        if (offset < 0L || maxBytes <= 0) return@withContext ByteArray(0)
-        runCatching {
+        readRangeBytesBlocking(peer, remotePath, offset, maxBytes, credentials)
+    }
+
+    internal fun readRangeBytesBlocking(
+        peer: LanPeer,
+        remotePath: String,
+        offset: Long,
+        maxBytes: Int,
+        credentials: PeerCredentials? = null
+    ): ByteArray? {
+        if (offset < 0L || maxBytes <= 0) return ByteArray(0)
+        return runCatching {
             val endInclusive = offset + maxBytes.toLong() - 1L
             val reqBuilder = Request.Builder()
                 .url(buildDavUrl(peer, remotePath))
@@ -438,7 +449,6 @@ class BlinkWebDavClient(
                 if (resp.code !in 200..299) return@runCatching null
                 resp.body?.byteStream()?.use { input ->
                     if (resp.code == 200 && offset > 0L) {
-                        // Server ignored Range header; only skip safely when offset is small (<= 16 MiB)
                         if (offset > 16L * 1024L * 1024L || !skipFully(input, offset)) {
                             return@runCatching null
                         }
@@ -454,6 +464,94 @@ class BlinkWebDavClient(
                 }
             }
         }.getOrNull()
+    }
+
+    /**
+     * Pure in-memory bounded WebDAV image reader (`0` `.blinktmp` / `.blinktmp.meta` disk writes).
+     */
+    suspend fun readBoundedBytes(
+        peer: LanPeer,
+        remotePath: String,
+        expectedSize: Long,
+        maxBytes: Int,
+        credentials: PeerCredentials? = null,
+        onCancelCheck: () -> Unit = {}
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (maxBytes <= 0 || expectedSize > maxBytes.toLong()) return@withContext null
+        val reqBuilder = Request.Builder()
+            .url(buildDavUrl(peer, remotePath))
+            .get()
+            .header("Accept-Encoding", "identity")
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code !in 200..299) return@withContext null
+            val body = resp.body ?: return@withContext null
+            val len = body.contentLength()
+            if (len > maxBytes.toLong()) return@withContext null
+            body.byteStream().use { input ->
+                val known = when {
+                    expectedSize in 1L..maxBytes.toLong() -> expectedSize.toInt()
+                    len in 1L..maxBytes.toLong() -> len.toInt()
+                    else -> -1
+                }
+                if (known > 0) {
+                    val buf = ByteArray(known)
+                    var total = 0
+                    while (total < known) {
+                        onCancelCheck()
+                        val chunk = minOf(64 * 1024, known - total)
+                        val r = input.read(buf, total, chunk)
+                        if (r <= 0) break
+                        total += r
+                    }
+                    if (total == known) buf else buf.copyOf(total)
+                } else {
+                    val out = ByteArrayOutputStream(256 * 1024)
+                    val scratch = ByteArray(64 * 1024)
+                    var total = 0
+                    while (total <= maxBytes) {
+                        onCancelCheck()
+                        val r = input.read(scratch)
+                        if (r <= 0) break
+                        total += r
+                        if (total > maxBytes) return@use null
+                        out.write(scratch, 0, r)
+                    }
+                    out.toByteArray()
+                }
+            }
+        }
+    }
+
+    suspend fun streamToTempRaw(
+        peer: LanPeer,
+        remotePath: String,
+        destFile: File,
+        credentials: PeerCredentials? = null,
+        onCancelCheck: () -> Unit = {}
+    ) = withContext(Dispatchers.IO) {
+        destFile.parentFile?.mkdirs()
+        val reqBuilder = Request.Builder()
+            .url(buildDavUrl(peer, remotePath))
+            .get()
+            .header("Accept-Encoding", "identity")
+        buildAuthHeader(credentials)?.let { reqBuilder.header("Authorization", it) }
+        clientFor(peer).newCall(reqBuilder.build()).execute().use { resp ->
+            checkResponseCode(resp.code, resp.message)
+            val body = resp.body ?: throw IOException("响应内容为空")
+            body.byteStream().use { input ->
+                BufferedOutputStream(FileOutputStream(destFile), IO_BUFFER_BYTES).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        onCancelCheck()
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                    }
+                    out.flush()
+                }
+            }
+        }
     }
 
     private fun skipFully(input: InputStream, bytesToSkip: Long): Boolean {

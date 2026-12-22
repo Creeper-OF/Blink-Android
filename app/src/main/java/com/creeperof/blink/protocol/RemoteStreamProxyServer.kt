@@ -177,10 +177,14 @@ object RemoteStreamProxyServer {
         }
     }
 
-    internal fun peekHotSliceForUrl(streamUrl: String): HotMediaSlice? {
-        val token = streamUrl.substringAfter("/stream/", "").substringBefore('/').substringBefore('?')
+    internal fun peekHotSliceByToken(token: String): HotMediaSlice? {
         if (token.isEmpty()) return null
         return synchronized(hotCacheLock) { hotSlicesLru[token] }
+    }
+
+    internal fun peekHotSliceForUrl(streamUrl: String): HotMediaSlice? {
+        val token = streamUrl.substringAfter("/stream/", "").substringBefore('/').substringBefore('?')
+        return peekHotSliceByToken(token)
     }
 
     internal fun putHotHeadSlice(token: String, bytes: ByteArray) {
@@ -231,7 +235,7 @@ object RemoteStreamProxyServer {
         targetsLru[token]
     }
 
-    private fun computeDeterministicToken(
+    internal fun computeDeterministicToken(
         peer: LanPeer,
         remotePath: String,
         credentials: PeerCredentials?
@@ -470,7 +474,7 @@ object RemoteStreamProxyServer {
 
     private fun probeSftpLength(target: StreamTarget, isThumbnail: Boolean): Long = runCatching {
         val lane = if (isThumbnail) SftpSessionLane.CONTROL else SftpSessionLane.STREAMING
-        BlinkSftpClient.withFreshChannelOnPooledSession(
+        BlinkSftpClient.withPooledChannel(
             peer = target.peer,
             credentials = target.credentials,
             bulkRequests = 2,

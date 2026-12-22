@@ -134,7 +134,7 @@ fun LocalFileThumbnail(
                 .data(item.file)
                 .memoryCacheKey(cacheKey)
                 .size(160)
-                .crossfade(100)
+                .crossfade(70)
                 .build()
         }
         Box(
@@ -176,7 +176,7 @@ fun LocalFileThumbnail(
                 .diskCacheKey(cacheKey)
                 .size(256)
                 .allowRgb565(item.extension != "png" && item.extension != "webp")
-                .crossfade(100)
+                .crossfade(70)
                 .build()
         }
         Box(
@@ -278,7 +278,7 @@ fun RemoteEntryThumbnail(
             .memoryCacheKey(cacheKey)
             .size(targetPx)
             .allowRgb565(!preserveAlpha)
-            .crossfade(100)
+            .crossfade(70)
             .build()
     }
 
