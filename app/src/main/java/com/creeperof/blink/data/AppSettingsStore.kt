@@ -6,6 +6,7 @@ import android.os.Environment
 import android.os.StatFs
 import android.os.storage.StorageManager
 import com.creeperof.blink.protocol.ClipboardSyncProtocol
+import com.creeperof.blink.protocol.UpdateRouteMode
 import org.json.JSONObject
 import java.io.File
 
@@ -356,6 +357,14 @@ class AppSettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_ALLOW_BACKGROUND_RESIDENT, false)
         set(value) { prefs.edit().putBoolean(KEY_ALLOW_BACKGROUND_RESIDENT, value).apply() }
 
+    var updateRouteMode: UpdateRouteMode
+        get() = UpdateRouteMode.fromCode(prefs.getString(KEY_UPDATE_ROUTE_MODE, UpdateRouteMode.MIRROR_AUTO.code))
+        set(value) { prefs.edit().putString(KEY_UPDATE_ROUTE_MODE, value.code).apply() }
+
+    var customUpdateMirrorUrl: String
+        get() = prefs.getString(KEY_CUSTOM_UPDATE_MIRROR_URL, "").orEmpty()
+        set(value) { prefs.edit().putString(KEY_CUSTOM_UPDATE_MIRROR_URL, value.trim()).apply() }
+
     companion object {
         private const val KEY_SHOW_SYSTEM = "show_system_storage"
         private const val KEY_SHOW_HIDDEN = "show_hidden_files"
@@ -386,6 +395,8 @@ class AppSettingsStore(context: Context) {
         private const val KEY_BOOT_AUTO_START = "boot_auto_start"
         private const val KEY_ALLOW_BACKGROUND_RESIDENT = "allow_background_resident"
         private const val KEY_HOME_TILE_ORDER = "home_tile_order_v1"
+        private const val KEY_UPDATE_ROUTE_MODE = "update_route_mode_v1"
+        private const val KEY_CUSTOM_UPDATE_MIRROR_URL = "custom_update_mirror_url_v1"
 
         fun queryExternalVolumes(context: Context): List<ExternalStorageVolume> {
             val found = LinkedHashMap<String, ExternalStorageVolume>()
