@@ -597,9 +597,10 @@ fun PaneContentView(
                                 }
                             }
 
-                            // Non-blocking background size aggregation for subfolders in current LocalDir
+                            val isRootSlashDir = mode is PaneMode.LocalDir && mode.path.trimEnd('/').ifEmpty { "/" } == "/"
+                            // Non-blocking background size aggregation for subfolders in current LocalDir (skip / partition mounts)
                             LaunchedEffect(mode, items) {
-                                if (mode is PaneMode.LocalDir && !isShowingRecursiveResults) {
+                                if (mode is PaneMode.LocalDir && !isRootSlashDir && !isShowingRecursiveResults) {
                                     items.asSequence().filter { it.isDirectory }.take(48).forEach { dirItem ->
                                         FolderTreeSizeCache.requestAsync(dirItem.file)
                                     }
@@ -628,7 +629,7 @@ fun PaneContentView(
                                     keyOf = { it.path }
                                 )
                             }
-                            val locateTargetNorm = pane.locateTargetKey?.trimEnd('/')
+                            val locateTargetNorm = pane.locateTargetKey?.let { it.trimEnd('/').ifEmpty { "/" } }
 
                             when {
                                 items.isEmpty() -> Text(
@@ -815,7 +816,7 @@ fun PaneContentView(
                                                         val item = entry.value
                                                         val folderBytes = if (item.isDirectory) {
                                                             FolderTreeSizeCache.peek(item.path).also {
-                                                                if (it == null && mode is PaneMode.LocalDir) FolderTreeSizeCache.requestAsync(item.file)
+                                                                if (it == null && mode is PaneMode.LocalDir && !isRootSlashDir) FolderTreeSizeCache.requestAsync(item.file)
                                                             }
                                                         } else null
                                                         LocalFileGridTile(
@@ -889,7 +890,7 @@ fun PaneContentView(
                                                         val item = entry.value
                                                         val folderBytes = if (item.isDirectory) {
                                                             FolderTreeSizeCache.peek(item.path).also {
-                                                                if (it == null && mode is PaneMode.LocalDir) FolderTreeSizeCache.requestAsync(item.file)
+                                                                if (it == null && mode is PaneMode.LocalDir && !isRootSlashDir) FolderTreeSizeCache.requestAsync(item.file)
                                                             }
                                                         } else null
                                                         val effectiveBytes = if (item.isDirectory) (folderBytes ?: 0L) else item.sizeBytes
@@ -1024,7 +1025,7 @@ fun PaneContentView(
                             if (entry is GroupedRenderEntry.Item) entry.value else PREFETCH_HEADER_SENTINEL
                         }
                     }
-                    val locateTargetNorm = pane.locateTargetKey?.trimEnd('/')
+                    val locateTargetNorm = pane.locateTargetKey?.let { it.trimEnd('/').ifEmpty { "/" } }
 
                     when {
                         pane.isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))

@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Environment
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -60,6 +61,10 @@ class LocalFileRepository(
     private val context: Context? = null
 ) {
 
+    private val ownAppDataDir: String? by lazy {
+        runCatching { context?.applicationInfo?.dataDir?.let { BlinkRootShell.normalizePath(it) } }.getOrNull()
+    }
+
     private fun notifyMediaScanner(paths: Collection<String>) {
         val ctx = context?.applicationContext ?: return
         if (paths.isEmpty()) return
@@ -69,16 +74,145 @@ class LocalFileRepository(
         }
     }
 
+    private fun isOwnPrivateAppPath(normPath: String): Boolean {
+        val own = ownAppDataDir ?: return false
+        return normPath == own || normPath.startsWith("$own/")
+    }
+
+    /**
+     * Unified directory entry loader:
+     * 1. For protected Android system/container paths (`/`, `/storage`, `/storage/emulated`, `/data`,
+     *    `/mnt`, `/Android/data`, `/Android/obb`), queries `BlinkRootShell.listDirectory` first so
+     *    rooted devices get complete `uid=0` global-mount-namespace listings and accurate symlink /
+     *    SELinux `isDirectory` metadata (never falsely showing empty folders on entering or returning to `/`).
+     * 2. For standard user external storage (`/storage/emulated/0/...`), uses zero-overhead in-process
+     *    `File.listFiles()` without spawning `su`, falling back to `BlinkRootShell` only if Java `opendir` fails.
+     * 3. On unrooted devices where both `su` and `File.listFiles()` are blocked on `/`, `/storage`, or
+     *    `/storage/emulated`, synthesizes reachable mount hierarchy nodes so upward/downward navigation stays intact.
+     */
+    private fun listRawDirectoryItems(dir: File): List<LocalFileItem> {
+        val normPath = BlinkRootShell.normalizePath(dir.absolutePath)
+        val preferRoot = !isOwnPrivateAppPath(normPath) && requiresRootFirst(normPath)
+
+        if (preferRoot) {
+            BlinkRootShell.listDirectory(normPath)?.let { return it }
+            val javaFiles = if (dir.exists() && dir.isDirectory) {
+                runCatching { dir.listFiles() }.getOrNull()
+            } else null
+            if (!javaFiles.isNullOrEmpty()) {
+                return javaFiles.map { LocalFileItem.fromFile(it) }
+            }
+            return synthesizeNonRootMountEntries(normPath)
+        }
+
+        val javaFiles = if (dir.exists() && dir.isDirectory) {
+            runCatching { dir.listFiles() }.getOrNull()
+        } else null
+        if (javaFiles != null) {
+            return javaFiles.map { LocalFileItem.fromFile(it) }
+        }
+
+        BlinkRootShell.listDirectory(normPath)?.let { return it }
+        return emptyList()
+    }
+
+    private fun synthesizeNonRootMountEntries(normPath: String): List<LocalFileItem> {
+        return when (normPath) {
+            "/" -> {
+                val candidates = listOf(
+                    "acct", "apex", "bin", "cache", "config", "data", "dev", "etc",
+                    "mnt", "odm", "proc", "product", "sdcard", "storage", "sys",
+                    "system", "system_ext", "vendor"
+                )
+                candidates.mapNotNull { name ->
+                    val f = File("/", name)
+                    val reachable = runCatching { f.exists() || f.isDirectory }.getOrDefault(false) ||
+                        name == "storage" || name == "sdcard" || name == "system"
+                    if (reachable) {
+                        LocalFileItem(
+                            file = f,
+                            name = name,
+                            path = "/$name",
+                            isDirectory = true,
+                            sizeBytes = 0L,
+                            lastModified = runCatching { f.lastModified() }.getOrDefault(0L),
+                            childCount = -1
+                        )
+                    } else null
+                }
+            }
+            "/storage" -> {
+                val map = LinkedHashMap<String, LocalFileItem>()
+                val emulated = File("/storage/emulated")
+                map[emulated.absolutePath] = LocalFileItem(
+                    file = emulated,
+                    name = "emulated",
+                    path = "/storage/emulated",
+                    isDirectory = true,
+                    sizeBytes = 0L,
+                    lastModified = runCatching { emulated.lastModified() }.getOrDefault(0L),
+                    childCount = -1
+                )
+                val selfLink = File("/storage/self")
+                if (runCatching { selfLink.exists() || selfLink.isDirectory }.getOrDefault(false)) {
+                    map[selfLink.absolutePath] = LocalFileItem(
+                        file = selfLink,
+                        name = "self",
+                        path = "/storage/self",
+                        isDirectory = true,
+                        sizeBytes = 0L,
+                        lastModified = runCatching { selfLink.lastModified() }.getOrDefault(0L),
+                        childCount = -1
+                    )
+                }
+                context?.let { ctx ->
+                    runCatching { AppSettingsStore.queryExternalVolumes(ctx) }.getOrNull().orEmpty().forEach { vol ->
+                        val vf = File(vol.path)
+                        if (vf.parentFile?.absolutePath == "/storage") {
+                            map[vf.absolutePath] = LocalFileItem(
+                                file = vf,
+                                name = vf.name,
+                                path = vf.absolutePath,
+                                isDirectory = true,
+                                sizeBytes = 0L,
+                                lastModified = runCatching { vf.lastModified() }.getOrDefault(0L),
+                                childCount = -1
+                            )
+                        }
+                    }
+                }
+                map.values.toList()
+            }
+            "/storage/emulated" -> {
+                val extDir = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+                val userZero = if (extDir != null && extDir.parentFile?.absolutePath == "/storage/emulated") {
+                    extDir
+                } else {
+                    File("/storage/emulated/0")
+                }
+                listOf(
+                    LocalFileItem(
+                        file = userZero,
+                        name = userZero.name.ifEmpty { "0" },
+                        path = userZero.absolutePath,
+                        isDirectory = true,
+                        sizeBytes = 0L,
+                        lastModified = runCatching { userZero.lastModified() }.getOrDefault(0L),
+                        childCount = -1
+                    )
+                )
+            }
+            else -> emptyList()
+        }
+    }
+
     suspend fun listDirectory(
         dir: File,
         showHidden: Boolean = false,
         sortSpec: SortSpec = SortSpec()
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
-        if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
-        val raw = dir.listFiles()?.asSequence().orEmpty()
+        val raw = listRawDirectoryItems(dir)
             .filter { showHidden || !it.name.startsWith(".") }
-            .map { LocalFileItem.fromFile(it) }
-            .toList()
         sortItems(raw, sortSpec)
     }
 
@@ -89,10 +223,9 @@ class LocalFileRepository(
         dir: File,
         showHidden: Boolean = false
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
-        if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
-        dir.listFiles()?.asSequence().orEmpty()
+        listRawDirectoryItems(dir)
+            .asSequence()
             .filter { it.isDirectory && (showHidden || !it.name.startsWith(".")) }
-            .map { LocalFileItem.fromFile(it) }
             .sortedBy { it.name.lowercase() }
             .toList()
     }
@@ -614,33 +747,67 @@ class LocalFileRepository(
         maxResults: Int = 200
     ): List<LocalFileItem> = withContext(Dispatchers.IO) {
         val q = query.trim().lowercase()
-        if (q.isEmpty() || !rootDir.exists() || !rootDir.isDirectory) return@withContext emptyList()
+        if (q.isEmpty()) return@withContext emptyList()
+        val rootNorm = BlinkRootShell.normalizePath(rootDir.absolutePath)
+        val rootReadable = (rootDir.exists() && rootDir.isDirectory) ||
+            (requiresRootFirst(rootNorm) && BlinkRootShell.statSingle(rootNorm)?.isDirectory == true)
+        if (!rootReadable) return@withContext emptyList()
+
+        val skipKernelPseudo = SKIP_SEARCH_VIRTUAL_DIRS.none { rootNorm == it || rootNorm.startsWith("$it/") }
         val matches = mutableListOf<LocalFileItem>()
-        val stack = ArrayDeque<File>()
-        stack.add(rootDir)
+        val stack = ArrayDeque<String>()
+        val visitedDirs = HashSet<String>()
+        stack.add(rootNorm)
         var visited = 0
         while (stack.isNotEmpty() && matches.size < maxResults && visited < 30_000) {
             currentCoroutineContext().ensureActive()
-            val cur = stack.removeLast()
-            val children = cur.listFiles() ?: continue
+            val curPath = stack.removeLast()
+            if (!visitedDirs.add(curPath)) continue
+            val children = listRawDirectoryItems(File(curPath))
             for (child in children) {
                 visited++
                 if (!showHidden && child.name.startsWith(".")) continue
                 if (child.name.lowercase().contains(q)) {
-                    matches += LocalFileItem.fromFile(child)
+                    matches += child
                     if (matches.size >= maxResults) break
                 }
-                if (child.isDirectory) stack.add(child)
+                if (child.isDirectory) {
+                    val childNorm = BlinkRootShell.normalizePath(child.path)
+                    if (skipKernelPseudo && SKIP_SEARCH_VIRTUAL_DIRS.any { childNorm == it || childNorm.startsWith("$it/") }) {
+                        continue
+                    }
+                    stack.add(childNorm)
+                }
             }
         }
         matches.sortedWith(compareByDescending<LocalFileItem> { it.isDirectory }.thenBy { it.name.lowercase() })
     }
 
+    private fun pathExists(file: File): Boolean {
+        if (file.exists()) return true
+        val norm = BlinkRootShell.normalizePath(file.absolutePath)
+        if (!isOwnPrivateAppPath(norm) && (requiresRootFirst(norm) || BlinkRootShell.hasActiveRootSession())) {
+            return BlinkRootShell.statSingle(norm)?.exists == true
+        }
+        return false
+    }
+
+    private fun pathIsDirectory(file: File): Boolean {
+        if (file.exists() && file.isDirectory) return true
+        val norm = BlinkRootShell.normalizePath(file.absolutePath)
+        if (!isOwnPrivateAppPath(norm) && (requiresRootFirst(norm) || BlinkRootShell.hasActiveRootSession())) {
+            return BlinkRootShell.statSingle(norm)?.isDirectory == true
+        }
+        return false
+    }
+
     suspend fun createFolder(parent: File, name: String): File = withContext(Dispatchers.IO) {
         val clean = sanitizeName(name)
         val target = File(parent, clean)
-        if (target.exists()) throw IOException("同名文件或文件夹已存在：$clean")
-        if (!target.mkdirs()) throw IOException("无法创建文件夹：$clean")
+        if (pathExists(target)) throw IOException("同名文件或文件夹已存在：$clean")
+        val createdJava = runCatching { target.mkdirs() }.getOrDefault(false)
+        val created = createdJava || BlinkRootShell.mkdirs(target.absolutePath)
+        if (!created) throw IOException("无法创建文件夹：$clean")
         FolderChildCountCache.invalidate(parent.absolutePath)
         FolderTreeSizeCache.invalidateAncestors(parent.absolutePath)
         target
@@ -649,8 +816,10 @@ class LocalFileRepository(
     suspend fun createFile(parent: File, name: String): File = withContext(Dispatchers.IO) {
         val clean = sanitizeName(name)
         val target = File(parent, clean)
-        if (target.exists()) throw IOException("同名文件或文件夹已存在：$clean")
-        if (!target.createNewFile()) throw IOException("无法创建文件：$clean")
+        if (pathExists(target)) throw IOException("同名文件或文件夹已存在：$clean")
+        val createdJava = runCatching { target.createNewFile() }.getOrDefault(false)
+        val created = createdJava || BlinkRootShell.createEmptyFile(target.absolutePath)
+        if (!created) throw IOException("无法创建文件：$clean")
         FolderChildCountCache.invalidate(parent.absolutePath)
         FolderTreeSizeCache.invalidateAncestors(parent.absolutePath)
         notifyMediaScanner(listOf(target.absolutePath))
@@ -661,8 +830,10 @@ class LocalFileRepository(
         val clean = sanitizeName(newName)
         val oldPath = target.absolutePath
         val dest = File(target.parentFile, clean)
-        if (dest.exists()) throw IOException("目标名称已存在：$clean")
-        if (!target.renameTo(dest)) throw IOException("重命名失败")
+        if (pathExists(dest)) throw IOException("目标名称已存在：$clean")
+        val renamedJava = runCatching { target.renameTo(dest) }.getOrDefault(false)
+        val renamed = renamedJava || BlinkRootShell.rename(oldPath, dest.absolutePath)
+        if (!renamed) throw IOException("重命名失败")
         FolderChildCountCache.invalidate(target.parentFile?.absolutePath)
         FolderTreeSizeCache.invalidateAncestors(oldPath)
         FolderTreeSizeCache.invalidateAncestors(dest.absolutePath)
@@ -674,10 +845,16 @@ class LocalFileRepository(
         val deletedPaths = ArrayList<String>(targets.size)
         for (file in targets) {
             currentCoroutineContext().ensureActive()
-            if (!file.exists()) continue
             val abs = file.absolutePath
+            val norm = BlinkRootShell.normalizePath(abs)
+            if (norm == "/") throw IOException("禁止删除系统根目录 /")
+            val existsJava = file.exists()
+            if (!existsJava && !pathExists(file)) continue
             val parentAbs = file.parentFile?.absolutePath
-            val ok = if (file.isDirectory) file.deleteRecursively() else file.delete()
+            val okJava = if (existsJava) {
+                runCatching { if (file.isDirectory) file.deleteRecursively() else file.delete() }.getOrDefault(false)
+            } else false
+            val ok = okJava || BlinkRootShell.deleteRecursively(abs)
             if (!ok) throw IOException("删除失败：${file.name}")
             deletedPaths += abs
             FolderChildCountCache.invalidate(parentAbs)
@@ -692,59 +869,87 @@ class LocalFileRepository(
         conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
         onProgress: (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.IO) {
-        require(destDir.exists() && destDir.isDirectory) { "目标目录不存在" }
+        require(pathIsDirectory(destDir)) { "目标目录不存在" }
         val totalBytes = sources.sumOf { estimateTreeBytes(it) }
         var copiedTotal = 0L
         val touched = ArrayList<String>()
 
         suspend fun streamCopyFile(srcFile: File, dstFile: File, overwrite: Boolean) {
             currentCoroutineContext().ensureActive()
-            if (dstFile.exists() && !overwrite) return
-            dstFile.parentFile?.mkdirs()
-            FileInputStream(srcFile).use { input ->
-                FileOutputStream(dstFile).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        output.write(buf, 0, read)
-                        copiedTotal += read
-                        onProgress(copiedTotal, totalBytes)
+            if (pathExists(dstFile) && !overwrite) return
+            val copiedViaJava = runCatching {
+                dstFile.parentFile?.mkdirs()
+                FileInputStream(srcFile).use { input ->
+                    FileOutputStream(dstFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            copiedTotal += read
+                            onProgress(copiedTotal, totalBytes)
+                        }
+                        output.flush()
                     }
-                    output.flush()
                 }
+                true
+            }.getOrDefault(false)
+
+            if (!copiedViaJava) {
+                dstFile.parentFile?.absolutePath?.let { BlinkRootShell.mkdirs(it) }
+                if (!BlinkRootShell.copyRecursively(srcFile.absolutePath, dstFile.absolutePath)) {
+                    throw IOException("复制失败：${srcFile.name}")
+                }
+                val sz = BlinkRootShell.statSingle(dstFile.absolutePath)?.sizeBytes ?: 0L
+                copiedTotal += sz
+                onProgress(copiedTotal, totalBytes.coerceAtLeast(copiedTotal))
             }
             touched += dstFile.absolutePath
         }
 
         suspend fun copyTree(srcNode: File, dstNode: File, overwrite: Boolean) {
             currentCoroutineContext().ensureActive()
-            if (srcNode.isDirectory) {
-                dstNode.mkdirs()
-                srcNode.listFiles()?.forEach { child ->
-                    copyTree(child, File(dstNode, child.name), overwrite)
+            if (srcNode.exists() && srcNode.isDirectory) {
+                val mkOk = dstNode.mkdirs() || dstNode.isDirectory
+                val children = srcNode.listFiles()
+                if (mkOk && children != null) {
+                    children.forEach { child ->
+                        copyTree(child, File(dstNode, child.name), overwrite)
+                    }
+                    return
                 }
-            } else if (srcNode.isFile) {
+            }
+            if (pathIsDirectory(srcNode)) {
+                if (overwrite && pathExists(dstNode)) {
+                    BlinkRootShell.deleteRecursively(dstNode.absolutePath)
+                }
+                if (!BlinkRootShell.copyRecursively(srcNode.absolutePath, dstNode.absolutePath)) {
+                    throw IOException("复制文件夹失败：${srcNode.name}")
+                }
+            } else {
                 streamCopyFile(srcNode, dstNode, overwrite)
             }
         }
 
         for (src in sources) {
             currentCoroutineContext().ensureActive()
-            if (!src.exists()) continue
+            if (!pathExists(src)) continue
             val direct = File(destDir, src.name)
             val target = when {
-                !direct.exists() -> direct
+                !pathExists(direct) -> direct
                 conflictPolicy == ConflictPolicy.SKIP -> continue
                 conflictPolicy == ConflictPolicy.OVERWRITE -> direct
                 else -> resolveUniqueDestination(destDir, src.name)
             }
-            if (src.canonicalPath == target.canonicalPath && conflictPolicy == ConflictPolicy.OVERWRITE) {
+            val srcCanon = runCatching { src.canonicalPath }.getOrElse { BlinkRootShell.normalizePath(src.absolutePath) }
+            val dstCanon = runCatching { target.canonicalPath }.getOrElse { BlinkRootShell.normalizePath(target.absolutePath) }
+            if (srcCanon == dstCanon && conflictPolicy == ConflictPolicy.OVERWRITE) {
                 continue
             }
-            if (src.isDirectory) {
-                if (target.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
+            if (pathIsDirectory(src)) {
+                val sepPrefix = if (srcCanon == "/") "/" else "$srcCanon/"
+                if (dstCanon.startsWith(sepPrefix)) {
                     throw IOException("不能将文件夹复制到其自身子目录中")
                 }
                 copyTree(src, target, overwrite = conflictPolicy == ConflictPolicy.OVERWRITE)
@@ -763,32 +968,48 @@ class LocalFileRepository(
         conflictPolicy: ConflictPolicy = ConflictPolicy.AUTO_RENAME,
         onProgress: (bytesMoved: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ) = withContext(Dispatchers.IO) {
-        require(destDir.exists() && destDir.isDirectory) { "目标目录不存在" }
+        require(pathIsDirectory(destDir)) { "目标目录不存在" }
         val totalBytes = sources.sumOf { estimateTreeBytes(it) }
         var movedBytes = 0L
         val touched = ArrayList<String>()
+        val destCanonDir = runCatching { destDir.canonicalPath }.getOrElse { BlinkRootShell.normalizePath(destDir.absolutePath) }
 
         for (src in sources) {
             currentCoroutineContext().ensureActive()
-            if (!src.exists()) continue
-            if (src.parentFile?.canonicalPath == destDir.canonicalPath) continue
+            if (!pathExists(src)) continue
+            val srcParentCanon = src.parentFile?.let { p ->
+                runCatching { p.canonicalPath }.getOrElse { BlinkRootShell.normalizePath(p.absolutePath) }
+            }
+            if (srcParentCanon == destCanonDir) continue
             val srcSize = estimateTreeBytes(src)
             val oldPath = src.absolutePath
             val oldParent = src.parentFile?.absolutePath
             val direct = File(destDir, src.name)
             val target = when {
-                !direct.exists() -> direct
+                !pathExists(direct) -> direct
                 conflictPolicy == ConflictPolicy.SKIP -> continue
                 conflictPolicy == ConflictPolicy.OVERWRITE -> {
-                    if (direct.isDirectory) direct.deleteRecursively() else direct.delete()
+                    val delJava = runCatching {
+                        if (direct.isDirectory) direct.deleteRecursively() else direct.delete()
+                    }.getOrDefault(false)
+                    if (!delJava) BlinkRootShell.deleteRecursively(direct.absolutePath)
                     direct
                 }
                 else -> resolveUniqueDestination(destDir, src.name)
             }
-            if (src.isDirectory && target.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
-                throw IOException("不能将文件夹移动到其自身子目录中")
+            val srcCanon = runCatching { src.canonicalPath }.getOrElse { BlinkRootShell.normalizePath(src.absolutePath) }
+            val dstCanon = runCatching { target.canonicalPath }.getOrElse { BlinkRootShell.normalizePath(target.absolutePath) }
+            if (pathIsDirectory(src)) {
+                val sepPrefix = if (srcCanon == "/") "/" else "$srcCanon/"
+                if (dstCanon.startsWith(sepPrefix)) {
+                    throw IOException("不能将文件夹移动到其自身子目录中")
+                }
             }
-            if (src.renameTo(target)) {
+            val movedDirect = runCatching { src.renameTo(target) }.getOrDefault(false) ||
+                (requiresRootFirst(BlinkRootShell.normalizePath(oldPath)) || requiresRootFirst(destCanonDir)) &&
+                BlinkRootShell.rename(oldPath, target.absolutePath)
+
+            if (movedDirect) {
                 movedBytes += srcSize
                 onProgress(movedBytes, totalBytes)
                 touched += oldPath
@@ -798,7 +1019,8 @@ class LocalFileRepository(
                 copyFiles(listOf(src), destDir, conflictPolicy) { subCopied, _ ->
                     onProgress(baseMoved + subCopied, totalBytes)
                 }
-                if (src.isDirectory) src.deleteRecursively() else src.delete()
+                val delJava = runCatching { if (src.isDirectory) src.deleteRecursively() else src.delete() }.getOrDefault(false)
+                if (!delJava) BlinkRootShell.deleteRecursively(oldPath)
                 movedBytes = baseMoved + srcSize
                 onProgress(movedBytes, totalBytes)
                 touched += oldPath
@@ -923,7 +1145,9 @@ class LocalFileRepository(
     }
 
     private fun estimateTreeBytes(node: File): Long {
-        if (!node.exists()) return 0L
+        if (!node.exists()) {
+            return BlinkRootShell.statSingle(node.absolutePath)?.sizeBytes ?: 0L
+        }
         if (node.isFile) return node.length()
         var sum = 0L
         node.walkTopDown().filter { it.isFile }.forEach { sum += it.length() }
@@ -932,12 +1156,12 @@ class LocalFileRepository(
 
     private fun resolveUniqueDestination(destDir: File, fileName: String): File {
         var candidate = File(destDir, fileName)
-        if (!candidate.exists()) return candidate
+        if (!pathExists(candidate)) return candidate
         val dot = fileName.lastIndexOf('.')
         val stem = if (dot > 0) fileName.substring(0, dot) else fileName
         val ext = if (dot > 0) fileName.substring(dot) else ""
         var index = 1
-        while (candidate.exists()) {
+        while (pathExists(candidate)) {
             candidate = File(destDir, "$stem ($index)$ext")
             index++
         }
@@ -953,6 +1177,26 @@ class LocalFileRepository(
     }
 
     companion object {
+        private val SKIP_SEARCH_VIRTUAL_DIRS = setOf("/proc", "/sys", "/dev")
+
+        /**
+         * Returns `true` for Android system & container paths where unprivileged `untrusted_app`
+         * `File.listFiles()` / `File.isDirectory` either returns `null` (`EACCES` / SELinux denial),
+         * returns a filtered empty array, or fails `getattr` on child directories like `/data`.
+         */
+        internal fun requiresRootFirst(normPath: String): Boolean {
+            if (normPath == "/" || normPath == "/storage" || normPath == "/storage/emulated") return true
+            if (normPath == "/data" || normPath.startsWith("/data/")) return true
+            if (normPath == "/mnt" || normPath.startsWith("/mnt/")) return true
+            if (normPath == "/metadata" || normPath.startsWith("/metadata/")) return true
+            if (normPath == "/efs" || normPath.startsWith("/efs/")) return true
+            if (normPath == "/cache" || normPath.startsWith("/cache/")) return true
+            if (normPath == "/acct" || normPath.startsWith("/acct/")) return true
+            if (normPath == "/config" || normPath.startsWith("/config/")) return true
+            if (normPath.contains("/Android/data") || normPath.contains("/Android/obb")) return true
+            return false
+        }
+
         fun sortItems(
             items: List<LocalFileItem>,
             spec: SortSpec,

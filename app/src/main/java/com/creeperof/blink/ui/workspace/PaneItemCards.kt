@@ -718,7 +718,7 @@ internal fun LocalFileListRow(
     var dirCount by remember(item.path, item.lastModified, showHidden) { mutableStateOf(initialDirCount) }
     LaunchedEffect(item.path, item.lastModified, showHidden) {
         if (item.isDirectory && dirCount < 0) {
-            dirCount = withContext(Dispatchers.IO) { FolderChildCountCache.resolve(item.file, showHidden) }
+            dirCount = withContext(Dispatchers.IO) { FolderChildCountCache.resolve(item.file, showHidden, item.lastModified) }
         }
     }
 
@@ -803,12 +803,13 @@ internal fun LocalFileListRow(
                         if (isLocated) LocateTargetPill()
                         if (diffBadge != null) DiffBadgePill(diffBadge)
                     }
+                    val timeSuffix = if (item.lastModified > 0L) " · ${dateFmt.format(Date(item.lastModified))}" else ""
                     val meta = if (item.isDirectory) {
                         val cntLabel = if (dirCount >= 0) "$dirCount 项" else "文件夹"
                         val sizePart = if (folderSizeBytes != null) " · ${formatFileSize(folderSizeBytes)}" else ""
-                        "$cntLabel$sizePart · ${dateFmt.format(Date(item.lastModified))}"
+                        "$cntLabel$sizePart$timeSuffix"
                     } else {
-                        "${formatFileSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModified))}"
+                        "${formatFileSize(item.sizeBytes)}$timeSuffix"
                     }
                     val fullMeta = if (showParentPath) {
                         val parent = item.file.parentFile?.absolutePath ?: "/"
@@ -884,7 +885,7 @@ internal fun LocalFileGridTile(
     var dirCount by remember(item.path, item.lastModified, showHidden) { mutableStateOf(initialDirCount) }
     LaunchedEffect(item.path, item.lastModified, showHidden, dense) {
         if (item.isDirectory && !dense && dirCount < 0) {
-            dirCount = withContext(Dispatchers.IO) { FolderChildCountCache.resolve(item.file, showHidden) }
+            dirCount = withContext(Dispatchers.IO) { FolderChildCountCache.resolve(item.file, showHidden, item.lastModified) }
         }
     }
     val shape = RoundedCornerShape(if (dense) 10.dp else 14.dp)

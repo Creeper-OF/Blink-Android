@@ -10,17 +10,13 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.TextButton
-import com.creeperof.blink.ui.components.rememberBlinkToastState
-import com.creeperof.blink.ui.components.BlinkHudToastOverlay
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,27 +33,58 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.creeperof.blink.data.BlinkRootShell
+import com.creeperof.blink.ui.components.BlinkHudToastOverlay
+import com.creeperof.blink.ui.components.rememberBlinkToastState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 
 private const val MAX_INLINE_TEXT_BYTES = 2 * 1024 * 1024L
 
 val EDITABLE_TEXT_EXTENSIONS = setOf(
     "txt", "md", "json", "xml", "log", "ini", "conf", "cfg", "yaml", "yml",
     "kt", "kts", "java", "cpp", "cc", "c", "h", "hpp", "py", "js", "ts",
-    "html", "htm", "css", "sh", "bat", "ps1", "csv", "properties", "gradle", "toml"
+    "html", "htm", "css", "sh", "bat", "ps1", "csv", "properties", "gradle", "toml",
+    "prop", "rc", "list", "env"
+)
+
+private val EDITABLE_EXTENSIONLESS_NAMES = setOf(
+    "hosts", "fstab", "passwd", "group", "cmdline", "mounts", "version"
 )
 
 fun isEditableTextName(name: String, sizeBytes: Long): Boolean {
-    val ext = name.substringAfterLast('.', "").lowercase()
-    return ext in EDITABLE_TEXT_EXTENSIONS && sizeBytes in 0L..MAX_INLINE_TEXT_BYTES
+    if (sizeBytes !in 0L..MAX_INLINE_TEXT_BYTES) return false
+    val lower = name.lowercase()
+    if (lower in EDITABLE_EXTENSIONLESS_NAMES || lower.startsWith("fstab.")) return true
+    val ext = lower.substringAfterLast('.', "")
+    return ext in EDITABLE_TEXT_EXTENSIONS
 }
 
 fun isEditableTextFile(file: File): Boolean {
     if (!file.isFile) return false
     return isEditableTextName(file.name, file.length())
+}
+
+private fun readTextWithRootFallback(file: File): String {
+    return runCatching {
+        file.readText(Charsets.UTF_8)
+    }.recoverCatching { err ->
+        val bytes = BlinkRootShell.readFileBytes(file.absolutePath, MAX_INLINE_TEXT_BYTES)
+            ?: throw err
+        bytes.toString(Charsets.UTF_8)
+    }.getOrThrow()
+}
+
+private fun writeTextWithRootFallback(file: File, content: String) {
+    runCatching {
+        file.writeText(content, Charsets.UTF_8)
+    }.recoverCatching { err ->
+        val ok = BlinkRootShell.writeFileBytes(file.absolutePath, content.toByteArray(Charsets.UTF_8))
+        if (!ok) throw IOException(err.message ?: "无法写入文件（可能为只读分区或无 Root 权限）")
+    }.getOrThrow()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -83,7 +110,7 @@ fun TextEditorScreen(
         isLoading = true
         loadError = null
         val res = withContext(Dispatchers.IO) {
-            runCatching { file.readText(Charsets.UTF_8) }
+            runCatching { readTextWithRootFallback(file) }
         }
         res.fold(
             onSuccess = {
@@ -122,7 +149,7 @@ fun TextEditorScreen(
                         scope.launch {
                             isSaving = true
                             val localRes = withContext(Dispatchers.IO) {
-                                runCatching { file.writeText(content, Charsets.UTF_8) }
+                                runCatching { writeTextWithRootFallback(file, content) }
                             }
                             localRes.fold(
                                 onSuccess = {
@@ -163,7 +190,6 @@ fun TextEditorScreen(
     }
 
     Scaffold(
-
         topBar = {
             TopAppBar(
                 title = {
@@ -185,7 +211,7 @@ fun TextEditorScreen(
                             scope.launch {
                                 isSaving = true
                                 val localRes = withContext(Dispatchers.IO) {
-                                    runCatching { file.writeText(content, Charsets.UTF_8) }
+                                    runCatching { writeTextWithRootFallback(file, content) }
                                 }
                                 localRes.fold(
                                     onSuccess = {

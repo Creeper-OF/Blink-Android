@@ -17,6 +17,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.creeperof.blink.data.AppSettingsStore
 import com.creeperof.blink.data.AppThemeMode
+import com.creeperof.blink.data.BlinkRootShell
 import com.creeperof.blink.data.BookmarkStore
 import com.creeperof.blink.data.CacheManager
 import com.creeperof.blink.data.CategoryFolderGroup
@@ -503,9 +504,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun locateLocalTarget(targetPath: String, paneId: PaneId = _uiState.value.activePane) {
-        val targetFile = File(targetPath)
-        val parentPath = targetFile.parentFile?.absolutePath?.ifEmpty { "/" } ?: internalStoragePath
-        val scopeKey = "local:${parentPath.trimEnd('/').ifEmpty { "/" }}"
+        val normTarget = BlinkRootShell.normalizePath(targetPath)
+        val targetFile = File(normTarget)
+        val parentPath = BlinkRootShell.normalizePath(targetFile.parentFile?.absolutePath ?: internalStoragePath)
+        val scopeKey = "local:$parentPath"
         val resolved = settingsStore.resolveViewPrefs(scopeKey)
         val token = System.nanoTime()
 
@@ -517,14 +519,17 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 remoteRecursiveSearchResults = null
             )
         }
-        val wasSameDir = (_uiState.value.pane(paneId).mode as? PaneMode.LocalDir)?.path?.trimEnd('/') == parentPath.trimEnd('/')
+        val prevNorm = (_uiState.value.pane(paneId).mode as? PaneMode.LocalDir)?.let { BlinkRootShell.normalizePath(it.path) }
+        val wasSameDir = prevNorm == parentPath
         updatePane(paneId) {
             it.copy(
                 mode = PaneMode.LocalDir(parentPath),
+                localItems = if (wasSameDir) it.localItems else emptyList(),
+                isLoading = if (wasSameDir) it.isLoading else true,
                 openedCategoryFolderPath = null,
                 selectedKeys = emptySet(),
                 collapsedGroupIds = emptySet(),
-                locateTargetKey = targetFile.absolutePath,
+                locateTargetKey = normTarget,
                 locatePulseToken = token,
                 error = null,
                 needsAuth = false,
@@ -755,19 +760,33 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 openRemotePeer(mode.peer, normalized, paneId = paneId, fromHub = mode.fromHub)
             }
             else -> {
-                val target = File(input)
+                val normInput = BlinkRootShell.normalizePath(if (input.startsWith("/")) input else "/$input")
+                if (normInput == "/") {
+                    openLocalDir("/", paneId)
+                    return
+                }
+                val target = File(normInput)
                 when {
-                    target.exists() && target.isDirectory -> openLocalDir(target.absolutePath, paneId)
+                    target.exists() && target.isDirectory -> openLocalDir(normInput, paneId)
                     target.exists() && target.isFile -> {
-                        val parent = target.parentFile
-                        if (parent != null && parent.isDirectory) {
-                            locateLocalTarget(target.absolutePath, paneId)
-                            showMessage("已定位到文件：${target.name}")
-                        } else {
-                            showMessage("目标不是有效目录")
+                        locateLocalTarget(normInput, paneId)
+                        showMessage("已定位到文件：${target.name}")
+                    }
+                    else -> {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            val rootStat = BlinkRootShell.statSingle(normInput)
+                            withContext(Dispatchers.Main) {
+                                when {
+                                    rootStat?.exists == true && rootStat.isDirectory -> openLocalDir(normInput, paneId)
+                                    rootStat?.exists == true -> {
+                                        locateLocalTarget(normInput, paneId)
+                                        showMessage("已定位到文件：${target.name}")
+                                    }
+                                    else -> showMessage("目录不存在：$input")
+                                }
+                            }
                         }
                     }
-                    else -> showMessage("目录不存在：$input")
                 }
             }
         }
@@ -812,11 +831,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openLocalDir(path: String, paneId: PaneId = _uiState.value.activePane) {
         setActivePane(paneId)
-        val scopeKey = "local:${path.trimEnd('/').ifEmpty { "/" }}"
+        val cleanPath = BlinkRootShell.normalizePath(path)
+        val scopeKey = "local:$cleanPath"
         val resolved = settingsStore.resolveViewPrefs(scopeKey)
+        val prevPath = (_uiState.value.pane(paneId).mode as? PaneMode.LocalDir)?.let { BlinkRootShell.normalizePath(it.path) }
+        val changingDir = prevPath != cleanPath
         updatePane(paneId) {
             it.copy(
-                mode = PaneMode.LocalDir(path),
+                mode = PaneMode.LocalDir(cleanPath),
+                localItems = if (changingDir) emptyList() else it.localItems,
+                isLoading = if (changingDir) true else it.isLoading,
                 openedCategoryFolderPath = null,
                 selectedKeys = emptySet(),
                 collapsedGroupIds = emptySet(),
@@ -1181,23 +1205,31 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             PaneMode.RemoteHub -> scanLanPeers()
             PaneMode.CloudPlaceholder -> Unit
             is PaneMode.LocalDir -> {
+                val targetPath = BlinkRootShell.normalizePath(mode.path)
                 launchPaneLoad(paneId) {
                     if (!silent || pane.localItems.isEmpty()) {
                         updatePane(paneId) { it.copy(isLoading = true, error = null) }
                     }
                     val res = runCatching {
-                        localRepo.listDirectory(File(mode.path), state.showHiddenFiles, pane.viewPrefs.sortSpec)
+                        localRepo.listDirectory(File(targetPath), state.showHiddenFiles, pane.viewPrefs.sortSpec)
                     }
                     res.fold(
                         onSuccess = { list ->
                             updatePane(paneId) {
-                                if ((it.mode as? PaneMode.LocalDir)?.path == mode.path) {
-                                    it.copy(localItems = list, isLoading = false, selectedKeys = emptySet())
+                                val curNorm = (it.mode as? PaneMode.LocalDir)?.let { m -> BlinkRootShell.normalizePath(m.path) }
+                                if (curNorm == targetPath) {
+                                    it.copy(localItems = list, isLoading = false, error = null, selectedKeys = emptySet())
                                 } else it
                             }
                         },
                         onFailure = { err ->
-                            updatePane(paneId) { it.copy(isLoading = false, error = err.message ?: "无法读取该目录（可能无权限）") }
+                            if (err is kotlinx.coroutines.CancellationException) throw err
+                            updatePane(paneId) {
+                                val curNorm = (it.mode as? PaneMode.LocalDir)?.let { m -> BlinkRootShell.normalizePath(m.path) }
+                                if (curNorm == targetPath) {
+                                    it.copy(isLoading = false, error = err.message ?: "无法读取该目录（可能无权限）")
+                                } else it
+                            }
                         }
                     )
                 }

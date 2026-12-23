@@ -346,7 +346,7 @@ internal fun handleLocalOpen(
         item.isDirectory -> viewModel.openLocalDir(item.path, paneId)
         item.isZip -> viewModel.openZipArchive(item.path, "", paneId)
         item.isApk -> installApk(context, item.file)
-        isEditableTextFile(item.file) -> onOpenTextEditor(item.file)
+        (!item.isDirectory && isEditableTextName(item.name, item.sizeBytes)) || isEditableTextFile(item.file) -> onOpenTextEditor(item.file)
         item.isImage || item.isVideo || item.isAudio -> {
             if (item.isImage) {
                 val images = viewModel.uiState.value.pane(paneId).localItems.filter { it.isImage }

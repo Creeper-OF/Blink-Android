@@ -434,7 +434,7 @@ object ClipboardFileNaming {
 object FolderTreeSizeCache {
     private const val MAX_WALK_NODES = 40_000
     private const val MAX_CACHE_ENTRIES = 2048
-    private val SKIP_VIRTUAL_ROOTS = setOf("/proc", "/sys", "/dev", "/acct", "/config")
+    private val SKIP_VIRTUAL_ROOTS = setOf("/proc", "/sys", "/dev", "/acct", "/config", "/apex", "/linkerconfig")
 
     private data class SizeEntry(
         val dirLastModified: Long,

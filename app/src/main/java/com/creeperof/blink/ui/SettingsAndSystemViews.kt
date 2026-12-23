@@ -7,6 +7,9 @@ import android.os.Build
 import android.os.Environment
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,7 +57,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,7 +69,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -81,12 +90,28 @@ import com.creeperof.blink.protocol.UpdateChecker
 import com.creeperof.blink.protocol.UpdateRouteMode
 import com.creeperof.blink.service.BlinkResidentService
 import com.creeperof.blink.ui.components.vividSwitchColors
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.io.File
 
 private enum class SettingsSubPage {
     MAIN,
     BACKGROUND_AND_AUTOSTART
+}
+
+/**
+ * Hoisted state holder for in-app update checking & downloading so navigating into
+ * `后台与自启` and returning to `设置` preserves checked release status & progress in 0ms.
+ */
+@Stable
+private class HoistedUpdateUiState(settings: AppSettingsStore) {
+    var routeMode by mutableStateOf(settings.updateRouteMode)
+    var customMirrorUrl by mutableStateOf(settings.customUpdateMirrorUrl)
+    var statusText by mutableStateOf("当前版本：v${BuildConfig.VERSION_NAME}")
+    var checking by mutableStateOf(false)
+    var downloading by mutableStateOf(false)
+    var downloadProgress by mutableFloatStateOf(0f)
+    var availableUpdate by mutableStateOf<ReleaseUpdateInfo?>(null)
 }
 
 @Composable
@@ -128,7 +153,9 @@ internal fun SettingsDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val dialogScope = rememberCoroutineScope()
     val settings = remember(context) { AppSettingsStore(context) }
 
     var subPage by remember { mutableStateOf(SettingsSubPage.MAIN) }
@@ -136,6 +163,21 @@ internal fun SettingsDialog(
     var allowResident by remember { mutableStateOf(settings.allowBackgroundResident) }
     var batteryUnrestricted by remember {
         mutableStateOf(BlinkResidentService.isIgnoringBatteryOptimizations(context))
+    }
+
+    // 1. Hoist scroll state, disk cache accounting, and update state to SettingsDialog root
+    // so returning from `后台与自启` never re-runs disk cache traversal or loses update status!
+    val mainScrollState = rememberScrollState()
+    var cacheBytes by remember { mutableLongStateOf(-1L) }
+    var clearingCache by remember { mutableStateOf(false) }
+    val updateUiState = remember(settings) { HoistedUpdateUiState(settings) }
+
+    // 2. Lock dialog body min-height to the measured main Settings height so Android's PopupWindow
+    // never shrinks/stretches via `WindowManager.updateViewLayout` across sub-page transitions!
+    var lockedMainHeightPx by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        cacheBytes = CacheManager.computeTotalCacheBytes(context)
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -157,13 +199,13 @@ internal fun SettingsDialog(
             }
         },
         title = {
-            if (subPage == SettingsSubPage.MAIN) {
-                Text("设置")
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
+            // Fixed 32.dp header height prevents top bar vertical jump when back arrow appears/disappears
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.height(32.dp)
+            ) {
+                if (subPage != SettingsSubPage.MAIN) {
                     IconButton(
                         onClick = { subPage = SettingsSubPage.MAIN },
                         modifier = Modifier.size(32.dp)
@@ -174,149 +216,190 @@ internal fun SettingsDialog(
                         )
                     }
                     Text("后台与自启")
+                } else {
+                    Text("设置")
                 }
             }
         },
         text = {
-            // System Back gesture inside sub-menu returns to main Settings instead of closing dialog
             BackHandler(enabled = subPage != SettingsSubPage.MAIN) {
                 subPage = SettingsSubPage.MAIN
             }
 
-            AnimatedContent(
-                targetState = subPage,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
-                label = "settings_subpage"
-            ) { page ->
-                when (page) {
-                    SettingsSubPage.MAIN -> {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.verticalScroll(rememberScrollState())
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+            val minBodyHeightModifier = if (lockedMainHeightPx > 0) {
+                Modifier.heightIn(min = with(density) { lockedMainHeightPx.toDp() })
+            } else {
+                Modifier
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(minBodyHeightModifier)
+            ) {
+                // 3. Disable default `StiffnessMediumLow` SizeTransform spring (`snap()` + `clip = false`)
+                // and use crisp 110ms/80ms opacity transition for 0-jank instant sub-page return!
+                AnimatedContent(
+                    targetState = subPage,
+                    transitionSpec = {
+                        (fadeIn(animationSpec = tween(durationMillis = 110)) togetherWith
+                            fadeOut(animationSpec = tween(durationMillis = 80)))
+                            .using(SizeTransform(clip = false) { _, _ -> snap() })
+                    },
+                    label = "settings_subpage"
+                ) { page ->
+                    when (page) {
+                        SettingsSubPage.MAIN -> {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onToggleSystemStorage(!showSystemStorage) }
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("显示系统存储", style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        "在主页显示「系统」根目录入口",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Switch(
-                                    checked = showSystemStorage,
-                                    onCheckedChange = onToggleSystemStorage,
-                                    colors = vividSwitchColors()
-                                )
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onToggleHiddenFiles(!showHiddenFiles) }
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("显示隐藏文件", style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        "显示以“.”开头的系统与配置文件",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Switch(
-                                    checked = showHiddenFiles,
-                                    onCheckedChange = onToggleHiddenFiles,
-                                    colors = vividSwitchColors()
-                                )
-                            }
-
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("外观主题", style = MaterialTheme.typography.bodyMedium)
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    AppThemeMode.entries.forEach { mode ->
-                                        FilterChip(
-                                            selected = themeMode == mode,
-                                            onClick = { onSelectThemeMode(mode) },
-                                            label = { Text(mode.label) }
-                                        )
+                                    .onSizeChanged { sz ->
+                                        if (sz.height > lockedMainHeightPx) {
+                                            lockedMainHeightPx = sz.height
+                                        }
                                     }
-                                }
-                            }
-
-                            // Dedicated sub-menu entry for Background & Auto-Start (frees main screen height!)
-                            val bgSummary = buildString {
-                                append("自启：").append(if (bootAutoStart) "已开" else "已关")
-                                append(" · 常驻：").append(if (allowResident) "已开" else "已关")
-                                append(" · ").append(if (batteryUnrestricted) "省电已豁免" else "省电未豁免")
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { subPage = SettingsSubPage.BACKGROUND_AND_AUTOSTART }
+                                    .verticalScroll(mainScrollState)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleSystemStorage(!showSystemStorage) }
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PowerSettingsNew,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Text("显示系统存储", style = MaterialTheme.typography.bodyMedium)
                                         Text(
-                                            text = "后台与自启",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        Text(
-                                            text = bgSummary,
+                                            "在主页显示「系统」根目录入口",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
-                                    Icon(
-                                        imageVector = Icons.Rounded.ChevronRight,
-                                        contentDescription = "进入后台与自启设置",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    Switch(
+                                        checked = showSystemStorage,
+                                        onCheckedChange = onToggleSystemStorage,
+                                        colors = vividSwitchColors()
                                     )
                                 }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onToggleHiddenFiles(!showHiddenFiles) }
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("显示隐藏文件", style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            "显示以“.”开头的系统与配置文件",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = showHiddenFiles,
+                                        onCheckedChange = onToggleHiddenFiles,
+                                        colors = vividSwitchColors()
+                                    )
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("外观主题", style = MaterialTheme.typography.bodyMedium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        AppThemeMode.entries.forEach { mode ->
+                                            FilterChip(
+                                                selected = themeMode == mode,
+                                                onClick = { onSelectThemeMode(mode) },
+                                                label = { Text(mode.label) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                val bgSummary = buildString {
+                                    append("自启：").append(if (bootAutoStart) "已开" else "已关")
+                                    append(" · 常驻：").append(if (allowResident) "已开" else "已关")
+                                    append(" · ").append(if (batteryUnrestricted) "省电已豁免" else "省电未豁免")
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { subPage = SettingsSubPage.BACKGROUND_AND_AUTOSTART }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PowerSettingsNew,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "后台与自启",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Text(
+                                                text = bgSummary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.ChevronRight,
+                                            contentDescription = "进入后台与自启设置",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
+                                HorizontalDivider()
+                                CacheManagementSection(
+                                    cacheBytes = cacheBytes,
+                                    clearing = clearingCache,
+                                    onClearCache = {
+                                        clearingCache = true
+                                        dialogScope.launch {
+                                            CacheManager.clearAllCaches(context)
+                                            cacheBytes = CacheManager.computeTotalCacheBytes(context)
+                                            clearingCache = false
+                                        }
+                                    }
+                                )
+                                HorizontalDivider()
+                                InAppUpdateSection(
+                                    context = context,
+                                    settings = settings,
+                                    uiState = updateUiState,
+                                    coroutineScope = dialogScope
+                                )
                             }
-
-                            HorizontalDivider()
-                            CacheManagementSection()
-                            HorizontalDivider()
-                            InAppUpdateSection(settings = settings)
                         }
-                    }
 
-                    SettingsSubPage.BACKGROUND_AND_AUTOSTART -> {
-                        BackgroundAndAutoStartSubPage(
-                            context = context,
-                            settings = settings,
-                            bootAutoStart = bootAutoStart,
-                            allowResident = allowResident,
-                            batteryUnrestricted = batteryUnrestricted,
-                            onBootAutoStartChange = { bootAutoStart = it },
-                            onAllowResidentChange = { allowResident = it },
-                            onEnsureNotifPermission = onEnsureNotifPermission,
-                            onNotice = onNotice
-                        )
+                        SettingsSubPage.BACKGROUND_AND_AUTOSTART -> {
+                            BackgroundAndAutoStartSubPage(
+                                context = context,
+                                settings = settings,
+                                bootAutoStart = bootAutoStart,
+                                allowResident = allowResident,
+                                batteryUnrestricted = batteryUnrestricted,
+                                onBootAutoStartChange = { bootAutoStart = it },
+                                onAllowResidentChange = { allowResident = it },
+                                onEnsureNotifPermission = onEnsureNotifPermission,
+                                onNotice = onNotice
+                            )
+                        }
                     }
                 }
             }
@@ -348,7 +431,9 @@ private fun BackgroundAndAutoStartSubPage(
 ) {
     Column(
         verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier.verticalScroll(rememberScrollState())
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
     ) {
         val updateBootAutoStart: (Boolean) -> Unit = { enable ->
             onBootAutoStartChange(enable)
@@ -448,19 +533,13 @@ private fun BackgroundAndAutoStartSubPage(
 }
 
 @Composable
-private fun InAppUpdateSection(settings: AppSettingsStore) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    var routeMode by remember { mutableStateOf(settings.updateRouteMode) }
-    var customMirrorUrl by remember { mutableStateOf(settings.customUpdateMirrorUrl) }
+private fun InAppUpdateSection(
+    context: Context,
+    settings: AppSettingsStore,
+    uiState: HoistedUpdateUiState,
+    coroutineScope: CoroutineScope
+) {
     var routeMenuOpen by remember { mutableStateOf(false) }
-
-    var statusText by remember { mutableStateOf("当前版本：v${BuildConfig.VERSION_NAME}") }
-    var checking by remember { mutableStateOf(false) }
-    var downloading by remember { mutableStateOf(false) }
-    var downloadProgress by remember { mutableStateOf(0f) }
-    var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -471,7 +550,7 @@ private fun InAppUpdateSection(settings: AppSettingsStore) {
             Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
                 Text("版本更新", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    text = statusText,
+                    text = uiState.statusText,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
@@ -486,7 +565,7 @@ private fun InAppUpdateSection(settings: AppSettingsStore) {
                     color = MaterialTheme.colorScheme.surface,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = !checking && !downloading) { routeMenuOpen = true }
+                        .clickable(enabled = !uiState.checking && !uiState.downloading) { routeMenuOpen = true }
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -500,7 +579,7 @@ private fun InAppUpdateSection(settings: AppSettingsStore) {
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = routeMode.label,
+                            text = uiState.routeMode.label,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -520,14 +599,14 @@ private fun InAppUpdateSection(settings: AppSettingsStore) {
                         DropdownMenuItem(
                             text = {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    RadioButton(selected = routeMode == option, onClick = null)
+                                    RadioButton(selected = uiState.routeMode == option, onClick = null)
                                     Spacer(Modifier.width(6.dp))
                                     Text(option.label, style = MaterialTheme.typography.bodySmall)
                                 }
                             },
                             onClick = {
                                 routeMenuOpen = false
-                                routeMode = option
+                                uiState.routeMode = option
                                 settings.updateRouteMode = option
                             }
                         )
@@ -536,47 +615,49 @@ private fun InAppUpdateSection(settings: AppSettingsStore) {
             }
         }
 
-        if (routeMode == UpdateRouteMode.CUSTOM_MIRROR) {
+        if (uiState.routeMode == UpdateRouteMode.CUSTOM_MIRROR) {
             OutlinedTextField(
-                value = customMirrorUrl,
+                value = uiState.customMirrorUrl,
                 onValueChange = {
-                    customMirrorUrl = it
+                    uiState.customMirrorUrl = it
                     settings.customUpdateMirrorUrl = it
                 },
                 label = { Text("自定义镜像地址（如 https://gh-proxy.com）") },
                 singleLine = true,
-                enabled = !checking && !downloading,
+                enabled = !uiState.checking && !uiState.downloading,
                 modifier = Modifier.fillMaxWidth()
             )
         }
 
-        if (downloading) {
+        if (uiState.downloading) {
             LinearProgressIndicator(
-                progress = { downloadProgress },
+                progress = { uiState.downloadProgress },
                 modifier = Modifier.fillMaxWidth()
             )
         }
 
-        val upd = availableUpdate
-        if (upd != null && upd.apkDownloadUrl != null && !downloading) {
+        val upd = uiState.availableUpdate
+        if (upd != null && upd.apkDownloadUrl != null && !uiState.downloading) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Button(
                     onClick = {
-                        downloading = true
-                        downloadProgress = 0f
-                        statusText = "正在连接更新线路下载 ${upd.tagName}..."
-                        scope.launch {
+                        val snapshotRoute = uiState.routeMode
+                        val snapshotCustomUrl = uiState.customMirrorUrl
+                        uiState.downloading = true
+                        uiState.downloadProgress = 0f
+                        uiState.statusText = "正在连接更新线路下载 ${upd.tagName}..."
+                        coroutineScope.launch {
                             val dest = File(context.cacheDir, "blink_update_${upd.tagName}.apk")
-                            var activeNodeLabel = routeMode.label
+                            var activeNodeLabel = snapshotRoute.label
                             runCatching {
                                 UpdateChecker.downloadApk(
                                     url = upd.apkDownloadUrl,
                                     destFile = dest,
-                                    routeMode = routeMode,
-                                    customMirrorUrl = customMirrorUrl,
+                                    routeMode = snapshotRoute,
+                                    customMirrorUrl = snapshotCustomUrl,
                                     expectedSizeBytes = upd.apkSizeBytes,
                                     onRouteAttempt = { nodeLabel ->
                                         activeNodeLabel = nodeLabel
@@ -584,22 +665,22 @@ private fun InAppUpdateSection(settings: AppSettingsStore) {
                                     onProgress = { copied, total ->
                                         if (total > 0L) {
                                             val frac = (copied.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                                            downloadProgress = frac
-                                            statusText = "正在经 $activeNodeLabel 下载 ${upd.tagName} (${(frac * 100).toInt()}%)..."
+                                            uiState.downloadProgress = frac
+                                            uiState.statusText = "正在经 $activeNodeLabel 下载 ${upd.tagName} (${(frac * 100).toInt()}%)..."
                                         } else {
-                                            statusText = "正在经 $activeNodeLabel 下载 ${upd.tagName} (${formatFileSize(copied)})..."
+                                            uiState.statusText = "正在经 $activeNodeLabel 下载 ${upd.tagName} (${formatFileSize(copied)})..."
                                         }
                                     }
                                 )
                             }.fold(
                                 onSuccess = { (apkFile, usedRoute) ->
-                                    downloading = false
-                                    statusText = "下载完成（$usedRoute），正在调起安装..."
+                                    uiState.downloading = false
+                                    uiState.statusText = "下载完成（$usedRoute），正在调起安装..."
                                     installApk(context, apkFile)
                                 },
                                 onFailure = { err ->
-                                    downloading = false
-                                    statusText = "下载失败：${err.message}"
+                                    uiState.downloading = false
+                                    uiState.statusText = "下载失败：${err.message}"
                                 }
                             )
                         }
@@ -612,40 +693,42 @@ private fun InAppUpdateSection(settings: AppSettingsStore) {
             }
         } else {
             OutlinedButton(
-                enabled = !checking && !downloading,
+                enabled = !uiState.checking && !uiState.downloading,
                 onClick = {
-                    checking = true
-                    statusText = if (routeMode == UpdateRouteMode.DIRECT_GITHUB) {
+                    val snapshotRoute = uiState.routeMode
+                    val snapshotCustomUrl = uiState.customMirrorUrl
+                    uiState.checking = true
+                    uiState.statusText = if (snapshotRoute == UpdateRouteMode.DIRECT_GITHUB) {
                         "正在直连 GitHub 检查最新版本..."
                     } else {
                         "正在通过镜像线路检查最新版本..."
                     }
-                    scope.launch {
+                    coroutineScope.launch {
                         runCatching {
                             UpdateChecker.fetchLatestRelease(
-                                routeMode = routeMode,
-                                customMirrorUrl = customMirrorUrl
+                                routeMode = snapshotRoute,
+                                customMirrorUrl = snapshotCustomUrl
                             )
                         }.fold(
                             onSuccess = { info ->
-                                checking = false
+                                uiState.checking = false
                                 if (UpdateChecker.isNewerVersion(info.tagName, BuildConfig.VERSION_NAME)) {
-                                    availableUpdate = info
-                                    statusText = "发现新版本：${info.tagName}（${info.resolvedRouteLabel}）"
+                                    uiState.availableUpdate = info
+                                    uiState.statusText = "发现新版本：${info.tagName}（${info.resolvedRouteLabel}）"
                                 } else {
-                                    statusText = "当前已是最新版 v${BuildConfig.VERSION_NAME}（${info.resolvedRouteLabel}）"
+                                    uiState.statusText = "当前已是最新版 v${BuildConfig.VERSION_NAME}（${info.resolvedRouteLabel}）"
                                 }
                             },
                             onFailure = { err ->
-                                checking = false
-                                statusText = "检查失败：${err.message}"
+                                uiState.checking = false
+                                uiState.statusText = "检查失败：${err.message}"
                             }
                         )
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(if (checking) "正在检查..." else "检查更新")
+                Text(if (uiState.checking) "正在检查..." else "检查更新")
             }
         }
     }
@@ -730,16 +813,11 @@ internal fun PathJumpDialog(
 }
 
 @Composable
-private fun CacheManagementSection() {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var cacheBytes by remember { mutableLongStateOf(-1L) }
-    var clearing by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        cacheBytes = CacheManager.computeTotalCacheBytes(context)
-    }
-
+private fun CacheManagementSection(
+    cacheBytes: Long,
+    clearing: Boolean,
+    onClearCache: () -> Unit
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -759,14 +837,7 @@ private fun CacheManagementSection() {
         }
         TextButton(
             enabled = !clearing && cacheBytes > 0L,
-            onClick = {
-                clearing = true
-                scope.launch {
-                    CacheManager.clearAllCaches(context)
-                    cacheBytes = CacheManager.computeTotalCacheBytes(context)
-                    clearing = false
-                }
-            }
+            onClick = onClearCache
         ) {
             Text("清理")
         }

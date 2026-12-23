@@ -6,9 +6,7 @@ import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -36,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.creeperof.blink.data.BlinkRootShell
 import com.creeperof.blink.data.formatFileSize
 import com.creeperof.blink.protocol.LanPeer
 import com.creeperof.blink.protocol.WebDavEntry
@@ -58,7 +57,10 @@ fun FilePropertiesDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()) }
-    var computedSize by remember(file) { mutableLongStateOf(if (file.isDirectory) -1L else file.length()) }
+    var isDir by remember(file) { mutableStateOf(file.isDirectory) }
+    var lastModMs by remember(file) { mutableLongStateOf(file.lastModified()) }
+    var permOverride by remember(file) { mutableStateOf<String?>(null) }
+    var computedSize by remember(file) { mutableLongStateOf(if (file.exists() && !file.isDirectory) file.length() else -1L) }
     var itemSummary by remember(file) { mutableStateOf("") }
 
     var isHashing by remember(file) { mutableStateOf(false) }
@@ -66,35 +68,65 @@ fun FilePropertiesDialog(
     var sha256Hash by remember(file) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(file) {
-        if (file.isDirectory) {
-            val (totalBytes, fileCount, dirCount) = withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
+            if (!file.exists() || (!file.canRead() && BlinkRootShell.hasActiveRootSession())) {
+                val rootStat = BlinkRootShell.statSingle(file.absolutePath)
+                if (rootStat != null && rootStat.exists) {
+                    isDir = rootStat.isDirectory
+                    if (rootStat.lastModified > 0L) lastModMs = rootStat.lastModified
+                    if (rootStat.permissionsOctal.isNotEmpty()) {
+                        permOverride = "${rootStat.permissionsOctal} (Root)"
+                    }
+                    if (!rootStat.isDirectory) {
+                        computedSize = rootStat.sizeBytes
+                        return@withContext
+                    }
+                }
+            }
+
+            if (isDir) {
                 var bytes = 0L
                 var files = 0
                 var dirs = 0
-                val stack = ArrayDeque<File>()
-                stack.add(file)
-                var guard = 0
-                while (stack.isNotEmpty() && guard < 20_000) {
-                    guard++
-                    val cur = stack.removeLast()
-                    cur.listFiles()?.forEach { child ->
-                        if (child.isDirectory) {
-                            dirs++
-                            stack.add(child)
-                        } else {
-                            files++
-                            bytes += child.length()
+                val javaTop = file.listFiles()
+                if (javaTop != null) {
+                    val stack = ArrayDeque<File>()
+                    stack.add(file)
+                    var guard = 0
+                    while (stack.isNotEmpty() && guard < 20_000) {
+                        guard++
+                        val cur = stack.removeLast()
+                        cur.listFiles()?.forEach { child ->
+                            if (child.isDirectory) {
+                                dirs++
+                                stack.add(child)
+                            } else {
+                                files++
+                                bytes += child.length()
+                            }
                         }
                     }
+                    computedSize = bytes
+                    itemSummary = "$files 个文件，$dirs 个文件夹"
+                } else {
+                    val rootChildren = BlinkRootShell.listDirectory(file.absolutePath)
+                    if (rootChildren != null) {
+                        val dCnt = rootChildren.count { it.isDirectory }
+                        val fCnt = rootChildren.size - dCnt
+                        val directBytes = rootChildren.filterNot { it.isDirectory }.sumOf { it.sizeBytes }
+                        computedSize = directBytes
+                        itemSummary = "直属 $fCnt 个文件，$dCnt 个文件夹"
+                    } else {
+                        computedSize = 0L
+                    }
                 }
-                Triple(bytes, files, dirs)
+            } else if (computedSize < 0L) {
+                computedSize = file.length()
             }
-            computedSize = totalBytes
-            itemSummary = "$fileCount 个文件，$dirCount 个文件夹"
         }
     }
 
-    val permText = buildString {
+    val permText = permOverride ?: buildString {
         append(if (file.canRead()) "r" else "-")
         append(if (file.canWrite()) "w" else "-")
         append(if (file.canExecute()) "x" else "-")
@@ -109,8 +141,8 @@ fun FilePropertiesDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.verticalScroll(rememberScrollState())
                 ) {
-                    PropertyRow("名称", file.name)
-                    PropertyRow("类型", if (file.isDirectory) "文件夹" else (file.extension.uppercase().ifEmpty { "文件" }))
+                    PropertyRow("名称", file.name.ifEmpty { "/" })
+                    PropertyRow("类型", if (isDir) "文件夹" else (file.extension.uppercase().ifEmpty { "文件" }))
                     CopyablePropertyRow(
                         label = "路径",
                         value = file.absolutePath,
@@ -126,10 +158,10 @@ fun FilePropertiesDialog(
                     if (itemSummary.isNotEmpty()) {
                         PropertyRow("包含", itemSummary)
                     }
-                    PropertyRow("修改时间", dateFmt.format(Date(file.lastModified())))
+                    PropertyRow("修改时间", if (lastModMs > 0L) dateFmt.format(Date(lastModMs)) else "未知")
                     PropertyRow("权限", permText)
 
-                    if (!file.isDirectory) {
+                    if (!isDir) {
                         HorizontalDivider()
                         if (md5Hash == null && !isHashing) {
                             OutlinedButton(
@@ -273,6 +305,8 @@ internal suspend fun computeFileDigests(file: File): Pair<String, String> = with
         val md5Hex = md5.digest().joinToString("") { "%02x".format(it) }
         val shaHex = sha256.digest().joinToString("") { "%02x".format(it) }
         md5Hex to shaHex
+    }.recoverCatching {
+        BlinkRootShell.computeDigests(file.absolutePath) ?: error("root digest failed")
     }.getOrDefault("计算失败" to "计算失败")
 }
 

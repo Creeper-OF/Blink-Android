@@ -17,40 +17,78 @@ enum class FileCategory(val label: String) {
 
 /**
  * Asynchronous in-memory directory item-count cache so `listDirectory` never calls `file.list()`
- * synchronously on every child folder (eliminating 100ms–800ms FUSE directory open stalls).
+ * synchronously on every child folder (eliminating 100ms–800ms FUSE directory open stalls),
+ * with seamless active-root-session fallback for protected directories (`/data`, `/storage`, `/mnt`).
  */
 object FolderChildCountCache {
+    private val VIRTUAL_PSEUDO_DIRS = setOf("/proc", "/sys", "/dev")
     private val cache = ConcurrentHashMap<String, Pair<Long, Int>>()
 
-    fun peek(path: String, lastModified: Long): Int? {
-        val hit = cache[path] ?: return null
+    fun peek(pathWithHiddenKey: String, lastModified: Long): Int? {
+        val pipeIdx = pathWithHiddenKey.lastIndexOf('|')
+        val normKey = if (pipeIdx > 0) {
+            val normPath = BlinkRootShell.normalizePath(pathWithHiddenKey.substring(0, pipeIdx))
+            "$normPath${pathWithHiddenKey.substring(pipeIdx)}"
+        } else {
+            BlinkRootShell.normalizePath(pathWithHiddenKey)
+        }
+        val hit = cache[normKey] ?: return null
         return if (hit.first == lastModified) hit.second else null
     }
 
-    fun resolve(dir: File, showHidden: Boolean = true): Int {
-        val mod = dir.lastModified()
-        val key = "${dir.absolutePath}|$showHidden"
-        val hit = cache[key]
-        if (hit != null && hit.first == mod) return hit.second
-        val names = runCatching { dir.list() }.getOrNull()
-        val count = if (names == null) {
-            0
-        } else if (showHidden) {
-            names.size
-        } else {
-            names.count { !it.startsWith(".") }
+    fun resolve(
+        dir: File,
+        showHidden: Boolean = true,
+        knownLastModified: Long = dir.lastModified()
+    ): Int {
+        val normPath = BlinkRootShell.normalizePath(dir.absolutePath)
+        if (VIRTUAL_PSEUDO_DIRS.any { normPath == it || normPath.startsWith("$it/") }) {
+            return -1
         }
-        if (cache.size > 4096) cache.clear()
-        cache[key] = mod to count
-        return count
+        val key = "$normPath|$showHidden"
+        val hit = cache[key]
+        if (hit != null && hit.first == knownLastModified) return hit.second
+
+        val preferRoot = LocalFileRepository.requiresRootFirst(normPath)
+        val javaNames = if (!preferRoot) runCatching { dir.list() }.getOrNull() else null
+        if (javaNames != null) {
+            val count = if (showHidden) javaNames.size else javaNames.count { !it.startsWith(".") }
+            if (cache.size > 4096) cache.clear()
+            cache[key] = knownLastModified to count
+            return count
+        }
+
+        if (BlinkRootShell.hasActiveRootSession()) {
+            val rootCount = BlinkRootShell.countDirectoryChildren(normPath, showHidden)
+            if (rootCount != null) {
+                if (cache.size > 4096) cache.clear()
+                cache[key] = knownLastModified to rootCount
+                return rootCount
+            }
+        }
+
+        val fallbackNames = if (preferRoot) runCatching { dir.list() }.getOrNull() else null
+        if (fallbackNames != null && (fallbackNames.isNotEmpty() || !preferRoot)) {
+            val count = if (showHidden) fallbackNames.size else fallbackNames.count { !it.startsWith(".") }
+            if (cache.size > 4096) cache.clear()
+            cache[key] = knownLastModified to count
+            return count
+        }
+
+        // Protected directory unreadable without root: return -1 ("文件夹") rather than false "0 项"
+        return -1
     }
 
     fun invalidate(path: String? = null) {
         if (path == null) {
             cache.clear()
         } else {
-            val prefix = path.trimEnd('/')
-            cache.keys.removeIf { it.startsWith(prefix) }
+            val norm = BlinkRootShell.normalizePath(path)
+            if (norm == "/") {
+                cache.clear()
+            } else {
+                cache.keys.removeIf { it.startsWith("$norm|") || it.startsWith("$norm/") }
+            }
         }
     }
 }
